@@ -1016,6 +1016,8 @@ pub const Checker = struct {
     /// module to tsc.
     cjs_sections: std.ArrayListUnmanaged(CjsSectionInfo) = .empty,
     cjs_sections_built: bool = false,
+    /// `moduleObjectType` results by specifier (keys live in `string_pool`).
+    module_object_types: std.StringHashMapUnmanaged(TypeId) = .empty,
 
     /// Lazily-built map: destructuring pattern node → its `ts_type_annotation`
     /// node.  Patterns store their `: T` annotation as a child node parented to
@@ -1409,6 +1411,7 @@ pub const Checker = struct {
         self.namespace_import_map.deinit(self.gpa);
         self.ns_import_decls.deinit(self.gpa);
         self.cjs_sections.deinit(self.gpa);
+        self.module_object_types.deinit(self.gpa);
         {
             var eit = self.evolving_assign_index.valueIterator();
             while (eit.next()) |list| list.deinit(self.gpa);
@@ -1514,7 +1517,7 @@ pub const Checker = struct {
             const dtag = self.ast_ref.nodeTag(decl);
             if (dtag == .ts_interface_decl or dtag == .class_decl) {
                 if (self.resolveDeclaredType(real)) |t| {
-                    if (!t.eq(tymod.ID_UNKNOWN) and !t.eq(tymod.ID_ERROR) and !t.eq(tymod.ID_ANY)) {
+                    if (!t.eq(tymod.ID_UNKNOWN) and !t.eq(tymod.ID_ERROR) and !tymod.isAny(&self.store, t)) {
                         // Tag the structure with its name so EVERY importer display
                         // path renders the name (matching tsc's named display) while
                         // member access still reads the object_props.  Without this
@@ -1527,7 +1530,7 @@ pub const Checker = struct {
             return null;
         }
         if (self.typeOfNameByAstSearch(real, .none)) |t| {
-            if (!t.eq(tymod.ID_UNKNOWN) and !t.eq(tymod.ID_ERROR) and !t.eq(tymod.ID_ANY)) return t;
+            if (!t.eq(tymod.ID_UNKNOWN) and !t.eq(tymod.ID_ERROR) and !tymod.isAny(&self.store, t)) return t;
         }
         return null;
     }
@@ -1634,9 +1637,9 @@ pub const Checker = struct {
     /// type.  Returns null (bail) for a plain identifier (no structural type),
     /// a rest element, or an empty-array default `= []` (never[] is
     /// strict-dependent).
-    fn ctxUsable(c: ?TypeId) ?TypeId {
+    fn ctxUsable(self: *Checker, c: ?TypeId) ?TypeId {
         const t = c orelse return null;
-        if (t.eq(tymod.ID_ANY) or t.eq(tymod.ID_UNKNOWN)) return null;
+        if (tymod.isAny(&self.store, t) or t.eq(tymod.ID_UNKNOWN)) return null;
         return t;
     }
 
@@ -1662,7 +1665,7 @@ pub const Checker = struct {
                 return self.widenLiteralKind(dt);
             },
             .array_pattern, .object_pattern => return self.bindingPatternStructuralType(el, ctx, depth + 1),
-            .identifier => return ctxUsable(ctx), // no-default binding → contextual element type
+            .identifier => return self.ctxUsable(ctx), // no-default binding → contextual element type
             else => return null, // rest → bail
         }
     }
@@ -1679,7 +1682,7 @@ pub const Checker = struct {
                 // Array no-default slots use contextual element types ONLY when
                 // the element is a clean TUPLE (positional) — an array-typed or
                 // over-resolved iterable element is unreliable here, so bail.
-                const slot_ctx: ?TypeId = if (ctxUsable(elem_ctx)) |e|
+                const slot_ctx: ?TypeId = if (self.ctxUsable(elem_ctx)) |e|
                     (if (self.store.get(e).kind == .tuple_t) self.tupleOrArrayElement(e, i) else null)
                 else
                     null;
@@ -1699,7 +1702,7 @@ pub const Checker = struct {
                 };
                 const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(prop));
                 if (key.len == 0) return null;
-                const slot_ctx: ?TypeId = if (ctxUsable(elem_ctx)) |e| self.memberOnApparentType(e, key, node) else null;
+                const slot_ctx: ?TypeId = if (self.ctxUsable(elem_ctx)) |e| self.memberOnApparentType(e, key, node) else null;
                 // A property with a default (`{ name: x = d }`) is OPTIONAL: the
                 // member may be absent and the default supplies it (`name?:`).
                 const has_default = self.ast_ref.nodeTag(valnode) == .assignment_pattern;
@@ -2643,12 +2646,18 @@ pub const Checker = struct {
 
     /// `any`, displayed as `typeof import("<spec>")`.
     fn moduleObjectType(self: *Checker, spec: []const u8) ?TypeId {
+        if (self.module_object_types.get(spec)) |t| return t;
         const disp = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{spec}) catch return null;
         self.string_pool.append(self.gpa, disp) catch {
             self.gpa.free(disp);
             return null;
         };
-        return self.tagDisplayName(tymod.ID_ANY, disp);
+        const t = self.tagDisplayName(tymod.ID_ANY, disp);
+        // The key is the specifier inside the pooled display string, so it
+        // outlives every caller's (often stack-buffer) `spec`.
+        const key = disp["typeof import(\"".len .. disp.len - "\")".len];
+        self.module_object_types.put(self.gpa, key, t) catch {};
+        return t;
     }
 
     /// The section `node` lives in; a single-file program with no section
@@ -3961,7 +3970,7 @@ pub const Checker = struct {
             // gated on no_implicit_any.
             if ((bkind == .@"var" or bkind == .let or
                 (bkind == .@"const" and self.checker_opts.is_js_file)) and
-                (base.eq(tymod.ID_ANY) or base.eq(tymod.ID_UNKNOWN) or self.isEmptyArrayType(base)))
+                (tymod.isAny(&self.store, base) or base.eq(tymod.ID_UNKNOWN) or self.isEmptyArrayType(base)))
             {
                 if (self.inferEvolvingArrayType(sym, node)) |arr| {
                     // Under noImplicitAny, trust the full refinement (the tuned
@@ -7665,7 +7674,7 @@ pub const Checker = struct {
         if (t.kind != .array_t and t.kind != .readonly_array_t) return false;
         const elems = self.store.idsOf(t.list_data);
         if (elems.len != 1) return false;
-        return elems[0].eq(tymod.ID_NEVER) or elems[0].eq(tymod.ID_ANY);
+        return elems[0].eq(tymod.ID_NEVER) or tymod.isAny(&self.store, elems[0]);
     }
 
     /// `any[]` exactly (array whose sole element type is `any`).
@@ -7673,7 +7682,7 @@ pub const Checker = struct {
         const t = self.store.get(ty);
         if (t.kind != .array_t) return false;
         const elems = self.store.idsOf(t.list_data);
-        return elems.len == 1 and elems[0].eq(tymod.ID_ANY);
+        return elems.len == 1 and tymod.isAny(&self.store, elems[0]);
     }
 
     /// The initializer node of a var/let binding's declarator, or `.none`.
@@ -8427,7 +8436,7 @@ pub const Checker = struct {
                 // `unknown` under useUnknownInCatchVariables, not modeled).
                 // Honor a valid annotation; ignore the rest, matching tsc.
                 if (self.bindingIsCatchParam(node)) {
-                    if (ty != tymod.ID_ANY and ty != tymod.ID_UNKNOWN) return tymod.ID_ANY;
+                    if (!tymod.isAny(&self.store, ty) and ty != tymod.ID_UNKNOWN) return tymod.ID_ANY;
                     return ty;
                 }
                 // Optional parameter (`x?: T`) — parser marks the identifier by
@@ -10035,7 +10044,7 @@ pub const Checker = struct {
                             .key => |key| self.memberOnApparentType(ty, key, node),
                             .index => |idx| self.tupleOrArrayElement(ty, idx) orelse return null,
                         };
-                        if (ty.eq(tymod.ID_UNKNOWN) or ty.eq(tymod.ID_ANY)) return ty;
+                        if (ty.eq(tymod.ID_UNKNOWN) or tymod.isAny(&self.store, ty)) return ty;
                     }
                     return ty;
                 },
@@ -10188,7 +10197,7 @@ pub const Checker = struct {
                             .index => |idx| self.tupleOrArrayElement(ty, idx) orelse return null,
                             .rest_obj, .rest_arr => return null,
                         };
-                        if (ty.eq(tymod.ID_UNKNOWN) or ty.eq(tymod.ID_ANY)) return ty;
+                        if (ty.eq(tymod.ID_UNKNOWN) or tymod.isAny(&self.store, ty)) return ty;
                     }
                     return ty;
                 },
@@ -12335,7 +12344,7 @@ pub const Checker = struct {
                 // JSDoc `@param {T}` supplies the type for an unannotated JS
                 // parameter, so the rendered signature shows `(x: number)`.
                 if (self.checker_opts.is_js_file and !self.paramHasAnnotation(param) and
-                    (pty.eq(tymod.ID_ANY) or pty.eq(tymod.ID_UNKNOWN)))
+                    (tymod.isAny(&self.store, pty) or pty.eq(tymod.ID_UNKNOWN)))
                 {
                     const jbind = if (self.ast_ref.nodeTag(pn) == .identifier) pn else param;
                     if (self.jsdocParamBindingType(jbind)) |jt| pty = jt;
@@ -12352,7 +12361,7 @@ pub const Checker = struct {
                 // or a named type ref (could be a generic extending any[]).
                 if (is_rest) {
                     const pty_k = self.store.get(pty).kind;
-                    if (pty.eq(tymod.ID_ANY) or pty.eq(tymod.ID_UNKNOWN)) {
+                    if (tymod.isAny(&self.store, pty) or pty.eq(tymod.ID_UNKNOWN)) {
                         pty = self.store.arrayOf(tymod.ID_ANY) catch pty;
                     } else if (pty_k != .array_t and pty_k != .readonly_array_t and
                                pty_k != .tuple_t and pty_k != .union_t and
@@ -12384,7 +12393,7 @@ pub const Checker = struct {
             for (0..count) |i| {
                 const nd = ctx_node_buf[i];
                 if (nd == CTX_NONE) continue;
-                if (param_buf[i].eq(tymod.ID_ANY) or param_buf[i].eq(tymod.ID_UNKNOWN)) continue;
+                if (tymod.isAny(&self.store, param_buf[i]) or param_buf[i].eq(tymod.ID_UNKNOWN)) continue;
                 if (self.param_ctx_types.contains(nd)) continue;
                 self.param_ctx_types.put(self.gpa, nd, param_buf[i]) catch continue;
                 ctx_added[ctx_n] = nd;
@@ -14330,7 +14339,7 @@ pub const Checker = struct {
     fn condExtendsAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
         if (depth > 6) return .unknown;
         if (source.eq(target)) return .yes;
-        if (target.eq(tymod.ID_ANY) or target.eq(tymod.ID_UNKNOWN)) return .yes;
+        if (tymod.isAny(&self.store, target) or target.eq(tymod.ID_UNKNOWN)) return .yes;
         const s_id = self.resolveBareTypeRef(source);
         const t_id = self.resolveBareTypeRef(target);
         if (s_id.eq(t_id)) return .yes;
@@ -14756,7 +14765,7 @@ pub const Checker = struct {
     }
     fn simpleAssignable(self: *Checker, source: TypeId, target: TypeId) AssignResult {
         if (source.eq(target)) return .yes;
-        if (target.eq(tymod.ID_ANY) or source.eq(tymod.ID_ANY)) return .yes;
+        if (tymod.isAny(&self.store, target) or tymod.isAny(&self.store, source)) return .yes;
         if (target.eq(tymod.ID_UNKNOWN)) return .yes;
         const s = self.store.get(source);
         const t = self.store.get(target);
@@ -14832,7 +14841,7 @@ pub const Checker = struct {
 
     fn structuralAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
         if (source.eq(target)) return .yes;
-        if (target.eq(tymod.ID_ANY) or source.eq(tymod.ID_ANY)) return .yes;
+        if (tymod.isAny(&self.store, target) or tymod.isAny(&self.store, source)) return .yes;
         if (target.eq(tymod.ID_UNKNOWN)) return .yes;
         if (depth > 6) return .unknown; // recursion / cycle guard
         const s = self.store.get(source);
@@ -23867,7 +23876,7 @@ pub const Checker = struct {
                         const sigs = self.store.signaturesOf(ft.signatures);
                         if (sigs.len > 0) ret = sigs[0].return_type;
                     }
-                    if (ret.eq(tymod.ID_ANY) or ret.eq(tymod.ID_UNKNOWN) or ret.eq(tymod.ID_NEVER))
+                    if (tymod.isAny(&self.store, ret) or ret.eq(tymod.ID_UNKNOWN) or ret.eq(tymod.ID_NEVER))
                         return tymod.ID_UNKNOWN;
                     var found = false;
                     for (buf[0..n], 0..) |*bp, bi| {
@@ -23924,7 +23933,7 @@ pub const Checker = struct {
                         // Setter-only: an unannotated param infers `any`, but tsc
                         // often resolves it (contextual / getter) — bail when we'd
                         // emit `any`/`unknown` to avoid a guess.
-                        if (pty.eq(tymod.ID_ANY) or pty.eq(tymod.ID_UNKNOWN)) return tymod.ID_UNKNOWN;
+                        if (tymod.isAny(&self.store, pty) or pty.eq(tymod.ID_UNKNOWN)) return tymod.ID_UNKNOWN;
                         buf[n] = .{ .name = key_name, .type_id = pty, .key_single_quoted = self.keyIsSingleQuoted(pd.lhs) };
                         acc_kind[n] = ACC_SET;
                         n += 1;
@@ -24829,7 +24838,7 @@ pub const Checker = struct {
             self.namespaceImportSpecAt(member_name, use_site) == null)
         {
             if (self.typeOfNameByAstSearch(member_name, .none)) |t| {
-                if (!t.eq(tymod.ID_UNKNOWN) and !t.eq(tymod.ID_ANY)) return self.crossModuleResult(t, use_site, ranged);
+                if (!t.eq(tymod.ID_UNKNOWN) and !tymod.isAny(&self.store, t)) return self.crossModuleResult(t, use_site, ranged);
             }
             if (self.resolveDeclaredType(member_name)) |t| {
                 if (!t.eq(tymod.ID_UNKNOWN)) return self.crossModuleResult(t, use_site, ranged);
@@ -27177,7 +27186,7 @@ pub const Checker = struct {
                     }
                     break :blk tymod.ID_UNKNOWN;
                 };
-                if (vty.eq(tymod.ID_UNKNOWN) or vty.eq(tymod.ID_ANY)) return null;
+                if (vty.eq(tymod.ID_UNKNOWN) or tymod.isAny(&self.store, vty)) return null;
                 // Only return scalar / simple types — avoid returning function/object
                 // types that would conflict with tsc's `typeof X` rendering.
                 const vt = self.store.get(vty);
@@ -30933,8 +30942,8 @@ pub const Checker = struct {
         };
     }
 
-    fn nonNullExpected(_: *Checker, ty: TypeId) ?TypeId {
-        if (ty.eq(TypeId.none) or ty.eq(tymod.ID_ANY) or ty.eq(tymod.ID_UNKNOWN) or ty.eq(tymod.ID_ERROR)) return null;
+    fn nonNullExpected(self: *Checker, ty: TypeId) ?TypeId {
+        if (ty.eq(TypeId.none) or tymod.isAny(&self.store, ty) or ty.eq(tymod.ID_UNKNOWN) or ty.eq(tymod.ID_ERROR)) return null;
         return ty;
     }
 
@@ -31228,7 +31237,7 @@ pub const Checker = struct {
         const ann = self.ast_ref.nodeData(dd.lhs).rhs;
         if (ann == .none or self.ast_ref.nodeTag(ann) != .ts_type_annotation) return null;
         const ty = self.resolveTypeNode(self.ast_ref.nodeData(ann).lhs);
-        if (ty.eq(tymod.ID_UNKNOWN) or ty.eq(tymod.ID_ANY)) return null;
+        if (ty.eq(tymod.ID_UNKNOWN) or tymod.isAny(&self.store, ty)) return null;
         return ty;
     }
 
@@ -31373,7 +31382,7 @@ pub const Checker = struct {
                     if (method_data.return_type == .none) return null;
                     const ret_node = self.ast_ref.nodeData(method_data.return_type).lhs;
                     const ret_ty = self.resolveTypeNode(ret_node);
-                    if (ret_ty.eq(tymod.ID_UNKNOWN) or ret_ty.eq(tymod.ID_ANY)) return null;
+                    if (ret_ty.eq(tymod.ID_UNKNOWN) or tymod.isAny(&self.store, ret_ty)) return null;
                     return ret_ty;
                 },
                 else => {},
@@ -31906,4 +31915,57 @@ test "Checker: array of any flagged via containsAny" {
     const ident = last_ident orelse return error.NoIdent;
     try std.testing.expect(checker.typeContainsAny(ident));
     try std.testing.expect(!checker.typeIsAny(ident));
+}
+
+test "Checker: a CommonJS module object displays as typeof import but stays any" {
+    // The display-tagged `any` behind `typeof import("…")` must not change
+    // semantics: assignability and union reduction see plain `any`.
+    const allocator = std.testing.allocator;
+    const src =
+        \\exports.a = 1;
+        \\var probe = exports;
+        \\var u = Math.random() ? exports : 1;
+    ;
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .js);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .js, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(allocator);
+
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{ .is_js_file = true });
+    defer checker.deinit();
+    checker.file_path = "m.js";
+
+    // The bare `exports` in `var probe = exports`.
+    var exports_ref: ?NodeIndex = null;
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) != .declarator) continue;
+        const dd = ast_result.nodeData(ni);
+        if (!std.mem.eql(u8, ast_result.tokenText(ast_result.nodeMainToken(dd.lhs)), "probe")) continue;
+        exports_ref = dd.rhs;
+    }
+    const ex = exports_ref orelse return error.NoExportsRef;
+    const ex_ty = checker.typeOf(ex);
+    const shown = try checker.typeToString(ex_ty);
+    defer allocator.free(shown);
+    try std.testing.expectEqualStrings("typeof import(\"./m\")", shown);
+    try std.testing.expect(tymod.isAny(&checker.store, ex_ty));
+
+    // Assignable both ways, like any.
+    try std.testing.expectEqual(Checker.AssignResult.yes, checker.simpleAssignablePub(ex_ty, tymod.ID_NUMBER));
+    try std.testing.expectEqual(Checker.AssignResult.yes, checker.simpleAssignablePub(tymod.ID_NUMBER, ex_ty));
+
+    // `cond ? exports : 1` collapses to plain `any`.
+    const cond = firstNodeOfTag(&ast_result, .conditional) orelse return error.NoConditional;
+    try std.testing.expect(checker.typeOf(cond).eq(tymod.ID_ANY));
+    const u = try checker.store.unionOf(&.{ ex_ty, tymod.ID_NUMBER });
+    try std.testing.expect(u.eq(tymod.ID_ANY));
 }
