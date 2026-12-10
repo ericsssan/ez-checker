@@ -954,7 +954,7 @@ pub const TypeStore = struct {
         if (buf.items.len == 0) return ID_NEVER;
         if (buf.items.len == 1) return buf.items[0];
         // any-in-union collapses to any (TS semantics).
-        for (buf.items) |m| if (m.eq(ID_ANY)) return ID_ANY;
+        for (buf.items) |m| if (isAny(self, m)) return ID_ANY;
         // Subtype reduction: drop any member that is a strict subtype of a
         // distinct member (TS keeps the widest type — e.g. `number[] | never[]`
         // → `number[]`).  Primitives/literals are already handled above and are
