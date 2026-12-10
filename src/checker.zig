@@ -229,6 +229,60 @@ fn packageJsonTypeIsModule(pj_src: []const u8) bool {
     return std.mem.startsWith(u8, pj_src[i..], "\"module\"");
 }
 
+/// The CommonJS shape of one JS section, as tsc's binder sees it.
+const CjsSectionInfo = struct {
+    start: u32,
+    end: u32,
+    /// The binder would set `commonJsModuleIndicator`: an `exports.x =` /
+    /// `module.exports[.x] =` write, an `Object.defineProperty(exports, …)`,
+    /// or a one-argument `require(…)` call.
+    cjs: bool = false,
+    /// Top-level `import`/`export` — an ES module, where the CJS indicator is
+    /// never set and `exports` stays the unresolved global.
+    esm: bool = false,
+    /// A whole-object `module.exports = …` assignment that replaces the
+    /// module object: the module's type is then that value's.  An empty `{}`
+    /// or a self-reference (`module.exports = exports`) doesn't count.
+    export_assigned: bool = false,
+    /// A statement-level `module.exports = class …`: the class merges with
+    /// the module symbol, so `module.exports`, `module`, and the class itself
+    /// all display as the module object.
+    class_export: bool = false,
+    /// The file declares its own `exports` binding (a parameter, a `var`),
+    /// which is what a bare `exports` then means.
+    declares_exports: bool = false,
+    /// The file `require`s itself (`var wat = require('./self')`): tsc then
+    /// names its module object by that alias (`typeof wat`).
+    requires_self: bool = false,
+};
+
+/// The specifier tsc prints for a module object seen from inside its own
+/// file: `./<stem>`, `.` for an `index` file, and the extension kept for
+/// `.cjs`/`.mjs` (which a specifier can't drop).  Null for a file under
+/// `node_modules`, which tsc names by package instead.
+fn selfModuleSpecifier(buf: []u8, path: []const u8) ?[]const u8 {
+    if (path.len == 0) return null;
+    if (std.mem.indexOf(u8, path, "node_modules/") != null) return null;
+    const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |sl| path[sl + 1 ..] else path;
+    if (base.len == 0) return null;
+    if (std.mem.endsWith(u8, base, ".cjs") or std.mem.endsWith(u8, base, ".mjs"))
+        return std.fmt.bufPrint(buf, "./{s}", .{base}) catch null;
+    const stem = stripModuleExt(base);
+    if (stem.len == 0 or stem.len == base.len) return null;
+    if (std.mem.eql(u8, stem, "index")) return ".";
+    return std.fmt.bufPrint(buf, "./{s}", .{stem}) catch null;
+}
+
+/// Does the relative `spec` name the file at `path` (same directory assumed,
+/// extension optional)?
+fn requireSpecNamesFile(spec: []const u8, path: []const u8) bool {
+    const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |sl| path[sl + 1 ..] else path;
+    const pb = stripModuleExt(base);
+    if (std.mem.eql(u8, spec, ".") or std.mem.eql(u8, spec, "./")) return std.mem.eql(u8, pb, "index");
+    if (!std.mem.startsWith(u8, spec, "./")) return false;
+    return std.mem.eql(u8, stripModuleExt(spec[2..]), pb);
+}
+
 /// Does a resolved require() target's source allow an `import X =
 /// require(spec)` alias to bind to it? A file with no top-level `export` at
 /// all isn't an external module — `import foo = require("./nonExternal")`
@@ -956,6 +1010,12 @@ pub const Checker = struct {
     /// `typeof module.exports`, so it SUPPRESSES the display above — even when
     /// the file also writes properties onto it (`module.exports.Sub = …`).
     module_exports_entity: bool = false,
+    /// Per-section CommonJS shape (see `cjsSectionInfo`), built lazily on the
+    /// first query.  Per SECTION, not per unit: the oracle concatenates every
+    /// script-like JS file of a test into one program, and each is its own
+    /// module to tsc.
+    cjs_sections: std.ArrayListUnmanaged(CjsSectionInfo) = .empty,
+    cjs_sections_built: bool = false,
 
     /// Lazily-built map: destructuring pattern node → its `ts_type_annotation`
     /// node.  Patterns store their `: T` annotation as a child node parented to
@@ -1348,6 +1408,7 @@ pub const Checker = struct {
         self.import_map.deinit(self.gpa);
         self.namespace_import_map.deinit(self.gpa);
         self.ns_import_decls.deinit(self.gpa);
+        self.cjs_sections.deinit(self.gpa);
         {
             var eit = self.evolving_assign_index.valueIterator();
             while (eit.next()) |list| list.deinit(self.gpa);
@@ -1729,6 +1790,18 @@ pub const Checker = struct {
                 if (self.checker_opts.is_js_file and ad.lhs != .none and
                     self.ast_ref.nodeTag(ad.lhs) == .member_expr)
                 {
+                    // `module.exports = class …;` evaluates to the module object.
+                    if (self.isStatementLevelClassExport(node)) {
+                        if (self.classExportModuleObject(node)) |mo| break :blk mo;
+                    }
+                    // `module.exports = exports` is just aliasing: it evaluates to
+                    // the export object as `module.exports` displays it.
+                    if (self.isModuleExportsMember(ad.lhs) and ad.rhs != .none and
+                        self.ast_ref.nodeTag(ad.rhs) == .identifier and
+                        std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ad.rhs)), "exports"))
+                    {
+                        break :blk self.typeOf(ad.lhs);
+                    }
                     // CommonJS `module.exports = {…}` evaluates to the exports
                     // object (`typeof module.exports`).
                     if (self.isModuleExportsMember(ad.lhs) and
@@ -1990,7 +2063,12 @@ pub const Checker = struct {
                 };
             },
             .class_decl => tymod.ID_ANY,
-            .class_expr => self.classExprValueType(node),
+            .class_expr => blk: {
+                if (self.checker_opts.is_js_file and self.classExprIsWholeModuleExport(node)) {
+                    if (self.classExportModuleObject(node)) |mo| break :blk mo;
+                }
+                break :blk self.classExprValueType(node);
+            },
             // Enum declaration: the oracle uses typeOf(ts_enum_decl) to anchor
             // the declaration-name token (e.g. `E` in `enum E { A, B }`).
             // Use a bare type_ref so it renders as "E" regardless of member count.
@@ -2555,6 +2633,367 @@ pub const Checker = struct {
         return std.mem.eql(u8, prop, "exports");
     }
 
+    // ── Module objects: `typeof import("<spec>")` ───────────────────────────
+    //
+    // A module object (a CJS file's `exports`, a `require("./m")` call, the
+    // `ns` of `export * as ns from "./m"`) displays as `typeof import("…")`.
+    // Its type is `any` tagged with that display name: every consumer that
+    // tests `isAny` keeps resolving members through the existing per-export
+    // paths exactly as before, and only the object itself renders differently.
+
+    /// `any`, displayed as `typeof import("<spec>")`.
+    fn moduleObjectType(self: *Checker, spec: []const u8) ?TypeId {
+        const disp = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{spec}) catch return null;
+        self.string_pool.append(self.gpa, disp) catch {
+            self.gpa.free(disp);
+            return null;
+        };
+        return self.tagDisplayName(tymod.ID_ANY, disp);
+    }
+
+    /// The section `node` lives in; a single-file program with no section
+    /// table is its own section, named by `file_path`.
+    fn sectionSpanOf(self: *Checker, node: NodeIndex) ?ModuleFile {
+        if (self.sectionOfNode(node)) |mf| return mf;
+        if (self.checker_opts.module_files.len == 0 and self.file_path.len > 0)
+            return .{ .name = self.file_path, .start = 0, .end = @intCast(self.ast_ref.source.len) };
+        return null;
+    }
+
+    /// Is `node` declared in the same section as `use_site`?  A binding from
+    /// ANOTHER section (an ambient `declare var exports: any` in a `.d.ts`
+    /// sharing the program) doesn't shadow a CommonJS file's own `exports`
+    /// and `require`: tsc resolves those before it reaches the globals.
+    fn declaredInSameSection(self: *Checker, decl: NodeIndex, use_site: NodeIndex) bool {
+        if (decl == .none) return false;
+        const s = self.sectionSpanOf(use_site) orelse return true;
+        const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(decl));
+        return off >= s.start and off < s.end;
+    }
+
+    /// Is the identifier `ident` (named `exports`/`require`) a binding the
+    /// file declares itself — a parameter, a local `var`, … — rather than the
+    /// CommonJS one?
+    fn cjsNameIsShadowed(self: *Checker, ident: NodeIndex) bool {
+        const sym = self.symbolForIdentRef(ident) orelse return false;
+        return self.declaredInSameSection(self.semantic.symbols.getDeclNode(sym), ident);
+    }
+
+    /// `exports.x` / `exports["x"]` — the assignment target that makes the
+    /// binder record an `exports` property (a private name `exports.#x` is an
+    /// error and binds nothing).
+    fn isExportsPropertyTarget(self: *Checker, node: NodeIndex) bool {
+        if (node == .none) return false;
+        const tag = self.ast_ref.nodeTag(node);
+        if (tag != .member_expr and tag != .computed_member_expr) return false;
+        const d = self.ast_ref.nodeData(node);
+        if (d.lhs == .none or d.rhs == .none) return false;
+        // A deeper chain (`exports.a.b = …`) marks the file the same way.
+        if (self.isExportsPropertyTarget(d.lhs)) return true;
+        if (self.ast_ref.nodeTag(d.lhs) != .identifier) return false;
+        if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.lhs)), "exports")) return false;
+        if (tag == .member_expr) {
+            const prop = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.rhs));
+            return prop.len > 0 and prop[0] != '#';
+        }
+        return switch (self.ast_ref.nodeTag(d.rhs)) {
+            .string_literal, .number_literal => true,
+            else => false,
+        };
+    }
+
+    /// A call the binder treats as a CommonJS marker: `require(x)` with
+    /// exactly one argument, or `Object.defineProperty(exports | module.exports, …)`.
+    fn callSetsCjsIndicator(self: *Checker, call: NodeIndex) bool {
+        const callee = self.ast_ref.nodeData(call).lhs;
+        if (callee == .none) return false;
+        const args = self.callArguments(call);
+        switch (self.ast_ref.nodeTag(callee)) {
+            .identifier => return args.len == 1 and
+                std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(callee)), "require"),
+            .member_expr => {
+                const cd = self.ast_ref.nodeData(callee);
+                if (cd.lhs == .none or cd.rhs == .none) return false;
+                if (self.ast_ref.nodeTag(cd.lhs) != .identifier) return false;
+                if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.lhs)), "Object")) return false;
+                if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.rhs)), "defineProperty")) return false;
+                if (args.len != 3) return false;
+                const target: NodeIndex = @enumFromInt(args[0]);
+                if (self.isModuleExportsMember(target)) return true;
+                return self.ast_ref.nodeTag(target) == .identifier and
+                    std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(target)), "exports");
+            },
+            else => return false,
+        }
+    }
+
+    fn buildCjsSections(self: *Checker) void {
+        self.cjs_sections_built = true;
+        const mfs = self.checker_opts.module_files;
+        if (mfs.len == 0) {
+            self.cjs_sections.append(self.gpa, .{ .start = 0, .end = @intCast(self.ast_ref.source.len) }) catch return;
+        } else for (mfs) |mf| {
+            self.cjs_sections.append(self.gpa, .{ .start = mf.start, .end = mf.end }) catch return;
+        }
+        const Kind = enum { esm, cjs, export_assign, class_export };
+        const total: u32 = @intCast(self.ast_ref.nodes.len);
+        var i: u32 = 1;
+        while (i < total) : (i += 1) {
+            const ni: NodeIndex = @enumFromInt(i);
+            const kind: Kind = switch (self.ast_ref.nodeTag(ni)) {
+                .import_decl, .export_named, .export_named_from, .export_all,
+                .export_default_expr, .export_default_fn, .export_default_class,
+                => .esm,
+                .assign => blk: {
+                    const ad = self.ast_ref.nodeData(ni);
+                    if (self.isModuleExportsMember(ad.lhs)) {
+                        if (self.isStatementLevelClassExport(ni)) break :blk .class_export;
+                        if (self.moduleExportsAssignSuppresses(ad.lhs, ad.rhs)) break :blk .export_assign;
+                        break :blk .cjs;
+                    }
+                    if (self.assignsIntoModuleExports(ad.lhs) or self.isExportsPropertyTarget(ad.lhs)) break :blk .cjs;
+                    continue;
+                },
+                .call_expr => blk: {
+                    if (!self.callSetsCjsIndicator(ni)) continue;
+                    if (self.requireCallSpec(ni)) |spec| {
+                        if (self.sectionSpanOf(ni)) |sec| {
+                            if (requireSpecNamesFile(spec, sec.name)) {
+                                const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
+                                for (self.cjs_sections.items) |*sx| {
+                                    if (off >= sx.start and off < sx.end) sx.requires_self = true;
+                                }
+                            }
+                        }
+                    }
+                    break :blk .cjs;
+                },
+                else => continue,
+            };
+            const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
+            for (self.cjs_sections.items) |*s| {
+                if (off < s.start or off >= s.end) continue;
+                switch (kind) {
+                    .esm => s.esm = true,
+                    .cjs => s.cjs = true,
+                    .export_assign => {
+                        s.cjs = true;
+                        s.export_assigned = true;
+                    },
+                    .class_export => {
+                        s.cjs = true;
+                        s.export_assigned = true;
+                        s.class_export = true;
+                    },
+                }
+                break;
+            }
+        }
+        const syms = &self.semantic.symbols;
+        var si: u32 = 0;
+        while (si < syms.count()) : (si += 1) {
+            const sid = symbol_mod.SymbolId.fromInt(si);
+            if (!std.mem.eql(u8, syms.getName(sid), "exports")) continue;
+            const decl = syms.getDeclNode(sid);
+            if (decl == .none) continue;
+            const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(decl));
+            for (self.cjs_sections.items) |*s| {
+                if (off >= s.start and off < s.end) s.declares_exports = true;
+            }
+        }
+    }
+
+    /// `module.exports = class …;` as a whole statement.
+    fn isStatementLevelClassExport(self: *Checker, assign: NodeIndex) bool {
+        const ad = self.ast_ref.nodeData(assign);
+        if (ad.rhs == .none or self.ast_ref.nodeTag(ad.rhs) != .class_expr) return false;
+        if (!self.isModuleExportsMember(ad.lhs)) return false;
+        const parents = self.semantic.parent_indices;
+        if (assign.toInt() >= parents.len) return false;
+        const p = parents[assign.toInt()];
+        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+        return self.ast_ref.nodeTag(@enumFromInt(p)) == .expression_stmt;
+    }
+
+    /// The self module object of the CommonJS JS section containing `node`,
+    /// when `pred` holds for that section's shape.
+    fn selfModuleObjectIf(self: *Checker, node: NodeIndex, comptime pred: fn (CjsSectionInfo) bool) ?TypeId {
+        const sec = self.sectionSpanOf(node) orelse return null;
+        if (!(std.mem.endsWith(u8, sec.name, ".js") or std.mem.endsWith(u8, sec.name, ".jsx") or
+            std.mem.endsWith(u8, sec.name, ".cjs"))) return null;
+        const info = self.cjsSectionInfo(node) orelse return null;
+        if (!info.cjs or info.esm or info.requires_self or !pred(info)) return null;
+        var buf: [512]u8 = undefined;
+        const spec = selfModuleSpecifier(&buf, sec.name) orelse return null;
+        return self.moduleObjectType(spec);
+    }
+
+    fn sectionIsClassExport(info: CjsSectionInfo) bool {
+        return info.class_export;
+    }
+
+    fn sectionExportsIsModuleObject(info: CjsSectionInfo) bool {
+        return !info.export_assigned and !info.declares_exports;
+    }
+
+    /// In a `module.exports = class …` file: the module object for
+    /// `module.exports` (any occurrence), for the class expression and its
+    /// name, and for the assignment itself.
+    fn classExportModuleObject(self: *Checker, node: NodeIndex) ?TypeId {
+        return self.selfModuleObjectIf(node, sectionIsClassExport);
+    }
+
+    /// Is `class_node` the class of a statement-level `module.exports = class …`?
+    fn classExprIsWholeModuleExport(self: *Checker, class_node: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        if (class_node.toInt() >= parents.len) return false;
+        const p = parents[class_node.toInt()];
+        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+        const pn: NodeIndex = @enumFromInt(p);
+        if (self.ast_ref.nodeTag(pn) != .assign or self.ast_ref.nodeData(pn).rhs != class_node) return false;
+        return self.isStatementLevelClassExport(pn);
+    }
+
+    /// The CommonJS shape of the section containing `node`.
+    fn cjsSectionInfo(self: *Checker, node: NodeIndex) ?CjsSectionInfo {
+        if (!self.cjs_sections_built) self.buildCjsSections();
+        const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(node));
+        for (self.cjs_sections.items) |s| {
+            if (off >= s.start and off < s.end) return s;
+        }
+        return null;
+    }
+
+    /// Is the identifier `node` a value REFERENCE — not a type-position name,
+    /// a property key (`{ exports: … }`), or a member name?
+    fn identIsValueReference(self: *Checker, node: NodeIndex) bool {
+        if (self.identifierInTypePosition(node)) return false;
+        const parents = self.semantic.parent_indices;
+        if (node.toInt() >= parents.len) return true;
+        const p = parents[node.toInt()];
+        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return true;
+        const pn: NodeIndex = @enumFromInt(p);
+        return switch (self.ast_ref.nodeTag(pn)) {
+            .property => self.ast_ref.nodeData(pn).lhs != node,
+            .member_expr, .optional_member_expr => self.ast_ref.nodeData(pn).rhs != node,
+            else => true,
+        };
+    }
+
+    /// In a `module.exports = class …` file: `module` is the module record
+    /// `{ exports: typeof import("…"); }`, and the class expression's own
+    /// name (at its declaration) is the module object.
+    fn classExportIdentifierType(self: *Checker, node: NodeIndex) ?TypeId {
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node));
+        if (std.mem.eql(u8, name, "module")) {
+            if (!self.identIsValueReference(node) or self.cjsNameIsShadowed(node)) return null;
+            const mo = self.classExportModuleObject(node) orelse return null;
+            var props = [_]tymod.ObjectProp{.{ .name = "exports", .type_id = mo }};
+            return self.store.objectOf(&props) catch null;
+        }
+        const parents = self.semantic.parent_indices;
+        if (node.toInt() >= parents.len) return null;
+        const p = parents[node.toInt()];
+        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return null;
+        const pn: NodeIndex = @enumFromInt(p);
+        if (self.ast_ref.nodeTag(pn) != .class_expr) return null;
+        const pd = self.ast_ref.nodeData(pn);
+        if (pd.lhs == .none) return null;
+        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pd.lhs));
+        if (cd.name != node) return null;
+        if (!self.classExprIsWholeModuleExport(pn)) return null;
+        return self.classExportModuleObject(node);
+    }
+
+    /// The bare identifier `exports` in a CommonJS JS file: tsc resolves it to
+    /// the file's own module symbol, displayed `typeof import("./<self>")`.
+    /// Declines (leaving the existing answer) when the file isn't CommonJS
+    /// (no binder marker, or it is an ES module), when it assigns the whole
+    /// `module.exports` (the module's type is then that value's), and when
+    /// `exports` is the file's own binding (a parameter or local).
+    fn cjsExportsObjectType(self: *Checker, node: NodeIndex) ?TypeId {
+        if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node)), "exports")) return null;
+        if (!self.identIsValueReference(node)) return null;
+        if (self.cjsNameIsShadowed(node)) return null;
+        return self.selfModuleObjectIf(node, sectionExportsIsModuleObject);
+    }
+
+    /// `require("./m")` in a JS file, when `./m` resolves to a sibling module
+    /// that is a module OBJECT (no `export =` / whole `module.exports =`):
+    /// `typeof import("./m")`.  A `var m = require("./m")` initializer is left
+    /// alone — tsc names that call after the alias it binds (`typeof m`).
+    fn requireModuleObjectType(self: *Checker, call: NodeIndex) ?TypeId {
+        if (self.ast_ref.nodeTag(call) != .call_expr) return null;
+        const callee = self.ast_ref.nodeData(call).lhs;
+        if (callee == .none or self.ast_ref.nodeTag(callee) != .identifier) return null;
+        if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(callee)), "require")) return null;
+        const spec = self.requireCallSpec(call) orelse return null;
+        if (!(std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../"))) return null;
+        // An explicit non-JS extension: JSON is typed by its content, and an
+        // ESM/TS-format target prints with a `resolution-mode` attribute.
+        for ([_][]const u8{ ".json", ".mjs", ".cjs", ".mts", ".cts", ".ts" }) |ext| {
+            if (std.mem.endsWith(u8, spec, ext)) return null;
+        }
+        const parents = self.semantic.parent_indices;
+        if (call.toInt() < parents.len) {
+            const p = parents[call.toInt()];
+            if (p != @intFromEnum(NodeIndex.none) and p < self.ast_ref.nodes.len) {
+                const pn: NodeIndex = @enumFromInt(p);
+                switch (self.ast_ref.nodeTag(pn)) {
+                    .declarator => {
+                        const dd = self.ast_ref.nodeData(pn);
+                        if (dd.rhs == call and dd.lhs != .none and self.ast_ref.nodeTag(dd.lhs) == .identifier) return null;
+                    },
+                    .import_decl => return null,
+                    else => {},
+                }
+            }
+        }
+        if (self.cjsNameIsShadowed(callee)) return null;
+        if (!self.requireSpecResolves(spec, call)) return null;
+        const src = self.resolvedModuleSpecSource(spec) orelse return null;
+        if (std.mem.indexOf(u8, src, "module.exports =") != null or
+            std.mem.indexOf(u8, src, "module.exports=") != null) return null;
+        return self.moduleObjectType(spec);
+    }
+
+    /// The `ns` of `export * as ns from "./m"` — the re-exported module
+    /// object, `typeof import("./m")`, when `./m` resolves to a sibling
+    /// module (a bare package spec, or an `export =` target, is left alone).
+    fn exportStarAsNamespaceType(self: *Checker, node: NodeIndex) ?TypeId {
+        const parents = self.semantic.parent_indices;
+        if (node.toInt() >= parents.len) return null;
+        const p = parents[node.toInt()];
+        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return null;
+        const pn: NodeIndex = @enumFromInt(p);
+        if (self.ast_ref.nodeTag(pn) != .export_all) return null;
+        const pd = self.ast_ref.nodeData(pn);
+        if (pd.rhs != node or pd.lhs == .none) return null;
+        const raw = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pd.lhs));
+        if (raw.len < 2) return null;
+        const spec = raw[1 .. raw.len - 1];
+        if (!(std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../"))) return null;
+        const src = self.resolvedModuleSpecSource(spec) orelse return null;
+        if (std.mem.indexOf(u8, src, "export =") != null or
+            std.mem.indexOf(u8, src, "export=") != null) return null;
+        // The same file's own `import * as X from "./m"` is a shorter name for
+        // the module, and tsc prints `typeof X` instead.
+        const sec = self.sectionSpanOf(node);
+        const total: u32 = @intCast(self.ast_ref.nodes.len);
+        var i: u32 = 1;
+        while (i < total) : (i += 1) {
+            const ni: NodeIndex = @enumFromInt(i);
+            if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
+            if (sec) |sp| {
+                const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
+                if (off < sp.start or off >= sp.end) continue;
+            }
+            const ib = self.importDeclBinding(ni) orelse continue;
+            if (!ib.is_require and std.mem.eql(u8, ib.spec, spec)) return null;
+        }
+        return self.moduleObjectType(spec);
+    }
+
     /// True when a whole-object assignment to `module.exports` makes tsc display
     /// something OTHER than `typeof module.exports`.
     ///
@@ -3061,6 +3500,13 @@ pub const Checker = struct {
         // import would need the other module's inferred type and stays a gap.
         if (self.importBindingRef(node)) |ib| {
             if (self.importBindingDisplayType(node, ib.local, ib.kind)) |t| return t;
+        }
+        // A CommonJS file's bare `exports` is its module object; so are
+        // `module` (as `{ exports: … }`) and the class's own name in a
+        // `module.exports = class …` file.
+        if (self.checker_opts.is_js_file) {
+            if (self.cjsExportsObjectType(node)) |t| return t;
+            if (self.classExportIdentifierType(node)) |t| return t;
         }
         // Unannotated parameter in a type-only signature (interface method /
         // call / construct signature).  Without an annotation, `typeOfNameByAstSearch`
@@ -4136,6 +4582,8 @@ pub const Checker = struct {
                 if (self.typeofRef(nm)) |t| return t;
             }
         }
+        // `export * as ns from "./m"` — the re-exported module object.
+        if (self.exportStarAsNamespaceType(node)) |t| return t;
         // `export { c as c2 }` — the alias parses as a `property_ident`.
         if (self.exportSpecifierBindingType(node)) |t| return t;
         // An import specifier's names parse as `property_ident` in some
@@ -20708,6 +21156,10 @@ pub const Checker = struct {
         const data = self.ast_ref.nodeData(node);
         const callee = data.lhs;
         if (callee == .none) return tymod.ID_UNKNOWN;
+        // `require("./m")` in a JS file → the module object.
+        if (self.checker_opts.is_js_file) {
+            if (self.requireModuleObjectType(node)) |t| return t;
+        }
         // `Symbol()` / `Symbol("desc")`: a `const` binding captures a fresh
         // `unique symbol`; any other position widens to `symbol`.
         if (self.ast_ref.nodeTag(callee) == .identifier and
@@ -23690,6 +24142,11 @@ pub const Checker = struct {
                     }
                 }
             }
+        }
+        // `module.exports` in a `module.exports = class …` file is the module
+        // object itself (the class merges with the module symbol).
+        if (self.checker_opts.is_js_file and self.isModuleExportsMember(node)) {
+            if (self.classExportModuleObject(node)) |t| return t;
         }
         // CommonJS: `module.exports` is the module's export object — tsc
         // displays `typeof module.exports`, but only when the module assigns
