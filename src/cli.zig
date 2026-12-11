@@ -1000,7 +1000,12 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             try writeTypeAt(out, opts.format, f.display, loc.pos, entryAt(r.entries, off));
         },
     }
-    for (program.diags.items) |d| try err.print("ez-checker: error: {s}\n", .{d});
+    // Specifiers come from source text: escape control bytes.
+    for (program.diags.items) |d| {
+        try err.writeAll("ez-checker: error: ");
+        try writeText(err, d);
+        try err.writeAll("\n");
+    }
     if (program.diags.items.len > 0) status = .failure;
     if (program.budget_exceeded) {
         try err.print("ez-checker: error: input exceeds --max-total-size ({d} MiB); some files were not read\n", .{opts.max_total_size / (1024 * 1024)});
