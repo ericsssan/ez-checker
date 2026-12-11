@@ -20,14 +20,20 @@
 // cover ALL expression types (not just primitives), grouped by tsc category →
 // ez category with a concrete example per row.
 //
+// Reference: TypeScript 7 (tsgo) `.types` baselines, pinned in
+// oracle/baseline.lock and fetched by oracle/fetch-tsgo.sh.  The tsc 6
+// baselines in the `typescript/` submodule remain available (`--ref tsc`).
+//
 // Anchoring strategy (why this is robust):
 //   A `.types` section interleaves each source line with `>expr : type` entries
 //   for the expressions starting on that line. We collect the non-`>` lines as
 //   the "effective source" — *exactly* the text the baseline's expr fragments
 //   were sliced from — so parsing it aligns AST node line-numbers and node
-//   source-text with the baseline with zero realignment. Each entry's type
-//   boundary is the decoration line's first `^` column (the only reliable
-//   expr/type split, since both exprs and types can contain " : ").
+//   source-text with the baseline with zero realignment. Both exprs and types
+//   can contain " : ", so the split needs care: in tsc 6 baselines it is the
+//   decoration line's first `^` column; tsgo baselines have no decoration
+//   line, so each candidate split is checked against the source text at the
+//   entry's line (`splitBySource`), with ambiguous/unmatched rows counted.
 //
 // Compiler options (fix #2):
 //   Each .types file's header encodes the source path. We read that file and
@@ -52,7 +58,48 @@ const Ast = ast.Ast;
 const NodeIndex = ast.NodeIndex;
 const Language = parser.token.Language;
 
+// ── References ────────────────────────────────────────────────────────────
+//
+// The oracle scores against one of two references.  Both are directories of
+// `.types` baselines plus the `tests/cases` sources they were generated from
+// (read only for `// @option` directives).
+//
+//   tsgo — TypeScript 7, the Go compiler (default; the ratchet's reference).
+//          Pinned in oracle/baseline.lock (reference_tag / reference_commit /
+//          reference_cases_commit / reference_sha256) and fetched into tsgo/ by
+//          oracle/fetch-tsgo.sh.  No `^^^` underline lines: the expr/type split
+//          is resolved against the source (`splitBySource`).
+//   tsc  — TypeScript 6, the `typescript/` submodule.  Kept for the transition
+//          (README reports both rates) and as ground truth for the splitter.
+
+pub const RefFormat = enum { tsc, tsgo };
+
+pub const Reference = struct {
+    name: []const u8,
+    format: RefFormat,
+    /// Directories scanned (non-recursively) for `*.types`.
+    dirs: []const []const u8,
+    /// Root that `//// [tests/cases/...] ////` header paths are relative to.
+    ts_root: ?[]const u8,
+};
+
 pub const REF_DIR = "typescript/tests/baselines/reference";
+pub const TSGO_BASELINES = "tsgo/baselines/tsc/testdata/baselines/reference/submodule";
+
+pub const TSC_REF = Reference{
+    .name = "tsc 6 (typescript/ submodule)",
+    .format = .tsc,
+    .dirs = &.{REF_DIR},
+    .ts_root = "typescript",
+};
+
+pub const TSGO_REF = Reference{
+    .name = "tsgo (TypeScript 7)",
+    .format = .tsgo,
+    .dirs = &.{ TSGO_BASELINES ++ "/compiler", TSGO_BASELINES ++ "/conformance" },
+    .ts_root = "tsgo/cases",
+};
+
 const MAX_FILE = 16 * 1024 * 1024;
 const MAX_SECTION_SRC = 512 * 1024;
 const TOP_N = 16; // rows per breakdown table
@@ -437,7 +484,7 @@ fn extractPackageJsons(arena: std.mem.Allocator, content: []const u8) ![]const e
 // ════════════════════════════════════════════════════════════════════════════
 
 pub const Options = struct {
-    ref_dir: []const u8 = REF_DIR,
+    ref: Reference = TSGO_REF,
     filter: ?[]const u8 = null,
     skip: ?[]const u8 = null,
     limit: usize = std.math.maxInt(usize),
@@ -474,6 +521,16 @@ pub const Stats = struct {
 
     prim_seen_lang: [LANG_N]u64 = [_]u64{ 0, 0, 0, 0, 0 },
     prim_match_lang: [LANG_N]u64 = [_]u64{ 0, 0, 0, 0, 0 },
+
+    // ── Split quality (tsgo has no underline; see `splitBySource`) ────────
+    // Entries stay in every denominator whatever their split; these count
+    // how many were scored on a best guess.
+    split_ambiguous: u64 = 0,       // several splits fit — leftmost fit scored
+    split_unmatched: u64 = 0,       // no expression side found in the source
+    split_ambiguous_match: u64 = 0, // …of split_ambiguous, scored correct
+    split_unmatched_match: u64 = 0, // …of split_unmatched, scored correct
+    /// tsc runs only: the tsgo splitter re-measured against the underline.
+    split_check: SplitCheck = .{},
 };
 
 pub const Pattern = struct {
@@ -486,6 +543,7 @@ pub const Pattern = struct {
 };
 
 pub const Result = struct {
+    ref: Reference,
     stats: Stats,
     wrong: []Pattern,
     gap: []Pattern,
@@ -582,6 +640,53 @@ const Collector = struct {
     }
 };
 
+/// sha256 identifying a reference's baseline set — the value pinned as
+/// `reference_sha256` in oracle/baseline.lock.  Defined so it can be reproduced
+/// with stock tools from the directory holding the reference's suite folders
+/// (for tsgo v7.0.x, `tsc/testdata/baselines/reference/submodule`):
+///
+///     find compiler conformance -name '*.types' | LC_ALL=C sort \
+///       | xargs shasum -a 256 | shasum -a 256
+///
+/// i.e. sha256 over `<sha256 hex>  <suite>/<file>\n` lines, sorted bytewise by
+/// path.  oracle/fetch-tsgo.sh computes it the same way.
+pub fn referenceSha256(io: std.Io, gpa: std.mem.Allocator, ref: Reference) ![64]u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var paths = std.ArrayList([]const u8).empty;
+    for (ref.dirs) |rd| {
+        const suite = std.fs.path.basename(rd);
+        var d = try std.Io.Dir.cwd().openDir(io, rd, .{ .iterate = true });
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |de| {
+            if (de.kind != .file or !std.mem.endsWith(u8, de.name, ".types")) continue;
+            try paths.append(aa, try std.fmt.allocPrint(aa, "{s}/{s}", .{ suite, de.name }));
+        }
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    const parent = std.fs.path.dirname(ref.dirs[0]) orelse ".";
+    var outer = std.crypto.hash.sha2.Sha256.init(.{});
+    for (paths.items) |rel| {
+        const full = try std.fmt.allocPrint(aa, "{s}/{s}", .{ parent, rel });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, full, gpa, std.Io.Limit.limited(MAX_FILE * 4));
+        defer gpa.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        outer.update(&hex);
+        outer.update("  ");
+        outer.update(rel);
+        outer.update("\n");
+    }
+    return std.fmt.bytesToHex(outer.finalResult(), .lower);
+}
+
 pub fn run(opts: Options) !Result {
     const child = std.heap.page_allocator;
     const arena_ptr = try child.create(std.heap.ArenaAllocator);
@@ -601,19 +706,36 @@ pub fn run(opts: Options) !Result {
     defer threaded.deinit();
     const io = threaded.io();
 
-    var dir = try std.Io.Dir.cwd().openDir(io, opts.ref_dir, .{ .iterate = true });
-    defer dir.close(io);
+    // Root for reading test sources (compiler-option parsing, fix #2).
+    const ts_root_dir = opts.ref.ts_root;
 
-    // Derive the TypeScript submodule root so we can read source files for
-    // compiler option parsing (fix #2).
-    const ts_root_dir = tsRoot(opts.ref_dir);
+    // Enumerate every reference directory up front and sweep in name order:
+    // a reference can span several directories (tsgo: compiler/ and
+    // conformance/), and a fixed order keeps snapshots stable between runs.
+    const RefFile = struct { dir: std.Io.Dir, name: []const u8 };
+    var ref_dirs = std.ArrayList(std.Io.Dir).empty;
+    defer for (ref_dirs.items) |d| d.close(io);
+    var files = std.ArrayList(RefFile).empty;
+    for (opts.ref.dirs) |rd| {
+        const d = try std.Io.Dir.cwd().openDir(io, rd, .{ .iterate = true });
+        try ref_dirs.append(ra, d);
+        var dit = d.iterate();
+        while (try dit.next(io)) |de| {
+            if (de.kind != .file) continue;
+            if (!std.mem.endsWith(u8, de.name, ".types")) continue;
+            try files.append(ra, .{ .dir = d, .name = try ra.dupe(u8, de.name) });
+        }
+    }
+    std.mem.sort(RefFile, files.items, {}, struct {
+        fn lt(_: void, a: RefFile, b: RefFile) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lt);
 
     var stats = Stats{};
-    var it = dir.iterate();
     var processed: usize = 0;
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".types")) continue;
+    for (files.items) |entry| {
+        const dir = entry.dir;
         if (opts.filter) |f| if (std.mem.indexOf(u8, entry.name, f) == null) continue;
         if (opts.skip) |sl| {
             var skip_it = std.mem.splitScalar(u8, sl, ',');
@@ -655,7 +777,8 @@ pub fn run(opts: Options) !Result {
             break :blk base;
         };
 
-        const sections = parseSections(fa, content) catch continue;
+        const check: ?*SplitCheck = if (opts.ref.format == .tsc) &stats.split_check else null;
+        const sections = parseSections(fa, content, opts.ref.format, check) catch continue;
 
         // Evaluate sections — either as a combined program (cross-file fix #3)
         // or independently when languages are incompatible.
@@ -724,6 +847,7 @@ pub fn run(opts: Options) !Result {
     }
 
     return .{
+        .ref = opts.ref,
         .stats = stats,
         .wrong = try topPatterns(ra, &wrong_map),
         .gap = try topPatterns(ra, &gap_map),
@@ -756,6 +880,10 @@ fn accumulateResultN(stats: *Stats, r: SecResult, lang: Language, comp_opts: Com
             stats.prim_gap += r.prim_gap;
             stats.prim_nonode += r.prim_nonode;
             stats.prim_ambiguous += r.prim_ambiguous;
+            stats.split_ambiguous += r.split_ambiguous;
+            stats.split_unmatched += r.split_unmatched;
+            stats.split_ambiguous_match += r.split_ambiguous_match;
+            stats.split_unmatched_match += r.split_unmatched_match;
             const li = langIdx(lang);
             stats.prim_seen_lang[li] += r.prim_seen;
             stats.prim_match_lang[li] += r.prim_match;
@@ -924,6 +1052,92 @@ fn runDiff(io: std.Io, gpa: std.mem.Allocator, before_path: []const u8, after_pa
         });
     }
     std.debug.print("\n════════════════════\n", .{});
+}
+
+// ── Reference diff: where tsc 6 and tsgo disagree ───────────────────────────
+//
+// Usage:  oracle --ref-diff tsc.tsv tsgo.tsv   (two `--snapshot` files, one per
+// reference).  Rows are joined on (file, section, line, expr, occurrence).  A
+// joined row whose (normalised) type differs between the references is a
+// reference change, not an ez-checker bug; the count of those where ez-checker
+// agrees with tsc 6 is how much of the tsgo-vs-tsc rate gap is "ez learned
+// tsc 6's display".
+
+fn runRefDiff(io: std.Io, gpa: std.mem.Allocator, a_path: []const u8, b_path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const a_bytes = try std.Io.Dir.cwd().readFileAlloc(io, a_path, aa, std.Io.Limit.unlimited);
+    const b_bytes = try std.Io.Dir.cwd().readFileAlloc(io, b_path, aa, std.Io.Limit.unlimited);
+
+    const Row = struct { want: []const u8, got: []const u8, outcome: []const u8 };
+    var a_map = std.StringHashMap(Row).init(aa);
+    {
+        var seen = std.StringHashMap(u32).init(aa);
+        var it = std.mem.splitScalar(u8, a_bytes, '\n');
+        _ = it.next();
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
+            var f: [7][]const u8 = undefined;
+            if (!parseTsvFields(line, &f)) continue;
+            const key = try snapJoinKey(aa, &seen, &f);
+            try a_map.put(key, .{ .want = f[4], .got = f[5], .outcome = f[6] });
+        }
+    }
+
+    var b_rows: u64 = 0;
+    var joined: u64 = 0;
+    var differ: u64 = 0;
+    var differ_ez_a: u64 = 0; // ez agrees with A (tsc 6), not B
+    var differ_ez_b: u64 = 0; // ez agrees with B (tsgo)
+    var b_correct_joined: u64 = 0;
+    var a_correct_joined: u64 = 0;
+    const Ex = struct { file: []const u8, expr: []const u8, a: []const u8, b: []const u8, got: []const u8 };
+    var examples = std.ArrayList(Ex).empty;
+    {
+        var seen = std.StringHashMap(u32).init(aa);
+        var it = std.mem.splitScalar(u8, b_bytes, '\n');
+        _ = it.next();
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
+            var f: [7][]const u8 = undefined;
+            if (!parseTsvFields(line, &f)) continue;
+            b_rows += 1;
+            const key = try snapJoinKey(aa, &seen, &f);
+            const ar = a_map.get(key) orelse continue;
+            joined += 1;
+            const b_ok = std.mem.eql(u8, f[6], "correct");
+            const a_ok = std.mem.eql(u8, ar.outcome, "correct");
+            if (b_ok) b_correct_joined += 1;
+            if (a_ok) a_correct_joined += 1;
+            if (std.mem.eql(u8, ar.want, f[4])) continue;
+            differ += 1;
+            if (a_ok) differ_ez_a += 1;
+            if (b_ok) differ_ez_b += 1;
+            if (a_ok and examples.items.len < 12 and examples.items.len * 997 <= differ) {
+                try examples.append(aa, .{ .file = f[0], .expr = f[3], .a = ar.want, .b = f[4], .got = f[5] });
+            }
+        }
+    }
+    const a_rows = a_map.count();
+    std.debug.print("\n════ Reference diff ════\n", .{});
+    std.debug.print("  A: {s}  ({d} rows)\n  B: {s}  ({d} rows)\n\n", .{ a_path, a_rows, b_path, b_rows });
+    std.debug.print("  joined rows (file, section, line, expr, occurrence) : {d}\n", .{joined});
+    std.debug.print("  only in A : {d}\n  only in B : {d}\n", .{ a_rows - joined, b_rows - joined });
+    std.debug.print("  joined rows where ez is correct  vs A: {d}   vs B: {d}\n", .{ a_correct_joined, b_correct_joined });
+    std.debug.print("\n  A/B disagree on the normalised type : {d}\n", .{differ});
+    std.debug.print("  ├─ ez matches A (not an ez bug vs B) : {d}\n", .{differ_ez_a});
+    std.debug.print("  ├─ ez matches B                      : {d}\n", .{differ_ez_b});
+    std.debug.print("  └─ ez matches neither                : {d}\n", .{differ - differ_ez_a - differ_ez_b});
+    for (examples.items) |e| {
+        std.debug.print("\n  e.g. {s}: `{s}`\n    A:  {s}\n    B:  {s}\n    ez: {s}\n", .{
+            e.file, ellipsis(e.expr, 60), ellipsis(e.a, 70), ellipsis(e.b, 70), ellipsis(e.got, 70),
+        });
+    }
+    std.debug.print("\n════════════════════════\n", .{});
 }
 
 // ── Diff drilldown: filter by transition category and/or got value ─────────────
@@ -1411,7 +1625,7 @@ fn buildUnitSection(
         const include = if (entries_only) |only| (si == only) else true;
         if (include) {
             for (sec.entries) |e| {
-                try all_entries.append(arena, .{ .line = e.line + line_offset, .expr = e.expr, .type_str = e.type_str });
+                try all_entries.append(arena, .{ .line = e.line + line_offset, .expr = e.expr, .type_str = e.type_str, .split = e.split });
             }
         }
         try mod_files.append(arena, .{
@@ -1480,10 +1694,30 @@ fn typeCategory(t: []const u8) []const u8 {
 
 // ── baseline parsing ───────────────────────────────────────────────────────
 
+/// How an entry's `expr : type` body was split.  tsc 6 baselines carry a
+/// `>   : ^^^^` underline whose first `^` column is the exact boundary; tsgo
+/// (TypeScript 7) baselines have no underline, so the boundary is resolved
+/// against the reconstructed source (see `splitBySource`).
+const SplitKind = enum(u8) {
+    /// tsc format: boundary from the underline's first `^` column.
+    caret,
+    /// tsgo format: the body has a single ` : `, or exactly one ` : ` split has
+    /// a well-formed type side and an expression side found verbatim in the
+    /// source at the entry's line.
+    unique,
+    /// tsgo format: more than one split fits; scored by the leftmost fit.
+    ambiguous,
+    /// Several ` : ` and no split's expression side is found in the source (or,
+    /// in tsc format, there was no underline); scored by the leftmost
+    /// well-formed type split.
+    unmatched,
+};
+
 const Entry = struct {
     line: u32,
     expr: []const u8,
     type_str: []const u8,
+    split: SplitKind = .caret,
 };
 
 const Section = struct {
@@ -1493,6 +1727,23 @@ const Section = struct {
     /// For a combined multi-file group: each constituent section's byte span in
     /// `source` (for the checker's in-memory module resolver).  Empty otherwise.
     module_files: []const ez.ModuleFile = &.{},
+};
+
+/// Agreement between the source-based (tsgo) splitter and the underline (tsc)
+/// boundary, measured on tsc 6 baselines where the underline is ground truth.
+/// This is the splitter's own test: every tsc run re-measures it.
+/// ORACLE_SPLIT_DEBUG=1: print every split-check disagreement (tsc runs).
+var split_debug = false;
+
+pub const SplitCheck = struct {
+    total: u64 = 0,
+    unique_agree: u64 = 0,
+    unique_disagree: u64 = 0,
+    ambiguous_agree: u64 = 0,
+    ambiguous_disagree: u64 = 0,
+    unmatched_agree: u64 = 0,
+    unmatched_disagree: u64 = 0,
+    none: u64 = 0,
 };
 
 fn isDecoration(body: []const u8) bool {
@@ -1509,7 +1760,9 @@ fn isSectionHeader(l: []const u8) bool {
     return l.len >= 8 and std.mem.startsWith(u8, l, "=== ") and std.mem.endsWith(u8, l, " ===");
 }
 
-fn splitEntry(entry_body: []const u8, deco_body: ?[]const u8) ?struct { expr: []const u8, type_str: []const u8 } {
+const Split = struct { expr: []const u8, type_str: []const u8, kind: SplitKind = .caret };
+
+fn splitEntry(entry_body: []const u8, deco_body: ?[]const u8) ?Split {
     if (deco_body) |deco| {
         const caret = std.mem.indexOfScalar(u8, deco, '^') orelse return null;
         if (caret >= entry_body.len) return null;
@@ -1524,12 +1777,131 @@ fn splitEntry(entry_body: []const u8, deco_body: ?[]const u8) ?struct { expr: []
     const expr = std.mem.trim(u8, entry_body[0..idx], " ");
     const type_str = std.mem.trim(u8, entry_body[idx + 3 ..], " \r");
     if (type_str.len == 0) return null;
-    return .{ .expr = expr, .type_str = type_str };
+    return .{ .expr = expr, .type_str = type_str, .kind = .unmatched };
 }
 
-fn collectSection(arena: std.mem.Allocator, name: []const u8, body: []const []const u8) !Section {
+/// Could `ty` be a whole printed type?  The type printer emits ` : ` only inside
+/// a conditional type (`A extends B ? C : D`) or inside a quoted literal, so
+/// outside quotes every ` : ` must close an earlier ` ? `, and brackets must
+/// balance.  This rejects every split that cuts a ternary or a parenthesised
+/// expression in half (`a ? b` / `c : number`).
+fn typeWellFormed(ty: []const u8) bool {
+    var depth: i32 = 0;
+    var open_q: u32 = 0;
+    var i: usize = 0;
+    while (i < ty.len) {
+        const c = ty[i];
+        switch (c) {
+            '"', '\'', '`' => {
+                i += 1;
+                while (i < ty.len and ty[i] != c) : (i += 1) {
+                    if (ty[i] == '\\') i += 1;
+                }
+                if (i >= ty.len) return false;
+                i += 1;
+                continue;
+            },
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => {
+                depth -= 1;
+                if (depth < 0) return false;
+            },
+            ' ' => {
+                if (std.mem.startsWith(u8, ty[i..], " ? ")) open_q += 1;
+                if (std.mem.startsWith(u8, ty[i..], " : ")) {
+                    if (open_q == 0) return false;
+                    open_q -= 1;
+                }
+            },
+            else => {},
+        }
+        i += 1;
+    }
+    return depth == 0;
+}
+
+fn isIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80;
+}
+
+/// Does `expr` occur in `source` starting at some column of the line
+/// `[ls, le)`?  Line breaks in the source are skipped, as the baseline walker
+/// deletes them from multi-line node text.  Identifier boundaries are respected
+/// so `a` does not match the start of `ab`.
+fn exprInLine(source: []const u8, ls: usize, le: usize, expr: []const u8) bool {
+    if (expr.len == 0) return false;
+    var c = ls;
+    while (c < le) : (c += 1) {
+        if (source[c] != expr[0]) continue;
+        if (c > ls and isIdentChar(expr[0]) and isIdentChar(source[c - 1])) continue;
+        var i = c;
+        var j: usize = 0;
+        while (j < expr.len and i < source.len) {
+            const sc = source[i];
+            if (sc == '\n' or sc == '\r') {
+                i += 1;
+                continue;
+            }
+            if (sc != expr[j]) break;
+            i += 1;
+            j += 1;
+        }
+        if (j != expr.len) continue;
+        if (i < source.len and isIdentChar(expr[expr.len - 1]) and isIdentChar(source[i])) continue;
+        return true;
+    }
+    return false;
+}
+
+/// tsgo split.  With a single ` : ` there is nothing to choose.  Otherwise try
+/// every ` : ` boundary; keep those whose type side is well-formed and whose
+/// expression side appears in the source at the entry's line.  One fit →
+/// `.unique`; several → `.ambiguous` (leftmost fit kept as the best guess);
+/// none → `.unmatched` (leftmost well-formed type split).
+fn splitBySource(source: []const u8, starts: []const u32, line: u32, body: []const u8) ?Split {
+    if (line >= starts.len) return null;
+    // A single ` : ` leaves no choice (this includes the empty expression of
+    // an error-recovery node, `> : any`).
+    if (std.mem.count(u8, body, " : ") == 1) {
+        const idx = std.mem.indexOf(u8, body, " : ").?;
+        const ty = std.mem.trim(u8, body[idx + 3 ..], " \r");
+        if (ty.len == 0) return null;
+        return .{ .expr = std.mem.trim(u8, body[0..idx], " "), .type_str = ty, .kind = .unique };
+    }
+    const ls: usize = starts[line];
+    const le: usize = if (line + 1 < starts.len) starts[line + 1] - 1 else source.len;
+    var n_fit: u32 = 0;
+    var best: ?Split = null;
+    var first_typeok: ?Split = null;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, body, pos, " : ")) |idx| : (pos = idx + 1) {
+        const expr = std.mem.trim(u8, body[0..idx], " ");
+        const ty = std.mem.trim(u8, body[idx + 3 ..], " \r");
+        if (expr.len == 0 or ty.len == 0) continue;
+        if (!typeWellFormed(ty)) continue;
+        if (first_typeok == null) first_typeok = .{ .expr = expr, .type_str = ty, .kind = .unmatched };
+        if (!exprInLine(source, ls, le, expr)) continue;
+        n_fit += 1;
+        if (best == null) best = .{ .expr = expr, .type_str = ty, .kind = .unique };
+    }
+    if (best) |b| {
+        var r = b;
+        if (n_fit > 1) r.kind = .ambiguous;
+        return r;
+    }
+    if (first_typeok) |f| return f;
+    var r = splitEntry(body, null) orelse return null;
+    r.kind = .unmatched;
+    return r;
+}
+
+fn collectSection(arena: std.mem.Allocator, name: []const u8, body: []const []const u8, format: RefFormat, check: ?*SplitCheck) !Section {
     var src_lines = std.ArrayList([]const u8).empty;
     var entries = std.ArrayList(Entry).empty;
+    // Entries whose split is resolved against the full source once it is known
+    // (a multi-line expression continues on source lines that follow it).
+    const Pending = struct { line: u32, body: []const u8, caret: ?Split };
+    var pending = std.ArrayList(Pending).empty;
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
         const line = body[i];
@@ -1540,28 +1912,78 @@ fn collectSection(arena: std.mem.Allocator, name: []const u8, body: []const []co
                 std.mem.indexOf(u8, entry_body, " :") == null) continue;
             if (src_lines.items.len == 0) continue;
             const src_line: u32 = @intCast(src_lines.items.len - 1);
-            const deco: ?[]const u8 = blk: {
-                if (i + 1 < body.len and body[i + 1].len > 0 and body[i + 1][0] == '>') {
-                    const nb = body[i + 1][1..];
-                    if (isDecoration(nb)) break :blk nb;
-                }
-                break :blk null;
-            };
-            if (splitEntry(entry_body, deco)) |se| {
-                try entries.append(arena, .{ .line = src_line, .expr = se.expr, .type_str = se.type_str });
+            switch (format) {
+                .tsc => {
+                    const deco: ?[]const u8 = blk: {
+                        if (i + 1 < body.len and body[i + 1].len > 0 and body[i + 1][0] == '>') {
+                            const nb = body[i + 1][1..];
+                            if (isDecoration(nb)) break :blk nb;
+                        }
+                        break :blk null;
+                    };
+                    const se = splitEntry(entry_body, deco);
+                    if (se) |s| {
+                        try entries.append(arena, .{ .line = src_line, .expr = s.expr, .type_str = s.type_str, .split = s.kind });
+                    }
+                    if (check != null and deco != null) {
+                        try pending.append(arena, .{ .line = src_line, .body = entry_body, .caret = se });
+                    }
+                },
+                .tsgo => try pending.append(arena, .{ .line = src_line, .body = entry_body, .caret = null }),
             }
         } else {
             try src_lines.append(arena, line);
         }
     }
+    const source = try std.mem.join(arena, "\n", src_lines.items);
+    if (pending.items.len > 0) {
+        const starts = try lineStarts(arena, source);
+        for (pending.items) |p| {
+            const r = splitBySource(source, starts, p.line, p.body);
+            switch (format) {
+                .tsgo => if (r) |s| {
+                    if (split_debug and s.kind != .unique) std.debug.print("split {s} {s}:{d}\n  `{s}` : `{s}`\n", .{ @tagName(s.kind), name, p.line, s.expr, s.type_str });
+                    try entries.append(arena, .{ .line = p.line, .expr = s.expr, .type_str = s.type_str, .split = s.kind });
+                },
+                .tsc => {
+                    const ck = check.?;
+                    const truth = p.caret orelse continue;
+                    ck.total += 1;
+                    const s = r orelse {
+                        ck.none += 1;
+                        continue;
+                    };
+                    const agree = std.mem.eql(u8, s.expr, truth.expr) and std.mem.eql(u8, s.type_str, truth.type_str);
+                    if (!agree and split_debug) std.debug.print("split-check {s}:{d} {s}\n  caret: `{s}` : `{s}`\n  src:   `{s}` : `{s}`\n", .{ name, p.line, @tagName(s.kind), truth.expr, truth.type_str, s.expr, s.type_str });
+                    switch (s.kind) {
+                        .unique => if (agree) {
+                            ck.unique_agree += 1;
+                        } else {
+                            ck.unique_disagree += 1;
+                        },
+                        .ambiguous => if (agree) {
+                            ck.ambiguous_agree += 1;
+                        } else {
+                            ck.ambiguous_disagree += 1;
+                        },
+                        .unmatched, .caret => if (agree) {
+                            ck.unmatched_agree += 1;
+                        } else {
+                            ck.unmatched_disagree += 1;
+                        },
+                    }
+                },
+            }
+        }
+    }
     return .{
         .name = name,
-        .source = try std.mem.join(arena, "\n", src_lines.items),
+        .source = source,
         .entries = try entries.toOwnedSlice(arena),
     };
 }
 
-fn parseSections(arena: std.mem.Allocator, content: []const u8) ![]Section {
+fn parseSections(arena: std.mem.Allocator, content: []const u8, format: RefFormat, check: ?*SplitCheck) ![]Section {
     var lines = std.ArrayList([]const u8).empty;
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |l| try lines.append(arena, std.mem.trimEnd(u8, l, "\r"));
@@ -1579,7 +2001,7 @@ fn parseSections(arena: std.mem.Allocator, content: []const u8) ![]Section {
         i += 1;
         const start = i;
         while (i < lines.items.len and !isSectionHeader(lines.items[i])) : (i += 1) {}
-        try sections.append(arena, try collectSection(arena, name, lines.items[start..i]));
+        try sections.append(arena, try collectSection(arena, name, lines.items[start..i], format, check));
     }
     return sections.toOwnedSlice(arena);
 }
@@ -1781,6 +2203,10 @@ const SecResult = struct {
     prim_gap: u32 = 0,
     prim_nonode: u32 = 0,
     prim_ambiguous: u32 = 0,
+    split_ambiguous: u32 = 0,
+    split_unmatched: u32 = 0,
+    split_ambiguous_match: u32 = 0,
+    split_unmatched_match: u32 = 0,
 };
 
 fn isGapType(s: []const u8) bool {
@@ -2121,6 +2547,11 @@ fn evalSectionInner(arena: std.mem.Allocator, sec: Section, lang: Language, chec
     var keybuf: [128]u8 = undefined;
     for (sec.entries) |e| {
         res.seen += 1;
+        switch (e.split) {
+            .ambiguous => res.split_ambiguous += 1,
+            .unmatched => res.split_unmatched += 1,
+            else => {},
+        }
         const want = try normalizeType(arena, e.type_str);
         const is_prim = isPrimitiveType(want);
         if (is_prim) res.prim_seen += 1;
@@ -2162,6 +2593,11 @@ fn evalSectionInner(arena: std.mem.Allocator, sec: Section, lang: Language, chec
             // Correct.
             res.match += 1;
             if (is_prim) res.prim_match += 1;
+            switch (e.split) {
+                .ambiguous => res.split_ambiguous_match += 1,
+                .unmatched => res.split_unmatched_match += 1,
+                else => {},
+            }
             if (coll.snap) |sw| sw.writeRow(coll.current_file, sec.name, e.line, e.expr, want, got_norm, "correct");
         } else if (isGapType(got_norm)) {
             // ez returned a gap type where tsc has a concrete type.
@@ -2214,6 +2650,8 @@ pub fn printReport(res: Result) void {
     std.debug.print("══════════════════════════════════════════════════════════════\n", .{});
     std.debug.print(" ez-checker × TypeScript corpus oracle\n", .{});
     std.debug.print("══════════════════════════════════════════════════════════════\n", .{});
+    std.debug.print(" reference            : {s}\n", .{res.ref.name});
+    std.debug.print(" metric               : normalised exact match (union members sorted on both sides)\n", .{});
     std.debug.print(" files                : {d}\n", .{s.files_seen});
     std.debug.print(" sections             : {d} total\n", .{s.sections_seen});
     std.debug.print("   ├─ evaluated       : {d}\n", .{s.sections_eval});
@@ -2229,6 +2667,16 @@ pub fn printReport(res: Result) void {
     std.debug.print("   ├─ coverage gap     : {d:>7}  (ez = error/unknown/any — unmodeled)\n", .{s.gap});
     std.debug.print("   ├─ no ez node       : {d:>7}  (no comparable node — anchoring gap)\n", .{all_nonode});
     std.debug.print("   └─ ambiguous anchor : {d:>7}  (conflicting ez nodes — excluded)\n", .{s.ambiguous});
+    if (res.ref.format == .tsgo) {
+        // tsgo baselines have no underline: report how many rows were split on
+        // a best guess, and the rate with them removed from both sides.
+        const ua_seen = s.seen - s.split_ambiguous - s.split_unmatched;
+        const ua_match = s.match - s.split_ambiguous_match - s.split_unmatched_match;
+        std.debug.print("   expr/type split (no underline in tsgo baselines):\n", .{});
+        std.debug.print("   ├─ ambiguous split  : {d:>7}  (several splits fit — leftmost scored; {d} correct)\n", .{ s.split_ambiguous, s.split_ambiguous_match });
+        std.debug.print("   ├─ unmatched split  : {d:>7}  (expr not found in source — best guess; {d} correct)\n", .{ s.split_unmatched, s.split_unmatched_match });
+        std.debug.print("   └─ confirmed splits : {d:>7}/{d:<7} ({d:.1}%)  (rate without the two rows above)\n", .{ ua_match, ua_seen, pct(ua_match, ua_seen) });
+    }
     std.debug.print("──────────────────────────────────────────────────────────────\n", .{});
     std.debug.print(" PRIMITIVE sub-metric  (string/number/boolean/literal/union-of-above)\n", .{});
     std.debug.print("   ├─ correct         : {d:>7}/{d:<7}  ({d:.1}%)\n", .{ s.prim_match, s.prim_seen, pct(s.prim_match, s.prim_seen) });
@@ -2236,6 +2684,18 @@ pub fn printReport(res: Result) void {
     std.debug.print("   ├─ coverage gap    : {d:>7}\n", .{s.prim_gap});
     std.debug.print("   ├─ no ez node      : {d:>7}\n", .{s.prim_nonode});
     std.debug.print("   └─ ambiguous       : {d:>7}\n", .{s.prim_ambiguous});
+
+    if (res.ref.format == .tsc and s.split_check.total > 0) {
+        // The tsgo splitter, re-run on tsc rows where the underline gives the
+        // true boundary.
+        const c = s.split_check;
+        std.debug.print("──────────────────────────────────────────────────────────────\n", .{});
+        std.debug.print(" tsgo splitter self-check (vs tsc underline, {d} rows):\n", .{c.total});
+        std.debug.print("   ├─ unique    : {d:>7} agree  {d:>5} disagree\n", .{ c.unique_agree, c.unique_disagree });
+        std.debug.print("   ├─ ambiguous : {d:>7} agree  {d:>5} disagree\n", .{ c.ambiguous_agree, c.ambiguous_disagree });
+        std.debug.print("   ├─ unmatched : {d:>7} agree  {d:>5} disagree\n", .{ c.unmatched_agree, c.unmatched_disagree });
+        std.debug.print("   └─ no split  : {d:>7}\n", .{c.none});
+    }
 
     // Per-language conformance (primitive sub-metric).
     std.debug.print("──────────────────────────────────────────────────────────────\n", .{});
@@ -2283,6 +2743,10 @@ pub fn main(init: std.process.Init) !void {
     var diff_got_filter: ?[]const u8 = null; // --got-contains str
     var do_diff_cat      = false;
     var do_trace         = false;
+    var ref_name:        ?[]const u8 = null; // --ref tsgo|tsc (overrides ORACLE_REF)
+    var ref_diff_a:      ?[]const u8 = null; // --ref-diff tsc.tsv tsgo.tsv
+    var ref_diff_b:      ?[]const u8 = null;
+    var print_ref_sha    = false;            // --reference-sha256
 
     var positionals = std.ArrayList([]const u8).empty;
 
@@ -2320,6 +2784,13 @@ pub fn main(init: std.process.Init) !void {
             ai += 1; if (ai < args.len) diff_got_filter = std.mem.span(args[ai]);
         } else if (std.mem.eql(u8, a, "--dump")) {
             ai += 1; if (ai < args.len) dump_filter = std.mem.span(args[ai]);
+        } else if (std.mem.eql(u8, a, "--ref")) {
+            ai += 1; if (ai < args.len) ref_name = std.mem.span(args[ai]);
+        } else if (std.mem.eql(u8, a, "--ref-diff")) {
+            ai += 1; if (ai < args.len) ref_diff_a = std.mem.span(args[ai]);
+            ai += 1; if (ai < args.len) ref_diff_b = std.mem.span(args[ai]);
+        } else if (std.mem.eql(u8, a, "--reference-sha256")) {
+            print_ref_sha = true;
         } else if (std.mem.eql(u8, a, "--filter")) {
             ai += 1; if (ai < args.len) filter_override = std.mem.span(args[ai]);
         } else if (std.mem.eql(u8, a, "--trace")) {
@@ -2352,6 +2823,11 @@ pub fn main(init: std.process.Init) !void {
         });
     }
 
+    // --ref-diff mode: rows where the two references disagree on the type.
+    if (ref_diff_a != null and ref_diff_b != null) {
+        return runRefDiff(init.io, init.gpa, ref_diff_a.?, ref_diff_b.?);
+    }
+
     // --diff mode: offline analysis of two snapshots, no sweep needed.
     if (diff_before != null and diff_after != null) {
         return runDiff(init.io, init.gpa, diff_before.?, diff_after.?);
@@ -2366,8 +2842,34 @@ pub fn main(init: std.process.Init) !void {
         snap.?.writeHeader();
     }
 
+    split_debug = getEnv("ORACLE_SPLIT_DEBUG") != null;
+    const ref: Reference = blk: {
+        const sel = ref_name orelse getEnv("ORACLE_REF");
+        const fmt: ?RefFormat = if (sel) |n| (std.meta.stringToEnum(RefFormat, n) orelse {
+            std.debug.print("error: unknown reference '{s}' (expected tsgo or tsc)\n", .{n});
+            return error.UnknownReference;
+        }) else null;
+        if (getEnv("ORACLE_DIR")) |d| {
+            // Ad-hoc directory: the format defaults from its shape.
+            const root = tsRoot(d);
+            break :blk .{
+                .name = d,
+                .format = fmt orelse (if (root != null) RefFormat.tsc else RefFormat.tsgo),
+                .dirs = try init.gpa.dupe([]const u8, &.{d}),
+                .ts_root = root,
+            };
+        }
+        break :blk if ((fmt orelse .tsgo) == .tsc) TSC_REF else TSGO_REF;
+    };
+
+    if (print_ref_sha) {
+        const h = try referenceSha256(init.io, init.gpa, ref);
+        std.debug.print("{s}\n", .{&h});
+        return;
+    }
+
     const opts = Options{
-        .ref_dir = getEnv("ORACLE_DIR") orelse REF_DIR,
+        .ref = ref,
         .filter = filter_override orelse dump_filter orelse getEnv("ORACLE_FILTER"),
         .skip = getEnv("ORACLE_SKIP"),
         .limit = blk: {
@@ -2382,7 +2884,7 @@ pub fn main(init: std.process.Init) !void {
 
     var res = run(opts) catch |err| {
         std.debug.print("error: corpus sweep failed: {s}\n", .{@errorName(err)});
-        std.debug.print("(run from the ez-checker repo root so the typescript/ submodule is reachable)\n", .{});
+        std.debug.print("(run from the ez-checker repo root; tsgo: fetch the reference with oracle/fetch-tsgo.sh; tsc: check out the typescript/ submodule)\n", .{});
         return err;
     };
     defer res.deinit();
@@ -2404,25 +2906,50 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("wrote {s}  ({d} rows)\n", .{ sp, std.mem.count(u8, snap.?.buf.items, "\n") - 1 });
     }
 
-    if (save_baseline) try writeBaseline(init.io, init.gpa, res.stats);
+    if (save_baseline) {
+        if (ref.format != .tsgo or ref.dirs.ptr != TSGO_REF.dirs.ptr or opts.filter != null or opts.skip != null or opts.limit != std.math.maxInt(usize)) {
+            std.debug.print("error: --save-baseline needs a full, unfiltered sweep of the tsgo reference\n", .{});
+            return error.BaselineNeedsFullTsgoSweep;
+        }
+        try writeBaseline(init.io, init.gpa, res.stats);
+    }
 }
 
 fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
     const all_nonode = s.seen - s.comparable - s.ambiguous;
+    // The pin (tag/commits) is carried over from the lock this binary embeds;
+    // the hash is recomputed from the reference actually swept.
+    const sha = try referenceSha256(io, gpa, TSGO_REF);
     const content = try std.fmt.allocPrint(gpa,
         \\# ez-checker × TypeScript corpus conformance ratchet.
         \\#
-        \\# Generated by `zig build save-baseline` — DO NOT hand-edit. Enforced by
-        \\# `zig build test-oracle`; the test FAILS if conformance regresses:
+        \\# Generated by `zig build save-baseline` — DO NOT hand-edit (except the
+        \\# reference_tag / reference_commit / reference_cases_commit lines when
+        \\# moving the pin; see oracle/README.md). Enforced by `zig build test-oracle`;
+        \\# the test FAILS if the reference differs from the pin or conformance regresses:
+        \\#   * reference_sha256 differs from the swept tsgo baselines
         \\#   * match drops below match_min            (fewer correct answers — all types)
         \\#   * wrong rises above wrong_max            (more wrong concrete answers — all types)
         \\#   * prim_match drops below prim_match_min  (primitive sub-metric floor)
         \\#   * sections_eval drops below sections_eval_min
         \\#   * any section raises a pipeline error
         \\#
+        \\# Reference: TypeScript 7 (tsgo) .types baselines, microsoft/TypeScript
+        \\# tsc/testdata/baselines/reference/submodule/{{compiler,conformance}} at
+        \\# reference_commit; test sources from tsc/_submodules/TypeScript at
+        \\# reference_cases_commit. reference_sha256 = sha256 over the sorted
+        \\# `<sha256>  <suite>/<file>.types` lines (see referenceSha256 in oracle.zig).
+        \\#
+        \\# Metric: normalised exact match (unions sorted) — union members are sorted on
+        \\# both sides: top-level unions/intersections, `(A | B)[]`, `Name<A | B>`.
         \\# Full corpus snapshot:
         \\#   all-types correct = {d}/{d} ({d:.1}%)   wrong = {d}   gap = {d}   no-node = {d}   ambig = {d}
         \\#   primitive correct = {d}/{d} ({d:.1}%)   wrong = {d}   gap = {d}   no-node = {d}
+        \\#   split: ambiguous = {d} ({d} correct)   unmatched = {d} ({d} correct)
+        \\reference_tag {s}
+        \\reference_commit {s}
+        \\reference_cases_commit {s}
+        \\reference_sha256 {s}
         \\sections_eval_min {d}
         \\match_min {d}
         \\wrong_max {d}
@@ -2434,6 +2961,9 @@ fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
         s.wrong,      s.gap,       all_nonode, s.ambiguous,
         s.prim_match, s.prim_seen, pct(s.prim_match, s.prim_seen),
         s.prim_wrong, s.prim_gap,  s.prim_nonode,
+        s.split_ambiguous, s.split_ambiguous_match, s.split_unmatched, s.split_unmatched_match,
+        try lockString("reference_tag"), try lockString("reference_commit"),
+        try lockString("reference_cases_commit"), &sha,
         s.sections_eval, s.match, s.wrong, s.prim_match, s.prim_wrong,
     });
     defer gpa.free(content);
@@ -2447,6 +2977,17 @@ fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
 // ════════════════════════════════════════════════════════════════════════════
 
 const baseline_lock = @embedFile("oracle/baseline.lock");
+
+fn lockString(key: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, baseline_lock, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        if (std.mem.eql(u8, line[0..sp], key)) return std.mem.trim(u8, line[sp + 1 ..], " ");
+    }
+    return error.LockKeyMissing;
+}
 
 fn lockValue(key: []const u8) !u64 {
     var it = std.mem.splitScalar(u8, baseline_lock, '\n');
@@ -2462,9 +3003,25 @@ fn lockValue(key: []const u8) !u64 {
 }
 
 test "oracle: TypeScript corpus conformance (ratchet)" {
+    // The reference must be exactly the pinned one, or the floors mean nothing.
+    {
+        var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+        defer threaded.deinit();
+        const got = referenceSha256(threaded.io(), std.testing.allocator, TSGO_REF) catch |err| {
+            std.debug.print("cannot read the tsgo reference ({s}); fetch it with " ++
+                "`oracle/fetch-tsgo.sh` and run `zig build test-oracle` from the repo root\n", .{@errorName(err)});
+            return err;
+        };
+        const want = try lockString("reference_sha256");
+        if (!std.mem.eql(u8, &got, want)) {
+            std.debug.print("REFERENCE MISMATCH: tsgo/ baselines hash to {s}, oracle/baseline.lock pins {s}\n" ++
+                "(re-run oracle/fetch-tsgo.sh)\n", .{ &got, want });
+            return error.ReferenceMismatch;
+        }
+    }
     var res = run(.{}) catch |err| {
-        std.debug.print("corpus sweep failed ({s}); is the typescript/ submodule checked out " ++
-            "and are you running `zig build test-oracle` from the repo root?\n", .{@errorName(err)});
+        std.debug.print("corpus sweep failed ({s}); fetch the tsgo reference with " ++
+            "oracle/fetch-tsgo.sh and run `zig build test-oracle` from the repo root\n", .{@errorName(err)});
         return err;
     };
     defer res.deinit();
