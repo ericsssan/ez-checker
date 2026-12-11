@@ -2,33 +2,103 @@
 
 ez-checker's **true test suite** is its conformance against the TypeScript
 compiler's own test corpus — the same corpus TypeScript uses to test itself.
-`tsc` is the ground-truth oracle. No hand-written assumptions, no cherry-picking:
-every `.types` baseline records the type `tsc` inferred for every expression, and
-the suite checks ez-checker against all of them at once.
+The compiler is the ground-truth oracle. No hand-written assumptions, no
+cherry-picking: every `.types` baseline records the type the compiler inferred
+for every expression, and the suite checks ez-checker against all of them at once.
+
+## The reference — TypeScript 7 (tsgo)
+
+The oracle scores against **TypeScript 7, the Go compiler ("tsgo")**, which now
+lives in `microsoft/TypeScript` under `tsc/`. The pin is in
+`oracle/baseline.lock`:
+
+| key | value |
+| --- | --- |
+| `reference_tag` | `v7.0.2` |
+| `reference_commit` | `1e4744d68260a7cb91b62b12edc3f6a2187faaf1` — baselines in `tsc/testdata/baselines/reference/submodule/{compiler,conformance}/*.types` (12,155 files) |
+| `reference_cases_commit` | `4d4f005c8541e0255a9d8791205fdce326e462bc` — the `tsc/_submodules/TypeScript` gitlink at that commit; `tests/cases` sources, read only for `// @option` lines |
+| `reference_sha256` | sha256 of the baseline set (below) |
+
+Fetch it (sparse, blobless, ~120 MB, into the git-ignored `tsgo/`):
+
+```
+oracle/fetch-tsgo.sh
+```
+
+#### `reference_sha256` recipe
+
+This is the single definition; `fetch-tsgo.sh` and `referenceSha256` in
+`oracle.zig` implement it, and ts-conformance's `corpus.lock` copies it.
+
+1. **Path list:** in `tsc/testdata/baselines/reference/submodule` at the pinned
+   commit, every regular file whose name ends in `.types` directly inside
+   `compiler/` or `conformance/` (not in subdirectories), written as
+   `<suite>/<file>`, e.g. `compiler/arrayLiteral1.types`.
+2. **Order:** sorted bytewise (`LC_ALL=C sort`).
+3. **Lines:** for each path, `<hex>  <suite>/<file>\n` — the file's sha256 as
+   64 lowercase hex digits, two spaces, the path, a newline (`shasum -a 256`
+   text format).
+4. **Hash:** sha256 of the concatenated lines, as 64 lowercase hex digits.
+
+```
+cd tsc/testdata/baselines/reference/submodule
+find compiler conformance -maxdepth 1 -type f -name '*.types' | LC_ALL=C sort |
+  tr '\n' '\0' | xargs -0 shasum -a 256 | shasum -a 256
+```
+
+`fetch-tsgo.sh`, `oracle --reference-sha256` and `zig build test-oracle` all
+compute it and refuse a reference that does not match the pin. This is the
+value ts-conformance's `corpus.lock` is meant to share, so both projects trust
+one committed hash.
+
+**Moving the pin** (a release tag only): edit `reference_tag`,
+`reference_commit` and `reference_cases_commit` in the lock (the only lines
+edited by hand), run `oracle/fetch-tsgo.sh --no-verify --print`, then
+`zig build save-baseline`, which rewrites the lock with the new hash and floors.
+Say in the PR that the numbers moved because the reference did.
+
+### The tsc 6 reference (transition)
+
+The tsc 6 baselines in the `typescript/` submodule (`microsoft/TypeScript`
+`7539c04d`) are still supported: `zig build run-oracle -- --ref tsc` (or
+`ORACLE_REF=tsc`). They are not gated; the README reports both rates while the
+move settles. To list rows where the two references disagree on the type —
+rows that are not ez-checker bugs — snapshot both and diff them:
+
+```
+zig build oracle-snapshot -- tsc.tsv --ref tsc
+zig build oracle-snapshot -- tsgo.tsv
+zig build oracle-ref-diff -- tsc.tsv tsgo.tsv
+```
+
+TypeScript's own list of accepted tsc 6 → tsgo baseline changes is
+`tsc/testdata/submoduleAccepted.txt` (fetched alongside the baselines).
 
 ## The gate — `zig build test-oracle`
 
-The headline test (`oracle_test.zig` → `oracle_corpus.zig`) sweeps **every**
-single-section `.types` baseline in the vendored submodule
-(`typescript/tests/baselines/reference/`, ~14k files), compares ez-checker's
-inferred type for every expression against `tsc`, and **fails the build on any
-regression** against the committed baseline (`oracle/baseline.lock`):
+The headline test (the `test` block in `oracle.zig`) checks that `tsgo/` is
+exactly the pinned reference, sweeps **every** `.types` baseline in it (16k
+sections), compares ez-checker's inferred type for every expression against
+tsgo's, and **fails the build on any regression** against the committed
+baseline (`oracle/baseline.lock`):
 
-- `prim_match` drops below `prim_match_min` — fewer correct answers
-- `prim_wrong` rises above `prim_wrong_max` — more wrong concrete answers
+- `reference_sha256` differs from the swept baselines — wrong reference
+- `match` drops below `match_min` — fewer correct answers
+- `wrong` rises above `wrong_max` — more wrong concrete answers
+- `prim_match` drops below `prim_match_min`, `prim_wrong` rises above `prim_wrong_max`
 - `sections_eval` drops below `sections_eval_min` — sections silently stopped evaluating
 - any section raises a pipeline error — `sections_errored` must be 0
 
-It's a **one-way ratchet**. `oracle/baseline.lock` is **tool-generated, never
-hand-edited** — after a verified improvement, run:
+It's a **one-way ratchet**. `oracle/baseline.lock` is **tool-generated** (apart
+from the pin lines above) — after a verified improvement, run:
 
 ```
 zig build save-baseline
 ```
 
-which re-runs the sweep and overwrites the lock with the current numbers (also
-`oracle --save-baseline`). The sweep is deterministic (same counts every run) and
-takes a few seconds.
+which re-runs the tsgo sweep and overwrites the lock with the current numbers
+(also `oracle --save-baseline`; it refuses a filtered or tsc sweep). The sweep is
+deterministic (same counts every run).
 
 The whole oracle is one file, `oracle.zig` at the repo root: its `test` block is
 the gate (`test-oracle`) and its `main()` is the executable (`run-oracle` /
@@ -46,7 +116,8 @@ zig build run-oracle
 ### How it works
 
 A `.types` baseline interleaves each source line with `>expr : type` entries —
-one for every expression `tsc` typed:
+one for every expression the compiler typed. tsc 6 also writes an underline
+line under each entry:
 
 ```
 === file.ts ===
@@ -56,6 +127,15 @@ var x11 = foo([{a:0}]);
 >foo([{a:0}]) : string
 >             : ^^^^^^
 ...
+```
+
+tsgo writes the same entries without the `>    : ^^^^` underline lines:
+
+```
+=== file.ts ===
+var x11 = foo([{a:0}]);
+>x11 : string
+>foo([{a:0}]) : string
 ```
 
 Every `.types` file is split into its `=== name ===` sections (single- and
@@ -68,15 +148,34 @@ Per section, the sweep:
    parsing it makes AST node line-numbers and node source-text line up with the
    baseline with **zero realignment** — no need to read the original `.ts` or
    guess at stripped `// @directives`.
-2. **Extracts each `(expr, type)`** using the decoration line's first `^`
-   column as the expr/type boundary (the only reliable split, since both exprs
-   *and* types can contain `" : "` — ternaries, object-type literals, casts).
+2. **Extracts each `(expr, type)`**. Both exprs *and* types can contain
+   `" : "` (ternaries, conditional types, casts), so the boundary needs care:
+   - **tsc 6**: the underline's first `^` column.
+   - **tsgo** (no underline): with a single `" : "` there is no choice.
+     Otherwise every `" : "` is tried; a split *fits* when its type side is
+     well-formed (brackets balance; outside quotes every `" : "` closes an
+     earlier `" ? "` — the printer emits `" : "` only in conditional types) and
+     its expr side occurs verbatim in the source starting at some column of the
+     entry's line (line breaks removed, as the walker does). One fit is used;
+     several are counted as **ambiguous split** (leftmost scored); none as
+     **unmatched split** (leftmost well-formed type scored). Both stay in the
+     denominator, and the report also prints the rate without them.
+   - **Self-check**: every `--ref tsc` run re-runs the tsgo splitter on tsc 6
+     rows and compares with the underline. At this pin: 642,140 rows, 0
+     ambiguous; 123 disagreements, of which ~120 are tsc 6's *underline* being
+     off on non-ASCII lines (it counts UTF-16 units, the file is UTF-8 —
+     e.g. it splits `console.log(𝑀 + 𝑚) : void` as `console.log(𝑀 + 𝑚` / `) : void`) and 2 are the splitter guessing wrong on
+     error-recovery types (`(asyncIterable: any, : any, …)`).
+     `ORACLE_SPLIT_DEBUG=1` prints each case.
 3. **Runs ez-checker** and builds a `(line, node-source-text) → type` map over
    all AST nodes, using exact full-subtree spans (`node_end_toks` for the end,
    leftmost-leaf recursion for the start).
-4. **Compares** each baseline expression's `tsc` type against ez-checker's,
-   after normalizing simple unions (ez-checker sorts union members; `tsc` does
-   not).
+4. **Compares** each baseline expression's reference type against
+   ez-checker's — a **normalised** exact match (unions and intersections
+   sorted): members are sorted on
+   both sides (top-level unions and intersections, `(A | B)[]`,
+   `Name<A | B>`; nested unions are compared as printed), since ez-checker's
+   union order is not the compiler's.
 
 ### Reading the output — nothing is hidden
 
@@ -97,7 +196,7 @@ The **primitive subset** is the meaningful metric — the slice of the language
 ez-checker is built to model — and its four buckets *sum to the whole subset*, so
 the denominator can't be quietly shrunk to flatter the rate. Conformance =
 `correct / primitive-subset`. The honest failure modes are split out: **wrong
-concrete** is where ez confidently disagrees with `tsc` (real bugs); **coverage
+concrete** is where ez confidently disagrees with the reference (real bugs); **coverage
 gap** and **no ez node** are where ez doesn't (yet) model or anchor a
 construct. Structural gaps — non-code sections, over-large sources, ambiguous
 anchors — are all counted and printed rather than dropped silently.
@@ -117,7 +216,9 @@ example per row. This shows *where* ez diverges systematically (e.g. "ez returns
 | `ORACLE_SKIP=a,b` | Skip files whose name contains any listed substring |
 | `ORACLE_LIMIT=N`  | Stop after `N` files                               |
 | `ORACLE_PROGRESS=1`| Print each file as it's processed (locating hangs) |
+| `ORACLE_REF=tsc`  | Score against tsc 6 instead of tsgo (`--ref tsc`)  |
 | `ORACLE_DIR=path` | Use a different baseline directory (for debugging)  |
+| `ORACLE_SPLIT_DEBUG=1` | Print best-guess splits (tsgo) / split self-check disagreements (tsc) |
 
-The sweep is self-contained from the `.types` files — it never reads the
-original `.ts` sources.
+The type comparison is self-contained from the `.types` files; the original
+`tests/cases` sources are read only for their `// @option` directives.

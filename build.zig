@@ -137,6 +137,8 @@ pub fn build(b: *std.Build) void {
     // Always install (sync zig-out/bin/oracle) before running so that manual
     // `zig-out/bin/oracle --trace ...` invocations never see a stale binary.
     run_oracle.step.dependOn(&install_oracle.step);
+    // `zig build run-oracle -- --ref tsc` sweeps the tsc 6 reference instead.
+    run_oracle.addPassthruArgs();
     const run_oracle_step = b.step("run-oracle", "Sweep the TypeScript corpus and report conformance");
     run_oracle_step.dependOn(&run_oracle.step);
 
@@ -187,6 +189,14 @@ pub fn build(b: *std.Build) void {
     oracle_diff_cat.addPassthruArgs();
     const oracle_diff_cat_step = b.step("oracle-diff-cat", "Diff drilldown by category (zig build oracle-diff-cat -- before.tsv after.tsv [--cat c w] [--got str])");
     oracle_diff_cat_step.dependOn(&oracle_diff_cat.step);
+
+    // oracle-ref-diff: rows where the tsc 6 and tsgo references disagree.
+    //   zig build oracle-ref-diff -- tsc.tsv tsgo.tsv
+    const oracle_ref_diff = b.addRunArtifact(oracle_exe);
+    oracle_ref_diff.addArg("--ref-diff");
+    oracle_ref_diff.addPassthruArgs();
+    const oracle_ref_diff_step = b.step("oracle-ref-diff", "Rows where two references' snapshots disagree (zig build oracle-ref-diff -- tsc.tsv tsgo.tsv)");
+    oracle_ref_diff_step.dependOn(&oracle_ref_diff.step);
 
     // oracle-filter-snap: snapshot just files matching a pattern.
     //   zig build oracle-filter-snap -- pattern out.tsv
