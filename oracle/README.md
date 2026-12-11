@@ -25,16 +25,29 @@ Fetch it (sparse, blobless, ~120 MB, into the git-ignored `tsgo/`):
 oracle/fetch-tsgo.sh
 ```
 
-`reference_sha256` is defined so anyone can reproduce it with stock tools, from
-`tsc/testdata/baselines/reference/submodule` at the pinned commit:
+#### `reference_sha256` recipe
+
+This is the single definition; `fetch-tsgo.sh` and `referenceSha256` in
+`oracle.zig` implement it, and ts-conformance's `corpus.lock` copies it.
+
+1. **Path list:** in `tsc/testdata/baselines/reference/submodule` at the pinned
+   commit, every regular file whose name ends in `.types` directly inside
+   `compiler/` or `conformance/` (not in subdirectories), written as
+   `<suite>/<file>`, e.g. `compiler/arrayLiteral1.types`.
+2. **Order:** sorted bytewise (`LC_ALL=C sort`).
+3. **Lines:** for each path, `<hex>  <suite>/<file>\n` — the file's sha256 as
+   64 lowercase hex digits, two spaces, the path, a newline (`shasum -a 256`
+   text format).
+4. **Hash:** sha256 of the concatenated lines, as 64 lowercase hex digits.
 
 ```
-find compiler conformance -name '*.types' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
+cd tsc/testdata/baselines/reference/submodule
+find compiler conformance -maxdepth 1 -type f -name '*.types' | LC_ALL=C sort |
+  tr '\n' '\0' | xargs -0 shasum -a 256 | shasum -a 256
 ```
 
-i.e. sha256 over the `<sha256>  <suite>/<file>.types` lines sorted bytewise by
-path. `fetch-tsgo.sh`, `oracle --reference-sha256` and `zig build test-oracle`
-all compute it and refuse a reference that does not match the pin. This is the
+`fetch-tsgo.sh`, `oracle --reference-sha256` and `zig build test-oracle` all
+compute it and refuse a reference that does not match the pin. This is the
 value ts-conformance's `corpus.lock` is meant to share, so both projects trust
 one committed hash.
 
@@ -158,7 +171,8 @@ Per section, the sweep:
    all AST nodes, using exact full-subtree spans (`node_end_toks` for the end,
    leftmost-leaf recursion for the start).
 4. **Compares** each baseline expression's reference type against
-   ez-checker's — a **normalised** exact match: union members are sorted on
+   ez-checker's — a **normalised** exact match (unions and intersections
+   sorted): members are sorted on
    both sides (top-level unions and intersections, `(A | B)[]`,
    `Name<A | B>`; nested unions are compared as printed), since ez-checker's
    union order is not the compiler's.
