@@ -106,25 +106,26 @@ pub const CheckerOpts = struct {
     /// outermost `typeOf` call.  A query that would nest deeper (a
     /// pathologically deep expression or declaration chain) is cut short
     /// instead of overflowing the stack, and `Checker.depth_limit_hit` is
-    /// set: the type that would have nested past the budget is `error`, and
+    /// set: the part that would have nested past the budget is typed
+    /// `error` (an enclosing expression may then show its un-nested type), and
     /// a guard too long to fold leaves its operand un-narrowed.
     ///
     /// `null` (the default) uses the whole stack of the calling thread, less
     /// `stack_margin_bytes`, where the thread's stack bounds can be read
     /// (macOS; Linux when libc is linked).  Elsewhere it assumes the
-    /// calling thread has at least `std.Thread`'s default 16 MiB stack and
-    /// allows `fallback_stack_bytes`; a host running the checker on a
-    /// smaller stack there must pass its own budget.
+    /// calling thread has at least an 8 MiB stack (a common main-thread
+    /// default) and allows `fallback_stack_bytes`; a host running the checker
+    /// on a smaller stack there must pass its own budget.
     max_stack_bytes: ?usize = null,
 
     /// Stack kept free below the budget, for the work between two budget
     /// checks (one chain link's frames, the type relation and display code
     /// they call).
     pub const stack_margin_bytes: usize = 256 * 1024;
-    /// Budget when the thread's stack bounds can't be read: a 16 MiB thread
-    /// less room for the host's frames above the outermost `typeOf` and the
+    /// Budget when the thread's stack bounds can't be read: half of an 8 MiB
+    /// thread, leaving room for the host's frames above the outermost `typeOf` and the
     /// margin.
-    pub const fallback_stack_bytes: usize = 16 * 1024 * 1024 - 1024 * 1024;
+    pub const fallback_stack_bytes: usize = 4 * 1024 * 1024;
 
     pub const Target = enum {
         es5, es2015, es2016, es2017, es2018, es2019,
@@ -966,6 +967,10 @@ pub const Checker = struct {
     /// `typeOf` keeps them in `trip_provisional`, `narrowLogicalSpine` skips
     /// its memo.
     depth_limit_trips: u32 = 0,
+    /// `depth_limit_trips` when the current outermost `typeOf` started.  Once
+    /// it differs, anything computed in this query may have read a cut
+    /// (provisional) result, so caches that outlive the query skip it.
+    query_trips_start: u32 = 0,
     /// Upward flow walks (narrowAtUse / narrowMemberAtUse): the top of a long
     /// run of chain links (see `chainRunTop`), so each walk crosses a
     /// 100,000-link chain in a few steps instead of one per link.
@@ -1626,6 +1631,7 @@ pub const Checker = struct {
         const outermost = self.type_of_depth == 0;
         if (outermost) {
             self.stack_limit = stackLimitFrom(@frameAddress(), self.checker_opts.max_stack_bytes);
+            self.query_trips_start = self.depth_limit_trips;
         } else if (self.stackExhausted()) {
             return tymod.ID_ERROR;
         }
@@ -1637,7 +1643,6 @@ pub const Checker = struct {
             for (self.trip_provisional_syms.items) |p| self.sym_types[p] = TypeId.none;
             self.trip_provisional_syms.clearRetainingCapacity();
         };
-        const trips_before = self.depth_limit_trips;
         // Mark in-progress before recursing so a cyclic expression (e.g.
         // `static bar = A.foo + 1` where resolving `A`'s static side needs
         // `bar`'s type, which needs `A.foo`…) resolves to `any` on the
@@ -1679,7 +1684,7 @@ pub const Checker = struct {
         for (self.spine_provisional.items[provisional_mark..]) |p| self.node_types[p] = TypeId.none;
         self.spine_provisional.shrinkRetainingCapacity(provisional_mark);
         if (self.evolving_in_progress.count() == 0 and !poisoned_by_class_build and !cs_in_pass2) {
-            if (self.depth_limit_trips == trips_before) {
+            if (!self.queryTripped()) {
                 self.node_types[idx] = computed;
             } else if (self.trip_provisional.append(self.gpa, idx)) {
                 // Computed while the query ran out of stack, so possibly
@@ -1700,6 +1705,12 @@ pub const Checker = struct {
             self.node_types[idx] = TypeId.none;
         }
         return computed;
+    }
+
+    /// True when the current query has been cut short anywhere so far: its
+    /// results may be (or depend on) truncated types and must not outlive it.
+    fn queryTripped(self: *const Checker) bool {
+        return self.type_of_depth > 0 and self.depth_limit_trips != self.query_trips_start;
     }
 
     /// True once the current query has used up `CheckerOpts.max_stack_bytes`
@@ -8783,13 +8794,12 @@ pub const Checker = struct {
         if (!cached.eq(TypeId.none)) return cached;
         // Mark in-progress with .any so recursive lookups can't loop.
         self.sym_types[sym.toInt()] = tymod.ID_ANY;
-        const trips_before = self.depth_limit_trips;
         const decl_node = self.semantic.symbols.getDeclNode(sym);
         const ty = self.declaredTypeAtBinding(decl_node);
         self.sym_types[sym.toInt()] = ty;
-        // Possibly truncated by the stack budget: forget it once the query
-        // ends (see `trip_provisional`).
-        if (self.depth_limit_trips != trips_before) {
+        // Possibly truncated by the stack budget, or read a result that was:
+        // forget it once the query ends (see `trip_provisional`).
+        if (self.queryTripped()) {
             self.trip_provisional_syms.append(self.gpa, sym.toInt()) catch {
                 self.sym_types[sym.toInt()] = TypeId.none;
             };
@@ -18856,7 +18866,8 @@ pub const Checker = struct {
                     return null;
                 },
             };
-            self.typeCachePut(name, scope, result);
+            // Built from possibly cut-short types: don't keep it past this query.
+            if (self.queryTripped()) self.typeCacheRemove(name, scope) else self.typeCachePut(name, scope, result);
             return result;
         }
 
@@ -18924,7 +18935,7 @@ pub const Checker = struct {
                 return null;
             },
         };
-        self.typeCachePut(name, null, result);
+        if (self.queryTripped()) self.typeCacheRemove(name, null) else self.typeCachePut(name, null, result);
         return result;
     }
 
@@ -32849,6 +32860,56 @@ test "deep chains: a query cut by the budget leaves no truncated types cached" {
     try std.testing.expectEqual(@as(usize, 0), r.errors_cached);
     // Typed bottom-up afterwards, every link is within budget.
     try std.testing.expectEqualStrings("number", r.last);
+}
+
+/// Appends `tail` to a 2,000-link `var xk = xk-1` chain, queries its last
+/// identifier once under a 512 KiB budget (cut short), sweeps every node
+/// head-first, and returns the last identifier's type after that.
+fn chainTailAfterCut(out_gpa: std.mem.Allocator, tail: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(out_gpa);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const chain = try declChainSource(gpa, 2_000);
+    const src = try std.mem.concat(gpa, u8, &.{ chain, tail });
+    var lex_result = try parser.Lexer.tokenize(gpa, src);
+    defer lex_result.deinit(gpa);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(gpa, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(gpa);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(gpa, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(gpa);
+    var checker = try Checker.init(gpa, &ast_result, &sem, .{ .max_stack_bytes = 512 * 1024 });
+    defer checker.deinit();
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var last: NodeIndex = .none;
+    for (0..total) |i| {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) == .identifier) last = ni;
+    }
+    _ = checker.typeOf(last);
+    try std.testing.expect(checker.depth_limit_hit);
+    for (1..total) |i| _ = checker.typeOf(@enumFromInt(i));
+    return out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last)));
+}
+
+fn expectChainTailAfterCut(tail: []const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const got = try chainTailAfterCut(gpa, tail);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(expected, got);
+}
+
+test "deep chains: a cut result read twice in one query is not kept" {
+    try expectChainTailAfterCut("var o = { p: x1999, q: x1999 };\no;\n", "{ p: number; q: number; }");
+    try expectChainTailAfterCut("var t = [x1999, x1999];\nt;\n", "number[]");
+    try expectChainTailAfterCut("var a = x1999; var r = x1999; var t = [a, r];\nt;\n", "number[]");
+}
+
+test "deep chains: a class type built during a cut is not kept" {
+    try expectChainTailAfterCut("class C { v = x1999; }\nvar v = new C().v;\nv;\n", "number");
 }
 
 test "deep chains: a member-path guard narrows past the budget" {
