@@ -104,12 +104,27 @@ pub const CheckerOpts = struct {
     module: Module = .none,
     /// Native stack the checker may use for one query, measured from the
     /// outermost `typeOf` call.  A query that would nest deeper (a
-    /// pathologically deep expression or declaration chain) is answered with
-    /// `error` and sets `Checker.depth_limit_hit` instead of overflowing the
-    /// stack.  The default leaves headroom on an 8 MiB thread stack even in
-    /// Debug builds; a host running the checker on a smaller stack should
-    /// lower it.
-    max_stack_bytes: usize = 4 * 1024 * 1024,
+    /// pathologically deep expression or declaration chain) is cut short
+    /// instead of overflowing the stack, and `Checker.depth_limit_hit` is
+    /// set: the type that would have nested past the budget is `error`, and
+    /// a guard too long to fold leaves its operand un-narrowed.
+    ///
+    /// `null` (the default) uses the whole stack of the calling thread, less
+    /// `stack_margin_bytes`, where the thread's stack bounds can be read
+    /// (macOS; Linux when libc is linked).  Elsewhere it assumes the
+    /// calling thread has at least `std.Thread`'s default 16 MiB stack and
+    /// allows `fallback_stack_bytes`; a host running the checker on a
+    /// smaller stack there must pass its own budget.
+    max_stack_bytes: ?usize = null,
+
+    /// Stack kept free below the budget, for the work between two budget
+    /// checks (one chain link's frames, the type relation and display code
+    /// they call).
+    pub const stack_margin_bytes: usize = 256 * 1024;
+    /// Budget when the thread's stack bounds can't be read: a 16 MiB thread
+    /// less room for the host's frames above the outermost `typeOf` and the
+    /// margin.
+    pub const fallback_stack_bytes: usize = 16 * 1024 * 1024 - 1024 * 1024;
 
     pub const Target = enum {
         es5, es2015, es2016, es2017, es2018, es2019,
@@ -921,14 +936,22 @@ pub const Checker = struct {
     node_types: []TypeId,
     /// Current nesting depth of `typeOf` calls.
     type_of_depth: u32 = 0,
-    /// Frame address of the outermost active `typeOf` call: the point the
-    /// `CheckerOpts.max_stack_bytes` budget is measured from.
-    stack_base: usize = 0,
+    /// Lowest frame address the current query may reach: the
+    /// `CheckerOpts.max_stack_bytes` budget, set by the outermost `typeOf`.
+    stack_limit: usize = 0,
     /// Set once any query ran out of `CheckerOpts.max_stack_bytes` and was
-    /// answered with `error` instead of recursing further, so a host can tell
-    /// that some types in this file were cut short (a pathologically deep
-    /// expression or declaration chain) rather than computed.
+    /// cut short instead of recursing further, so a host can tell that some
+    /// types in this file were cut short (a pathologically deep expression or
+    /// declaration chain) rather than computed.
     depth_limit_hit: bool = false,
+    /// Nodes typed while the current query ran out of stack.  Their types
+    /// may be truncated, so they are kept only until the outermost `typeOf`
+    /// returns (the rest of that query reuses them instead of re-tripping),
+    /// then reset to `.none` so a later query computes them afresh.
+    trip_provisional: std.ArrayListUnmanaged(u32) = .empty,
+    /// `sym_types` entries likewise computed while the query ran out of
+    /// stack, reset to `.none` with `trip_provisional`.
+    trip_provisional_syms: std.ArrayListUnmanaged(u32) = .empty,
     /// Chain-link nodes whose types `prewarmSpine` stored only for the
     /// duration of the enclosing query because they were computed in a
     /// state where `typeOf` doesn't normally persist results.  Cleared (back
@@ -939,7 +962,9 @@ pub const Checker = struct {
     /// `spine_provisional`), so the next link up finds it cached.
     spine_force_store: NodeIndex = .none,
     /// Number of times `stackExhausted` cut a query short.  Results computed
-    /// while it rose may be truncated and are not memoized.
+    /// while it rose may be truncated and outlive their query in no cache:
+    /// `typeOf` keeps them in `trip_provisional`, `narrowLogicalSpine` skips
+    /// its memo.
     depth_limit_trips: u32 = 0,
     /// Upward flow walks (narrowAtUse / narrowMemberAtUse): the top of a long
     /// run of chain links (see `chainRunTop`), so each walk crosses a
@@ -1419,6 +1444,8 @@ pub const Checker = struct {
         self.string_pool.deinit(self.gpa);
         self.store.deinit();
         self.spine_provisional.deinit(self.gpa);
+        self.trip_provisional.deinit(self.gpa);
+        self.trip_provisional_syms.deinit(self.gpa);
         self.chain_run_top.deinit(self.gpa);
         self.narrow_spine_memo.deinit(self.gpa);
         self.optional_chain_memo.deinit(self.gpa);
@@ -1596,13 +1623,21 @@ pub const Checker = struct {
         // level.  Bound the native stack it may use, measured from the
         // outermost `typeOf` frame: past the budget, answer `error` (and flag
         // it) instead of overflowing the host's stack.
-        if (self.type_of_depth == 0) {
-            self.stack_base = @frameAddress();
+        const outermost = self.type_of_depth == 0;
+        if (outermost) {
+            self.stack_limit = stackLimitFrom(@frameAddress(), self.checker_opts.max_stack_bytes);
         } else if (self.stackExhausted()) {
             return tymod.ID_ERROR;
         }
         self.type_of_depth += 1;
         defer self.type_of_depth -= 1;
+        defer if (outermost) {
+            for (self.trip_provisional.items) |p| self.node_types[p] = TypeId.none;
+            self.trip_provisional.clearRetainingCapacity();
+            for (self.trip_provisional_syms.items) |p| self.sym_types[p] = TypeId.none;
+            self.trip_provisional_syms.clearRetainingCapacity();
+        };
+        const trips_before = self.depth_limit_trips;
         // Mark in-progress before recursing so a cyclic expression (e.g.
         // `static bar = A.foo + 1` where resolving `A`'s static side needs
         // `bar`'s type, which needs `A.foo`…) resolves to `any` on the
@@ -1644,7 +1679,15 @@ pub const Checker = struct {
         for (self.spine_provisional.items[provisional_mark..]) |p| self.node_types[p] = TypeId.none;
         self.spine_provisional.shrinkRetainingCapacity(provisional_mark);
         if (self.evolving_in_progress.count() == 0 and !poisoned_by_class_build and !cs_in_pass2) {
-            self.node_types[idx] = computed;
+            if (self.depth_limit_trips == trips_before) {
+                self.node_types[idx] = computed;
+            } else if (self.trip_provisional.append(self.gpa, idx)) {
+                // Computed while the query ran out of stack, so possibly
+                // truncated: reuse it for the rest of this query only.
+                self.node_types[idx] = computed;
+            } else |_| {
+                self.node_types[idx] = TypeId.none;
+            }
         } else if (node == self.spine_force_store) {
             // A pre-warmed chain link: keep it for the next link up, and have
             // the query that pre-warmed it drop it when that query finishes.
@@ -1660,16 +1703,65 @@ pub const Checker = struct {
     }
 
     /// True once the current query has used up `CheckerOpts.max_stack_bytes`
-    /// of native stack (measured from the outermost `typeOf` frame); sets
+    /// of native stack (see `stack_limit`); sets
     /// `depth_limit_hit`.  Recursive visitors whose depth follows the input's
     /// nesting check it on entry and bail out with their neutral answer
     /// instead of overflowing.  Always false outside a `typeOf` query.
     fn stackExhausted(self: *Checker) bool {
         if (self.type_of_depth == 0) return false;
-        if (self.stack_base -| @frameAddress() <= self.checker_opts.max_stack_bytes) return false;
+        if (@frameAddress() >= self.stack_limit) return false;
         self.depth_limit_hit = true;
         self.depth_limit_trips +%= 1;
         return true;
+    }
+
+    /// The lowest frame address a query starting at `frame` may reach under
+    /// `CheckerOpts.max_stack_bytes` (see there).
+    fn stackLimitFrom(frame: usize, max_stack_bytes: ?usize) usize {
+        if (max_stack_bytes) |n| return frame -| n;
+        if (threadStackLow()) |low| return @min(frame, low +| CheckerOpts.stack_margin_bytes);
+        return frame -| CheckerOpts.fallback_stack_bytes;
+    }
+
+    /// Low end of the calling thread's stack, when the platform says;
+    /// looked up once per thread.
+    fn threadStackLow() ?usize {
+        const S = struct {
+            // 0: not looked up yet; 1: unknown.
+            threadlocal var low: usize = 0;
+        };
+        if (S.low == 0) S.low = lookUpThreadStackLow() orelse 1;
+        return if (S.low == 1) null else S.low;
+    }
+
+    fn lookUpThreadStackLow() ?usize {
+        const builtin = @import("builtin");
+        if (comptime builtin.os.tag.isDarwin()) {
+            const ext = struct {
+                extern "c" fn pthread_get_stackaddr_np(std.c.pthread_t) ?*anyopaque;
+                extern "c" fn pthread_get_stacksize_np(std.c.pthread_t) usize;
+            };
+            const self_t = std.c.pthread_self();
+            // The address is the stack's high end; it grows down.
+            const top = @intFromPtr(ext.pthread_get_stackaddr_np(self_t) orelse return null);
+            const size = ext.pthread_get_stacksize_np(self_t);
+            if (size == 0 or size > top) return null;
+            return top - size;
+        }
+        if (comptime builtin.os.tag == .linux and builtin.link_libc) {
+            const ext = struct {
+                extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
+                extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
+            };
+            var attr: std.c.pthread_attr_t = undefined;
+            if (ext.pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return null;
+            defer _ = std.c.pthread_attr_destroy(&attr);
+            var addr: ?*anyopaque = null;
+            var size: usize = 0;
+            if (ext.pthread_attr_getstack(&attr, &addr, &size) != 0 or size == 0) return null;
+            return @intFromPtr(addr orelse return null);
+        }
+        return null;
     }
 
     /// The operand a chain link's type is built on, when that operand can
@@ -6580,6 +6672,7 @@ pub const Checker = struct {
                 return ty;
             },
             .logical_and => {
+                if (self.logicalSpineIsLong(t)) return self.memberLogicalSpine(t, target, ty, neg);
                 const data = self.ast_ref.nodeData(t);
                 if (!neg) {
                     const lty = self.applyMemberNarrowing(data.lhs, target, ty, neg);
@@ -6596,6 +6689,7 @@ pub const Checker = struct {
             },
             .logical_or => {
                 if (neg) {
+                    if (self.logicalSpineIsLong(t)) return self.memberLogicalSpine(t, target, ty, neg);
                     const data = self.ast_ref.nodeData(t);
                     const lty = self.applyMemberNarrowing(data.lhs, target, ty, neg);
                     return self.applyMemberNarrowing(data.rhs, target, lty, neg);
@@ -6628,6 +6722,45 @@ pub const Checker = struct {
             },
             else => return ty,
         }
+    }
+
+    /// `applyMemberNarrowing` for a long left-leaning `&&`/`||` guard,
+    /// folded bottom-up in a loop instead of recursing once per link (the
+    /// access-path counterpart of `narrowLogicalSpine`).  Each link combines
+    /// the (truthy, falsy) narrowing of the link below as
+    /// applyMemberNarrowing's `&&` / `||` arms do:
+    ///   `L && R`:  T = R(T_L, true-branch)   F = F_L ∪ R(T_L, false-branch)
+    ///   `L || R`:  T = ty                    F = R(F_L, false-branch)
+    fn memberLogicalSpine(self: *Checker, top: NodeIndex, target: NodeIndex, ty: TypeId, neg: bool) TypeId {
+        var spine: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer spine.deinit(self.gpa);
+        var cur = top;
+        while (true) {
+            const tag = self.ast_ref.nodeTag(cur);
+            if (tag != .logical_and and tag != .logical_or) break;
+            spine.append(self.gpa, cur) catch return ty;
+            cur = self.ast_ref.nodeData(cur).lhs;
+        }
+        // [0] = narrowed by the link being true, [1] = by it being false.
+        var pair: [2]TypeId = .{
+            self.applyMemberNarrowing(cur, target, ty, false),
+            self.applyMemberNarrowing(cur, target, ty, true),
+        };
+        var i = spine.items.len;
+        while (i > 0) {
+            i -= 1;
+            const link = spine.items[i];
+            const rhs = self.ast_ref.nodeData(link).rhs;
+            if (self.ast_ref.nodeTag(link) == .logical_and) {
+                const t_l = pair[0];
+                pair[0] = self.applyMemberNarrowing(rhs, target, t_l, false);
+                pair[1] = self.disjunctionNarrow(ty, pair[1], self.applyMemberNarrowing(rhs, target, t_l, true));
+            } else {
+                pair[0] = ty;
+                pair[1] = self.applyMemberNarrowing(rhs, target, pair[1], true);
+            }
+        }
+        return if (neg) pair[1] else pair[0];
     }
 
     /// Within `block`, walk the children that appear *before* `child`
@@ -8650,9 +8783,17 @@ pub const Checker = struct {
         if (!cached.eq(TypeId.none)) return cached;
         // Mark in-progress with .any so recursive lookups can't loop.
         self.sym_types[sym.toInt()] = tymod.ID_ANY;
+        const trips_before = self.depth_limit_trips;
         const decl_node = self.semantic.symbols.getDeclNode(sym);
         const ty = self.declaredTypeAtBinding(decl_node);
         self.sym_types[sym.toInt()] = ty;
+        // Possibly truncated by the stack budget: forget it once the query
+        // ends (see `trip_provisional`).
+        if (self.depth_limit_trips != trips_before) {
+            self.trip_provisional_syms.append(self.gpa, sym.toInt()) catch {
+                self.sym_types[sym.toInt()] = TypeId.none;
+            };
+        }
         return ty;
     }
 
@@ -32550,15 +32691,16 @@ test "deep chains: guards, enum initializers, template literals" {
 test "deep chains: a declaration chain stops at the stack budget instead of overflowing" {
     const gpa = std.testing.allocator;
     // `var x1 = x0; var x2 = x1; …` nests one inference per declaration —
-    // not a chain prewarmSpine can flatten — so a long one is cut off at
-    // `max_stack_bytes` with `error` instead of overflowing the stack.
+    // not a chain prewarmSpine can flatten — so one longer than the budget
+    // allows is cut off with `error` instead of overflowing the stack.
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(gpa);
     try buf.appendSlice(gpa, "var x0 = 1;\n");
     const n = 2_000;
     for (1..n) |k| try buf.print(gpa, "var x{d} = x{d};\n", .{ k, k - 1 });
     try buf.print(gpa, "x{d};\n", .{n - 1});
-    const deep = try deepCheck(gpa, buf.items, .{});
+    // An explicit budget: the default depends on the test thread's stack.
+    const deep = try deepCheck(gpa, buf.items, .{ .max_stack_bytes = 4 * 1024 * 1024 });
     defer gpa.free(deep.display);
     try std.testing.expect(deep.limit_hit);
 
@@ -32581,4 +32723,143 @@ test "deep chains: a declaration chain stops at the stack budget instead of over
     const tight = try deepCheck(gpa, buf2.items, .{ .max_stack_bytes = 16 * 1024 });
     defer gpa.free(tight.display);
     try std.testing.expect(tight.limit_hit);
+}
+
+/// `var x0 = 1; var x1 = x0; … var x{n-1} = x{n-2}; x{n-1};`: one nested
+/// inference per declaration when queried last-first.
+fn declChainSource(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "var x0 = 1;\n");
+    for (1..n) |k| try buf.print(gpa, "var x{d} = x{d};\n", .{ k, k - 1 });
+    try buf.print(gpa, "x{d};\n", .{n - 1});
+    return buf.toOwnedSlice(gpa);
+}
+
+const DeclChainOrder = enum { last_first, head_first, last_first_then_head_first };
+
+const DeclChainResult = struct {
+    /// The first query of the final `x{n-1}` (for `last_first_then_head_first`,
+    /// the last-first one).
+    first: []u8,
+    /// The final `x{n-1}` after every query.
+    last: []u8,
+    limit_hit: bool,
+    /// Node and symbol types left cached as `error` after the first query.
+    errors_cached: usize,
+};
+
+fn declChainCheck(out_gpa: std.mem.Allocator, n: usize, opts: CheckerOpts, order: DeclChainOrder) !DeclChainResult {
+    var arena = std.heap.ArenaAllocator.init(out_gpa);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const src = try declChainSource(gpa, n);
+    var lex_result = try parser.Lexer.tokenize(gpa, src);
+    defer lex_result.deinit(gpa);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(gpa, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(gpa);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(gpa, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(gpa);
+    var checker = try Checker.init(gpa, &ast_result, &sem, opts);
+    defer checker.deinit();
+
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var last: NodeIndex = .none;
+    for (0..total) |i| {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) == .identifier) last = ni;
+    }
+    const sweep = struct {
+        fn run(c: *Checker, count: u32) void {
+            for (1..count) |i| _ = c.typeOf(@enumFromInt(i));
+        }
+    }.run;
+    if (order == .head_first) sweep(&checker, total);
+    const first = checker.typeOf(last);
+    var errors_cached: usize = 0;
+    for (checker.node_types) |t| {
+        if (t.eq(tymod.ID_ERROR)) errors_cached += 1;
+    }
+    for (checker.sym_types) |t| {
+        if (t.eq(tymod.ID_ERROR)) errors_cached += 1;
+    }
+    const first_display = try out_gpa.dupe(u8, try checker.typeToString(first));
+    errdefer out_gpa.free(first_display);
+    if (order == .last_first_then_head_first) sweep(&checker, total);
+    return .{
+        .first = first_display,
+        .last = try out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last))),
+        .limit_hit = checker.depth_limit_hit,
+        .errors_cached = errors_cached,
+    };
+}
+
+/// Stack for the tests that type deep recursion in full: a Debug build
+/// uses tens of KiB per declaration-chain link.
+const big_test_stack: usize = 256 * 1024 * 1024;
+
+/// Runs `f(args)` on a thread with a `big_test_stack` stack.
+fn onBigStack(comptime f: anytype, args: anytype) !void {
+    const Ctx = struct {
+        args: @TypeOf(args),
+        result: anyerror!void = {},
+        fn run(c: *@This()) void {
+            c.result = @call(.auto, f, c.args);
+        }
+    };
+    var ctx: Ctx = .{ .args = args };
+    const t = try std.Thread.spawn(.{ .stack_size = big_test_stack }, Ctx.run, .{&ctx});
+    t.join();
+    return ctx.result;
+}
+
+/// The default budget where it can read the thread's stack (the case under
+/// test); elsewhere the default assumes a 16 MiB thread, so pass the big
+/// stack's size explicitly.
+fn bigStackOpts() CheckerOpts {
+    return .{ .max_stack_bytes = if (Checker.threadStackLow() != null) null else big_test_stack - 1024 * 1024 };
+}
+
+fn expectDeclChainTypes(n: usize, order: DeclChainOrder) !void {
+    const gpa = std.testing.allocator;
+    const r = try declChainCheck(gpa, n, bigStackOpts(), order);
+    defer gpa.free(r.first);
+    defer gpa.free(r.last);
+    try std.testing.expectEqualStrings("number", r.first);
+    try std.testing.expectEqualStrings("number", r.last);
+    try std.testing.expect(!r.limit_hit);
+}
+
+test "deep chains: the default budget types a 1,500-link declaration chain in either order" {
+    try onBigStack(expectDeclChainTypes, .{ 1_500, DeclChainOrder.last_first });
+    try onBigStack(expectDeclChainTypes, .{ 1_500, DeclChainOrder.head_first });
+}
+
+test "deep chains: a query cut by the budget leaves no truncated types cached" {
+    const gpa = std.testing.allocator;
+    const r = try declChainCheck(gpa, 2_000, .{ .max_stack_bytes = 512 * 1024 }, .last_first_then_head_first);
+    defer gpa.free(r.first);
+    defer gpa.free(r.last);
+    try std.testing.expect(r.limit_hit);
+    try std.testing.expectEqualStrings("error", r.first);
+    try std.testing.expectEqual(@as(usize, 0), r.errors_cached);
+    // Typed bottom-up afterwards, every link is within budget.
+    try std.testing.expectEqualStrings("number", r.last);
+}
+
+test "deep chains: a member-path guard narrows past the budget" {
+    const head = "declare var c: boolean; declare var o: { a?: string }; if (o.a";
+    try expectDeepChainTypesLikeShortN(5_000, head, " && c", ") { var r = o.a; r; }", "", "");
+    try expectDeepChainTypesLikeShortN(5_000, head, " && c", ") {} else { var r = o.a; r; }", "", "");
+    try expectDeepChainTypesLikeShortN(5_000, "declare var c: boolean; declare var o: { a?: string }; if (!o.a", " || c", ") {} else { var r = o.a; r; }", "", "");
+    const gpa = std.testing.allocator;
+    const src = try deepSource(gpa, head, " && c", 5_000, ") { var r = o.a; r; }", "", "");
+    defer gpa.free(src);
+    const deep = try deepCheck(gpa, src, .{});
+    defer gpa.free(deep.display);
+    try std.testing.expectEqualStrings("string", deep.display);
 }
