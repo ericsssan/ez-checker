@@ -102,6 +102,30 @@ pub const CheckerOpts = struct {
     /// notably, node16/nodenext require explicit .js/.mjs/.cjs extensions
     /// on relative imports; without them the import is unresolvable → `any`.
     module: Module = .none,
+    /// Native stack the checker may use for one query, measured from the
+    /// outermost `typeOf` call.  A query that would nest deeper (a
+    /// pathologically deep expression or declaration chain) is cut short
+    /// instead of overflowing the stack, and `Checker.depth_limit_hit` is
+    /// set: the part that would have nested past the budget is typed
+    /// `error` (an enclosing expression may then show its un-nested type), and
+    /// a guard too long to fold leaves its operand un-narrowed.
+    ///
+    /// `null` (the default) uses the whole stack of the calling thread, less
+    /// `stack_margin_bytes`, where the thread's stack bounds can be read
+    /// (macOS; Linux when libc is linked).  Elsewhere it assumes the
+    /// calling thread has at least an 8 MiB stack (a common main-thread
+    /// default) and allows `fallback_stack_bytes`; a host running the checker
+    /// on a smaller stack there must pass its own budget.
+    max_stack_bytes: ?usize = null,
+
+    /// Stack kept free below the budget, for the work between two budget
+    /// checks (one chain link's frames, the type relation and display code
+    /// they call).
+    pub const stack_margin_bytes: usize = 256 * 1024;
+    /// Budget when the thread's stack bounds can't be read: half of an 8 MiB
+    /// thread, leaving room for the host's frames above the outermost `typeOf` and the
+    /// margin.
+    pub const fallback_stack_bytes: usize = 4 * 1024 * 1024;
 
     pub const Target = enum {
         es5, es2015, es2016, es2017, es2018, es2019,
@@ -904,12 +928,60 @@ const DeclIndex = struct {
 };
 
 pub const Checker = struct {
+    const NarrowSpineKey = struct { node: u32, sym: u32, ty: u32 };
     gpa: std.mem.Allocator,
     ast_ref: *const Ast,
     semantic: *const SemanticResult,
     store: TypeStore,
     /// node → TypeId cache (lazy; .none means "not yet computed").
     node_types: []TypeId,
+    /// Current nesting depth of `typeOf` calls.
+    type_of_depth: u32 = 0,
+    /// Lowest frame address the current query may reach: the
+    /// `CheckerOpts.max_stack_bytes` budget, set by the outermost `typeOf`.
+    stack_limit: usize = 0,
+    /// Set once any query ran out of `CheckerOpts.max_stack_bytes` and was
+    /// cut short instead of recursing further, so a host can tell that some
+    /// types in this file were cut short (a pathologically deep expression or
+    /// declaration chain) rather than computed.
+    depth_limit_hit: bool = false,
+    /// Nodes typed while the current query ran out of stack.  Their types
+    /// may be truncated, so they are kept only until the outermost `typeOf`
+    /// returns (the rest of that query reuses them instead of re-tripping),
+    /// then reset to `.none` so a later query computes them afresh.
+    trip_provisional: std.ArrayListUnmanaged(u32) = .empty,
+    /// `sym_types` entries likewise computed while the query ran out of
+    /// stack, reset to `.none` with `trip_provisional`.
+    trip_provisional_syms: std.ArrayListUnmanaged(u32) = .empty,
+    /// Chain-link nodes whose types `prewarmSpine` stored only for the
+    /// duration of the enclosing query because they were computed in a
+    /// state where `typeOf` doesn't normally persist results.  Cleared (back
+    /// to `.none`) when the query that pre-warmed them finishes.
+    spine_provisional: std.ArrayListUnmanaged(u32) = .empty,
+    /// The chain link `prewarmSpine` is typing right now: its result is
+    /// stored even when it wouldn't normally persist (see
+    /// `spine_provisional`), so the next link up finds it cached.
+    spine_force_store: NodeIndex = .none,
+    /// Number of times `stackExhausted` cut a query short.  Results computed
+    /// while it rose may be truncated and outlive their query in no cache:
+    /// `typeOf` keeps them in `trip_provisional`, `narrowLogicalSpine` skips
+    /// its memo.
+    depth_limit_trips: u32 = 0,
+    /// `depth_limit_trips` when the current outermost `typeOf` started.  Once
+    /// it differs, anything computed in this query may have read a cut
+    /// (provisional) result, so caches that outlive the query skip it.
+    query_trips_start: u32 = 0,
+    /// Upward flow walks (narrowAtUse / narrowMemberAtUse): the top of a long
+    /// run of chain links (see `chainRunTop`), so each walk crosses a
+    /// 100,000-link chain in a few steps instead of one per link.
+    chain_run_top: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// `narrowLogicalSpine` results: the (truthy, falsy) narrowing of `sym`
+    /// from type `ty` by a link of a long `&&`/`||` guard.  Every operand of
+    /// such a guard is narrowed by the links to its left, so without this a
+    /// guard with n operands costs O(n²).
+    narrow_spine_memo: std.AutoHashMapUnmanaged(NarrowSpineKey, [2]TypeId) = .empty,
+    /// `calleeIsInOptionalChain` answers for the links of long chains.
+    optional_chain_memo: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// sym → declared TypeId (lazy).
     sym_types: []TypeId,
     /// identifier node index → resolved SymbolId (0xFFFFFFFF = none).  Built
@@ -1376,6 +1448,12 @@ pub const Checker = struct {
         for (self.string_pool.items) |s| self.gpa.free(s);
         self.string_pool.deinit(self.gpa);
         self.store.deinit();
+        self.spine_provisional.deinit(self.gpa);
+        self.trip_provisional.deinit(self.gpa);
+        self.trip_provisional_syms.deinit(self.gpa);
+        self.chain_run_top.deinit(self.gpa);
+        self.narrow_spine_memo.deinit(self.gpa);
+        self.optional_chain_memo.deinit(self.gpa);
         self.gpa.free(self.node_types);
         self.gpa.free(self.sym_types);
         self.gpa.free(self.node_to_sym);
@@ -1535,11 +1613,36 @@ pub const Checker = struct {
         return null;
     }
 
+    /// A chain whose uncached part below the queried node is at least this
+    /// long is typed bottom-up by `prewarmSpine`.  Shorter chains recurse as
+    /// before, so ordinary expressions are typed exactly as they always were.
+    const spine_prewarm_min: u32 = 64;
+
     pub fn typeOf(self: *Checker, node: NodeIndex) TypeId {
         if (node == .none) return tymod.ID_ANY;
         const idx = node.toInt();
         const cached = self.node_types[idx];
         if (!cached.eq(TypeId.none)) return cached;
+        // Recursion that isn't a left-leaning chain (`f(f(f(…)))`, `var x1 =
+        // x0; var x2 = x1; …`, nested literals) still nests one `typeOf` per
+        // level.  Bound the native stack it may use, measured from the
+        // outermost `typeOf` frame: past the budget, answer `error` (and flag
+        // it) instead of overflowing the host's stack.
+        const outermost = self.type_of_depth == 0;
+        if (outermost) {
+            self.stack_limit = stackLimitFrom(@frameAddress(), self.checker_opts.max_stack_bytes);
+            self.query_trips_start = self.depth_limit_trips;
+        } else if (self.stackExhausted()) {
+            return tymod.ID_ERROR;
+        }
+        self.type_of_depth += 1;
+        defer self.type_of_depth -= 1;
+        defer if (outermost) {
+            for (self.trip_provisional.items) |p| self.node_types[p] = TypeId.none;
+            self.trip_provisional.clearRetainingCapacity();
+            for (self.trip_provisional_syms.items) |p| self.sym_types[p] = TypeId.none;
+            self.trip_provisional_syms.clearRetainingCapacity();
+        };
         // Mark in-progress before recursing so a cyclic expression (e.g.
         // `static bar = A.foo + 1` where resolving `A`'s static side needs
         // `bar`'s type, which needs `A.foo`…) resolves to `any` on the
@@ -1547,6 +1650,8 @@ pub const Checker = struct {
         // `any` matches tsc's behavior for circular type inference (tsc also
         // returns `any` for unresolvable cycles, not `unknown`).
         self.node_types[idx] = tymod.ID_ANY;
+        const provisional_mark = self.spine_provisional.items.len;
+        self.prewarmSpine(node);
         const computed = self.inferExpr(node);
         // Don't persist results produced while an evolving-any inference is in
         // progress: same-variable reads inside a reaching write's RHS get
@@ -1574,12 +1679,174 @@ pub const Checker = struct {
         // disturb the recursion guard (the in-progress `ID_ANY` still breaks
         // cycles; only the post-computation persist is suppressed).
         const cs_in_pass2 = self.infer_pass2_depth > 0;
+        // Links this query pre-warmed without persisting were only borrowed
+        // for its own computation; forget them now that it is done.
+        for (self.spine_provisional.items[provisional_mark..]) |p| self.node_types[p] = TypeId.none;
+        self.spine_provisional.shrinkRetainingCapacity(provisional_mark);
         if (self.evolving_in_progress.count() == 0 and !poisoned_by_class_build and !cs_in_pass2) {
-            self.node_types[idx] = computed;
+            if (!self.queryTripped()) {
+                self.node_types[idx] = computed;
+            } else if (self.trip_provisional.append(self.gpa, idx)) {
+                // Computed while the query ran out of stack, so possibly
+                // truncated: reuse it for the rest of this query only.
+                self.node_types[idx] = computed;
+            } else |_| {
+                self.node_types[idx] = TypeId.none;
+            }
+        } else if (node == self.spine_force_store) {
+            // A pre-warmed chain link: keep it for the next link up, and have
+            // the query that pre-warmed it drop it when that query finishes.
+            if (self.spine_provisional.append(self.gpa, idx)) {
+                self.node_types[idx] = computed;
+            } else |_| {
+                self.node_types[idx] = TypeId.none;
+            }
         } else {
             self.node_types[idx] = TypeId.none;
         }
         return computed;
+    }
+
+    /// True when the current query has been cut short anywhere so far: its
+    /// results may be (or depend on) truncated types and must not outlive it.
+    fn queryTripped(self: *const Checker) bool {
+        return self.type_of_depth > 0 and self.depth_limit_trips != self.query_trips_start;
+    }
+
+    /// True once the current query has used up `CheckerOpts.max_stack_bytes`
+    /// of native stack (see `stack_limit`); sets
+    /// `depth_limit_hit`.  Recursive visitors whose depth follows the input's
+    /// nesting check it on entry and bail out with their neutral answer
+    /// instead of overflowing.  Always false outside a `typeOf` query.
+    fn stackExhausted(self: *Checker) bool {
+        if (self.type_of_depth == 0) return false;
+        if (@frameAddress() >= self.stack_limit) return false;
+        self.depth_limit_hit = true;
+        self.depth_limit_trips +%= 1;
+        return true;
+    }
+
+    /// The lowest frame address a query starting at `frame` may reach under
+    /// `CheckerOpts.max_stack_bytes` (see there).
+    fn stackLimitFrom(frame: usize, max_stack_bytes: ?usize) usize {
+        if (max_stack_bytes) |n| return frame -| n;
+        if (threadStackLow()) |low| return @min(frame, low +| CheckerOpts.stack_margin_bytes);
+        return frame -| CheckerOpts.fallback_stack_bytes;
+    }
+
+    /// Low end of the calling thread's stack, when the platform says;
+    /// looked up once per thread.
+    fn threadStackLow() ?usize {
+        const S = struct {
+            // 0: not looked up yet; 1: unknown.
+            threadlocal var low: usize = 0;
+        };
+        if (S.low == 0) S.low = lookUpThreadStackLow() orelse 1;
+        return if (S.low == 1) null else S.low;
+    }
+
+    fn lookUpThreadStackLow() ?usize {
+        const builtin = @import("builtin");
+        if (comptime builtin.os.tag.isDarwin()) {
+            const ext = struct {
+                extern "c" fn pthread_get_stackaddr_np(std.c.pthread_t) ?*anyopaque;
+                extern "c" fn pthread_get_stacksize_np(std.c.pthread_t) usize;
+            };
+            const self_t = std.c.pthread_self();
+            // The address is the stack's high end; it grows down.
+            const top = @intFromPtr(ext.pthread_get_stackaddr_np(self_t) orelse return null);
+            const size = ext.pthread_get_stacksize_np(self_t);
+            if (size == 0 or size > top) return null;
+            return top - size;
+        }
+        if (comptime builtin.os.tag == .linux and builtin.link_libc) {
+            const ext = struct {
+                extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
+                extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
+            };
+            var attr: std.c.pthread_attr_t = undefined;
+            if (ext.pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return null;
+            defer _ = std.c.pthread_attr_destroy(&attr);
+            var addr: ?*anyopaque = null;
+            var size: usize = 0;
+            if (ext.pthread_attr_getstack(&attr, &addr, &size) != 0 or size == 0) return null;
+            return @intFromPtr(addr orelse return null);
+        }
+        return null;
+    }
+
+    /// The operand a chain link's type is built on, when that operand can
+    /// itself be a long chain of links: the left operand of a binary
+    /// operator, the object of a member access, the callee of a call, the
+    /// operand of a cast / `!` / unary operator, the alternate of `?:`, the
+    /// value of an assignment.  `.none` for every other node.
+    fn spineChild(self: *Checker, node: NodeIndex) NodeIndex {
+        const d = self.ast_ref.nodeData(node);
+        return switch (self.ast_ref.nodeTag(node)) {
+            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
+            .bitwise_and, .bitwise_or, .bitwise_xor,
+            .shift_left, .shift_right, .unsigned_shift_right,
+            .logical_and, .logical_or, .nullish_coalesce,
+            .member_expr, .computed_member_expr,
+            .optional_member_expr, .optional_computed_member_expr,
+            .call_expr, .optional_call_expr, .new_expr, .tagged_template,
+            .ts_as_expr, .ts_satisfies_expr, .ts_non_null_expr,
+            .grouping_expr, .await_expr, .spread_element,
+            .logical_not, .unary_minus, .unary_plus, .bitwise_not,
+            .prefix_inc, .prefix_dec, .postfix_inc, .postfix_dec,
+            => d.lhs,
+            .ts_type_assertion => d.rhs,
+            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
+            .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
+            .shl_assign, .shr_assign, .ushr_assign,
+            .logical_or_assign, .logical_and_assign, .nullish_assign,
+            => d.rhs,
+            // `c ? x : c ? y : …` nests in the alternate, `c ? c ? x : y : …`
+            // in the consequent.
+            .conditional => blk: {
+                const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(d.rhs));
+                if (cd.consequent != .none and cd.alternate != .none and
+                    self.ast_ref.nodeTag(cd.consequent) == .conditional and
+                    self.ast_ref.nodeTag(cd.alternate) != .conditional)
+                    break :blk cd.consequent;
+                break :blk cd.alternate;
+            },
+            else => .none,
+        };
+    }
+
+    /// Type a long chain below `node` (`a + b + c + …`, `a.b.c…`, `f()()…`,
+    /// `c ? x : c ? y : …`) bottom-up, so that typing `node` recurses one
+    /// level instead of once per link — a generated or minified file with a
+    /// 100,000-term expression would otherwise overflow the native stack.
+    /// Every link is typed by the same `typeOf` its parent would have called,
+    /// just deepest-first; chains shorter than `spine_prewarm_min` are left
+    /// to the plain recursion.
+    fn prewarmSpine(self: *Checker, node: NodeIndex) void {
+        var probe = self.spineChild(node);
+        var len: u32 = 0;
+        while (len < spine_prewarm_min and probe != .none and
+            self.node_types[probe.toInt()].eq(TypeId.none)) : (len += 1)
+        {
+            probe = self.spineChild(probe);
+        }
+        if (len < spine_prewarm_min) return;
+
+        var spine: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer spine.deinit(self.gpa);
+        var link = self.spineChild(node);
+        while (link != .none and self.node_types[link.toInt()].eq(TypeId.none)) {
+            spine.append(self.gpa, link) catch return;
+            link = self.spineChild(link);
+        }
+        const saved_force = self.spine_force_store;
+        defer self.spine_force_store = saved_force;
+        var i = spine.items.len;
+        while (i > 0) {
+            i -= 1;
+            self.spine_force_store = spine.items[i];
+            _ = self.typeOf(spine.items[i]);
+        }
     }
 
     pub fn typeIsAny(self: *Checker, node: NodeIndex) bool {
@@ -2441,6 +2708,46 @@ pub const Checker = struct {
         return @bitCast(u);
     }
 
+    fn numericBinaryOp(tag: ast.Node.Tag) bool {
+        return switch (tag) {
+            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
+            .bitwise_and, .bitwise_or, .bitwise_xor,
+            .shift_left, .shift_right, .unsigned_shift_right,
+            => true,
+            else => false,
+        };
+    }
+
+    /// `av <op> bv` for a `numericBinaryOp` tag, with JS number semantics;
+    /// null where the result isn't modelled (division by zero).
+    fn applyNumericBinaryOp(tag: ast.Node.Tag, av: f64, bv: f64) ?f64 {
+        switch (tag) {
+            .add => return av + bv,
+            .subtract => return av - bv,
+            .multiply => return av * bv,
+            .divide => return if (bv != 0) av / bv else null,
+            .modulo => return @rem(av, bv),
+            .exponentiate => return std.math.pow(f64, av, bv),
+            .bitwise_and, .bitwise_or, .bitwise_xor,
+            .shift_left, .shift_right, .unsigned_shift_right,
+            => {
+                const ai: i32 = jsToInt32(av);
+                const bi: i32 = jsToInt32(bv);
+                const ri: i32 = switch (tag) {
+                    .bitwise_and => ai & bi,
+                    .bitwise_or => ai | bi,
+                    .bitwise_xor => ai ^ bi,
+                    .shift_left => ai << @intCast(@mod(bi, 32)),
+                    .shift_right => ai >> @intCast(@mod(bi, 32)),
+                    .unsigned_shift_right => @bitCast(@as(u32, @bitCast(ai)) >> @intCast(@mod(bi, 32))),
+                    else => unreachable,
+                };
+                return @floatFromInt(ri);
+            },
+            else => return null,
+        }
+    }
+
     fn evalLiteralNumericExpr(self: *Checker, node: NodeIndex) ?f64 {
         const tag = self.ast_ref.nodeTag(node);
         const data = self.ast_ref.nodeData(node);
@@ -2471,37 +2778,32 @@ pub const Checker = struct {
                 if (data.lhs == .none) return null;
                 return self.evalLiteralNumericExpr(data.lhs);
             },
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate => {
-                if (data.lhs == .none or data.rhs == .none) return null;
-                const av = self.evalLiteralNumericExpr(data.lhs) orelse return null;
-                const bv = self.evalLiteralNumericExpr(data.rhs) orelse return null;
-                return switch (tag) {
-                    .add => av + bv,
-                    .subtract => av - bv,
-                    .multiply => av * bv,
-                    .divide => if (bv != 0) av / bv else null,
-                    .modulo => @rem(av, bv),
-                    .exponentiate => std.math.pow(f64, av, bv),
-                    else => unreachable,
-                };
-            },
+            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
             .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right => {
-                if (data.lhs == .none or data.rhs == .none) return null;
-                const av = self.evalLiteralNumericExpr(data.lhs) orelse return null;
-                const bv = self.evalLiteralNumericExpr(data.rhs) orelse return null;
-                const ai: i32 = jsToInt32(av);
-                const bi: i32 = jsToInt32(bv);
-                const ri: i32 = switch (tag) {
-                    .bitwise_and => ai & bi,
-                    .bitwise_or => ai | bi,
-                    .bitwise_xor => ai ^ bi,
-                    .shift_left => ai << @intCast(@mod(bi, 32)),
-                    .shift_right => ai >> @intCast(@mod(bi, 32)),
-                    .unsigned_shift_right => @bitCast(@as(u32, @bitCast(ai)) >> @intCast(@mod(bi, 32))),
-                    else => unreachable,
-                };
-                return @floatFromInt(ri);
+            .shift_left, .shift_right, .unsigned_shift_right,
+            => {
+                // Fold a left-leaning chain (`1 + 2 + 3 + …`) in a loop rather
+                // than recursing once per operator: collect the left spine,
+                // evaluate its leftmost operand, then apply each operator to
+                // its right operand from the bottom up.
+                var spine: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                defer spine.deinit(self.gpa);
+                var cur = node;
+                while (numericBinaryOp(self.ast_ref.nodeTag(cur))) {
+                    const cd = self.ast_ref.nodeData(cur);
+                    if (cd.lhs == .none or cd.rhs == .none) return null;
+                    spine.append(self.gpa, cur) catch return null;
+                    cur = cd.lhs;
+                }
+                var acc = self.evalLiteralNumericExpr(cur) orelse return null;
+                var i = spine.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const link = spine.items[i];
+                    const bv = self.evalLiteralNumericExpr(self.ast_ref.nodeData(link).rhs) orelse return null;
+                    acc = applyNumericBinaryOp(self.ast_ref.nodeTag(link), acc, bv) orelse return null;
+                }
+                return acc;
             },
             .bitwise_not => {
                 if (data.lhs == .none) return null;
@@ -5881,6 +6183,13 @@ pub const Checker = struct {
         var prev = node.toInt();
         var p = self.semantic.parent_indices[prev];
         while (p != NONE) {
+            if (self.transparentChainLink(p, prev)) {
+                // Nothing narrows on the way up a chain from its spine
+                // operand: jump to the top of the run.
+                prev = self.chainRunTop(p);
+                p = self.semantic.parent_indices[prev];
+                continue;
+            }
             const pn: NodeIndex = @enumFromInt(p);
             const tag = self.ast_ref.nodeTag(pn);
             // Cross-statement narrowing: when we cross into a
@@ -5899,16 +6208,16 @@ pub const Checker = struct {
                     // narrowing.  TS also narrows the else branch with
                     // the negated condition.
                     const data = self.ast_ref.nodeData(pn);
-                    if (@intFromEnum(data.rhs) == prev or self.descendsFrom(node, data.rhs)) {
+                    if (self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
                     }
                 },
                 .if_else_stmt => {
                     const data = self.ast_ref.nodeData(pn);
                     const ifd = self.ast_ref.extraData(ast.IfData, @intFromEnum(data.rhs));
-                    if (self.descendsFrom(node, ifd.consequent)) {
+                    if (self.walkEnteredVia(pn, prev, node, ifd.consequent)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
-                    } else if (self.descendsFrom(node, ifd.alternate)) {
+                    } else if (self.walkEnteredVia(pn, prev, node, ifd.alternate)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, true);
                     }
                 },
@@ -5916,16 +6225,16 @@ pub const Checker = struct {
                     // `cond ? a : b` — a is narrowed by cond, b by !cond.
                     const data = self.ast_ref.nodeData(pn);
                     const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(data.rhs));
-                    if (self.descendsFrom(node, cd.consequent)) {
+                    if (self.walkEnteredVia(pn, prev, node, cd.consequent)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
-                    } else if (self.descendsFrom(node, cd.alternate)) {
+                    } else if (self.walkEnteredVia(pn, prev, node, cd.alternate)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, true);
                     }
                 },
                 .logical_and => {
                     // `cond && use` — `use` runs only when cond is truthy.
                     const data = self.ast_ref.nodeData(pn);
-                    if (self.descendsFrom(node, data.rhs)) {
+                    if (self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
                     }
                 },
@@ -5933,7 +6242,7 @@ pub const Checker = struct {
                     // `cond || use` — `use` runs only when cond is falsy.
                     // tsc does NOT apply this narrowing in non-strict mode.
                     const data = self.ast_ref.nodeData(pn);
-                    if (!self.checker_opts.strict_explicitly_false and self.descendsFrom(node, data.rhs)) {
+                    if (!self.checker_opts.strict_explicitly_false and self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, true);
                     }
                 },
@@ -5943,7 +6252,7 @@ pub const Checker = struct {
                     // case body only when NOT inside the case label expression.
                     // (e.g. `case A: case B: if (A) return; use`)
                     const sw_label = self.ast_ref.nodeData(pn).lhs;
-                    if (sw_label == .none or !self.descendsFrom(node, sw_label)) {
+                    if (sw_label == .none or !self.walkEnteredVia(pn, prev, node, sw_label)) {
                         ty = self.narrowByPriorEarlyExitsInCase(pn, @enumFromInt(prev), sym, ty);
                     }
                 },
@@ -5951,14 +6260,14 @@ pub const Checker = struct {
                 // same as the truthy branch of `if (cond)`.
                 .while_stmt => {
                     const data = self.ast_ref.nodeData(pn);
-                    if (data.rhs != .none and self.descendsFrom(node, data.rhs)) {
+                    if (data.rhs != .none and self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
                     }
                 },
                 // Inside a for-body the condition (if present) was truthy.
                 .for_stmt => {
                     const data = self.ast_ref.nodeData(pn);
-                    if (data.rhs != .none and self.descendsFrom(node, data.rhs)) {
+                    if (data.rhs != .none and self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         if (data.lhs != .none) {
                             const fd = self.ast_ref.extraData(ast.ForData, @intFromEnum(data.lhs));
                             if (fd.condition != .none) {
@@ -6218,28 +6527,31 @@ pub const Checker = struct {
     fn accessPathsEqual(self: *Checker, a: NodeIndex, b: NodeIndex) bool {
         var na = a;
         var nb = b;
-        while (self.ast_ref.nodeTag(na) == .grouping_expr) na = self.ast_ref.nodeData(na).lhs;
-        while (self.ast_ref.nodeTag(nb) == .grouping_expr) nb = self.ast_ref.nodeData(nb).lhs;
-        const ta = self.ast_ref.nodeTag(na);
-        const tb = self.ast_ref.nodeTag(nb);
-        if (ta == .identifier and tb == .identifier) {
-            const sa = self.symbolForIdentRef(na) orelse return false;
-            const sb = self.symbolForIdentRef(nb) orelse return false;
-            return sa.toInt() == sb.toInt();
-        }
-        if (ta == .this_expr and tb == .this_expr) return true;
-        const a_mem = ta == .member_expr or ta == .optional_member_expr;
-        const b_mem = tb == .member_expr or tb == .optional_member_expr;
-        if (a_mem and b_mem) {
+        // Walk both paths link by link (a loop, not recursion: a path can be
+        // an arbitrarily long `a.b.c…` chain).
+        while (true) {
+            while (self.ast_ref.nodeTag(na) == .grouping_expr) na = self.ast_ref.nodeData(na).lhs;
+            while (self.ast_ref.nodeTag(nb) == .grouping_expr) nb = self.ast_ref.nodeData(nb).lhs;
+            const ta = self.ast_ref.nodeTag(na);
+            const tb = self.ast_ref.nodeTag(nb);
+            if (ta == .identifier and tb == .identifier) {
+                const sa = self.symbolForIdentRef(na) orelse return false;
+                const sb = self.symbolForIdentRef(nb) orelse return false;
+                return sa.toInt() == sb.toInt();
+            }
+            if (ta == .this_expr and tb == .this_expr) return true;
+            const a_mem = ta == .member_expr or ta == .optional_member_expr;
+            const b_mem = tb == .member_expr or tb == .optional_member_expr;
+            if (!a_mem or !b_mem) return false;
             const da = self.ast_ref.nodeData(na);
             const db = self.ast_ref.nodeData(nb);
             if (da.rhs == .none or db.rhs == .none) return false;
             const pa = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(da.rhs));
             const pb = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(db.rhs));
             if (pa.len == 0 or !std.mem.eql(u8, pa, pb)) return false;
-            return self.accessPathsEqual(da.lhs, db.lhs);
+            na = da.lhs;
+            nb = db.lhs;
         }
-        return false;
     }
 
     /// Flow-narrow a member-access use (`foo.a`) by walking enclosing
@@ -6271,42 +6583,49 @@ pub const Checker = struct {
         var ty = base;
         var p = self.semantic.parent_indices[prev];
         while (p != NONE) {
+            if (self.transparentChainLink(p, prev)) {
+                // Nothing narrows on the way up a chain from its spine
+                // operand: jump to the top of the run.
+                prev = self.chainRunTop(p);
+                p = self.semantic.parent_indices[prev];
+                continue;
+            }
             const pn: NodeIndex = @enumFromInt(p);
             const tag = self.ast_ref.nodeTag(pn);
             switch (tag) {
                 .if_stmt => {
                     const data = self.ast_ref.nodeData(pn);
-                    if (@intFromEnum(data.rhs) == prev or self.descendsFrom(node, data.rhs)) {
+                    if (self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, false);
                     }
                 },
                 .if_else_stmt => {
                     const data = self.ast_ref.nodeData(pn);
                     const ifd = self.ast_ref.extraData(ast.IfData, @intFromEnum(data.rhs));
-                    if (self.descendsFrom(node, ifd.consequent)) {
+                    if (self.walkEnteredVia(pn, prev, node, ifd.consequent)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, false);
-                    } else if (self.descendsFrom(node, ifd.alternate)) {
+                    } else if (self.walkEnteredVia(pn, prev, node, ifd.alternate)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, true);
                     }
                 },
                 .conditional => {
                     const data = self.ast_ref.nodeData(pn);
                     const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(data.rhs));
-                    if (self.descendsFrom(node, cd.consequent)) {
+                    if (self.walkEnteredVia(pn, prev, node, cd.consequent)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, false);
-                    } else if (self.descendsFrom(node, cd.alternate)) {
+                    } else if (self.walkEnteredVia(pn, prev, node, cd.alternate)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, true);
                     }
                 },
                 .logical_and => {
                     const data = self.ast_ref.nodeData(pn);
-                    if (self.descendsFrom(node, data.rhs)) {
+                    if (self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, false);
                     }
                 },
                 .logical_or => {
                     const data = self.ast_ref.nodeData(pn);
-                    if (self.descendsFrom(node, data.rhs)) {
+                    if (self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, true);
                     }
                 },
@@ -6331,6 +6650,8 @@ pub const Checker = struct {
 
     /// Apply narrowing implied by `test` to the access path `target`.
     fn applyMemberNarrowing(self: *Checker, test_node: NodeIndex, target: NodeIndex, ty: TypeId, negate: bool) TypeId {
+        // Recurses once per `&&`/`||` link of the guard (see applyNarrowing).
+        if (self.stackExhausted()) return ty;
         var t = test_node;
         var neg = negate;
         while (self.ast_ref.nodeTag(t) == .logical_not) {
@@ -6362,6 +6683,7 @@ pub const Checker = struct {
                 return ty;
             },
             .logical_and => {
+                if (self.logicalSpineIsLong(t)) return self.memberLogicalSpine(t, target, ty, neg);
                 const data = self.ast_ref.nodeData(t);
                 if (!neg) {
                     const lty = self.applyMemberNarrowing(data.lhs, target, ty, neg);
@@ -6378,6 +6700,7 @@ pub const Checker = struct {
             },
             .logical_or => {
                 if (neg) {
+                    if (self.logicalSpineIsLong(t)) return self.memberLogicalSpine(t, target, ty, neg);
                     const data = self.ast_ref.nodeData(t);
                     const lty = self.applyMemberNarrowing(data.lhs, target, ty, neg);
                     return self.applyMemberNarrowing(data.rhs, target, lty, neg);
@@ -6410,6 +6733,45 @@ pub const Checker = struct {
             },
             else => return ty,
         }
+    }
+
+    /// `applyMemberNarrowing` for a long left-leaning `&&`/`||` guard,
+    /// folded bottom-up in a loop instead of recursing once per link (the
+    /// access-path counterpart of `narrowLogicalSpine`).  Each link combines
+    /// the (truthy, falsy) narrowing of the link below as
+    /// applyMemberNarrowing's `&&` / `||` arms do:
+    ///   `L && R`:  T = R(T_L, true-branch)   F = F_L ∪ R(T_L, false-branch)
+    ///   `L || R`:  T = ty                    F = R(F_L, false-branch)
+    fn memberLogicalSpine(self: *Checker, top: NodeIndex, target: NodeIndex, ty: TypeId, neg: bool) TypeId {
+        var spine: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer spine.deinit(self.gpa);
+        var cur = top;
+        while (true) {
+            const tag = self.ast_ref.nodeTag(cur);
+            if (tag != .logical_and and tag != .logical_or) break;
+            spine.append(self.gpa, cur) catch return ty;
+            cur = self.ast_ref.nodeData(cur).lhs;
+        }
+        // [0] = narrowed by the link being true, [1] = by it being false.
+        var pair: [2]TypeId = .{
+            self.applyMemberNarrowing(cur, target, ty, false),
+            self.applyMemberNarrowing(cur, target, ty, true),
+        };
+        var i = spine.items.len;
+        while (i > 0) {
+            i -= 1;
+            const link = spine.items[i];
+            const rhs = self.ast_ref.nodeData(link).rhs;
+            if (self.ast_ref.nodeTag(link) == .logical_and) {
+                const t_l = pair[0];
+                pair[0] = self.applyMemberNarrowing(rhs, target, t_l, false);
+                pair[1] = self.disjunctionNarrow(ty, pair[1], self.applyMemberNarrowing(rhs, target, t_l, true));
+            } else {
+                pair[0] = ty;
+                pair[1] = self.applyMemberNarrowing(rhs, target, pair[1], true);
+            }
+        }
+        return if (neg) pair[1] else pair[0];
     }
 
     /// Within `block`, walk the children that appear *before* `child`
@@ -6510,6 +6872,77 @@ pub const Checker = struct {
         };
     }
 
+    /// Whether an upward flow walk (narrowAtUse / narrowMemberAtUse) that
+    /// reaches `parent` from `child` can step past it: `child` is the left
+    /// operand of a binary / logical operator, the object of a member access,
+    /// the callee of a call, or the operand of a cast or `!`.  Neither walker
+    /// narrows there (`&&` / `||` narrow only their right operand).
+    fn transparentChainLink(self: *Checker, parent: u32, child: u32) bool {
+        if (parent >= self.ast_ref.nodes.len) return false;
+        const pn: NodeIndex = @enumFromInt(parent);
+        return switch (self.ast_ref.nodeTag(pn)) {
+            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
+            .bitwise_and, .bitwise_or, .bitwise_xor,
+            .shift_left, .shift_right, .unsigned_shift_right,
+            .equal, .not_equal, .strict_equal, .strict_not_equal,
+            .less_than, .greater_than, .less_equal, .greater_equal,
+            .logical_and, .logical_or, .nullish_coalesce,
+            .member_expr, .computed_member_expr,
+            .optional_member_expr, .optional_computed_member_expr,
+            .call_expr, .optional_call_expr, .new_expr,
+            .ts_as_expr, .ts_satisfies_expr, .ts_non_null_expr,
+            => self.ast_ref.nodeData(pn).lhs.toInt() == child,
+            else => false,
+        };
+    }
+
+    /// The topmost node of the run of `transparentChainLink`s that starts at
+    /// `link`.  Runs of at least `spine_prewarm_min` links are remembered in
+    /// `chain_run_top`, so walks from every operand of a long chain cost
+    /// O(chain) in total instead of O(chain²).
+    fn chainRunTop(self: *Checker, link: u32) u32 {
+        const parents = self.semantic.parent_indices;
+        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        var cur = link;
+        var steps: u32 = 0;
+        while (true) {
+            if (steps >= spine_prewarm_min) {
+                if (self.chain_run_top.get(cur)) |top| {
+                    cur = top;
+                    break;
+                }
+            }
+            if (cur >= parents.len) break;
+            const up = parents[cur];
+            if (up == NONE or !self.transparentChainLink(up, cur)) break;
+            cur = up;
+            steps += 1;
+        }
+        if (steps >= spine_prewarm_min) {
+            var n = link;
+            while (n != cur and n < parents.len) : (n = parents[n]) {
+                const gop = self.chain_run_top.getOrPut(self.gpa, n) catch break;
+                if (gop.found_existing) break;
+                gop.value_ptr.* = cur;
+            }
+        }
+        return cur;
+    }
+
+    /// For an upward walk from `node` that has reached `parent` by way of its
+    /// child `prev`: whether `node` lies inside `parent`'s child `child`
+    /// (`descendsFrom(node, child)`).  O(1) when the parent table lists
+    /// `child` under `parent` — the walk entered `parent` through exactly one
+    /// child, `prev` — instead of a walk to the root at every ancestor, which
+    /// is quadratic in the depth of a long `a && b && …` chain.
+    fn walkEnteredVia(self: *Checker, parent: NodeIndex, prev: u32, node: NodeIndex, child: NodeIndex) bool {
+        if (child == .none) return false;
+        if (child.toInt() == prev) return true;
+        const parents = self.semantic.parent_indices;
+        if (child.toInt() < parents.len and parents[child.toInt()] == parent.toInt()) return false;
+        return self.descendsFrom(node, child);
+    }
+
     fn descendsFrom(self: *Checker, node: NodeIndex, ancestor: NodeIndex) bool {
         if (ancestor == .none) return false;
         if (node == ancestor) return true;
@@ -6523,9 +6956,86 @@ pub const Checker = struct {
         return false;
     }
 
+    /// Whether `t` heads a left-leaning `&&`/`||` chain of at least
+    /// `spine_prewarm_min` links (`narrowLogicalSpine` territory).
+    fn logicalSpineIsLong(self: *Checker, t: NodeIndex) bool {
+        var cur = t;
+        var n: u32 = 0;
+        while (n < spine_prewarm_min) : (n += 1) {
+            const tag = self.ast_ref.nodeTag(cur);
+            if (tag != .logical_and and tag != .logical_or) return false;
+            cur = self.ast_ref.nodeData(cur).lhs;
+        }
+        return true;
+    }
+
+    /// `applyNarrowing` for a long left-leaning `&&`/`||` guard, folded
+    /// bottom-up in a loop instead of recursing once per link.  Each link's
+    /// truthy and falsy narrowings are computed from the link below exactly
+    /// as applyNarrowing's `&&` / `||` arms combine them:
+    ///   `L && R`:  T = R(T_L, true-branch)   F = T_L/R-false ∪ F_L (De Morgan)
+    ///   `L || R`:  T = T_L ∪ R(ty, true)     F = R(F_L, false-branch)
+    /// and memoized per (link, sym, ty), so narrowing every operand of the
+    /// guard by the links to its left stays linear overall.
+    fn narrowLogicalSpine(self: *Checker, top: NodeIndex, sym: symbol_mod.SymbolId, ty: TypeId, neg: bool) TypeId {
+        var spine: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer spine.deinit(self.gpa);
+        var cur = top;
+        var below: ?[2]TypeId = null;
+        while (true) {
+            const tag = self.ast_ref.nodeTag(cur);
+            if (tag != .logical_and and tag != .logical_or) break;
+            if (self.narrow_spine_memo.get(.{ .node = cur.toInt(), .sym = sym.toInt(), .ty = ty.toInt() })) |pair| {
+                below = pair;
+                break;
+            }
+            spine.append(self.gpa, cur) catch return ty;
+            cur = self.ast_ref.nodeData(cur).lhs;
+        }
+        const trips_before = self.depth_limit_trips;
+        // [0] = narrowed by the link being true, [1] = by it being false.
+        var pair: [2]TypeId = below orelse .{
+            self.applyNarrowing(cur, sym, ty, false),
+            self.applyNarrowing(cur, sym, ty, true),
+        };
+        const memoizable = self.evolving_in_progress.count() == 0 and
+            self.building_n == 0 and self.infer_pass2_depth == 0;
+        var i = spine.items.len;
+        while (i > 0) {
+            i -= 1;
+            const link = spine.items[i];
+            const rhs = self.ast_ref.nodeData(link).rhs;
+            if (self.ast_ref.nodeTag(link) == .logical_and) {
+                const t_l = pair[0];
+                const f_l = pair[1];
+                pair[0] = self.applyNarrowing(rhs, sym, t_l, false);
+                pair[1] = self.disjunctionNarrow(ty, f_l, self.applyNarrowing(rhs, sym, t_l, true));
+            } else {
+                const lty = pair[0];
+                const rty = self.applyNarrowing(rhs, sym, ty, false);
+                pair[0] = if (lty.eq(ty) and rty.eq(ty))
+                    ty
+                else if (lty.eq(ty))
+                    rty
+                else if (rty.eq(ty))
+                    lty
+                else
+                    self.store.unionOf(&.{ lty, rty }) catch ty;
+                pair[1] = self.applyNarrowing(rhs, sym, pair[1], true);
+            }
+            if (memoizable and self.depth_limit_trips == trips_before) {
+                self.narrow_spine_memo.put(self.gpa, .{ .node = link.toInt(), .sym = sym.toInt(), .ty = ty.toInt() }, pair) catch {};
+            }
+        }
+        return if (neg) pair[1] else pair[0];
+    }
+
     /// Apply narrowing implied by `test`.  When `negate` is true, the
     /// narrowing comes from the else branch.
     fn applyNarrowing(self: *Checker, test_node: NodeIndex, sym: symbol_mod.SymbolId, ty: TypeId, negate: bool) TypeId {
+        // Recurses once per `&&`/`||` link of the guard: stop narrowing,
+        // rather than overflow, on a pathologically long condition.
+        if (self.stackExhausted()) return ty;
         var t = test_node;
         var neg = negate;
         // Peel `!cond`.
@@ -6557,6 +7067,7 @@ pub const Checker = struct {
             // Logical-and chain: every conjunct narrows the use site
             // (since all must be true for the body to run).
             .logical_and => {
+                if (self.logicalSpineIsLong(t)) return self.narrowLogicalSpine(t, sym, ty, neg);
                 const data = self.ast_ref.nodeData(t);
                 if (!neg) {
                     const lty = self.applyNarrowing(data.lhs, sym, ty, neg);
@@ -6578,6 +7089,7 @@ pub const Checker = struct {
             // In truthy context: either side may be truthy, so the narrowed type is the
             // UNION of each side's narrowing — `if (s === "a" || s === "b")` gives "a" | "b".
             .logical_or => {
+                if (self.logicalSpineIsLong(t)) return self.narrowLogicalSpine(t, sym, ty, neg);
                 const data = self.ast_ref.nodeData(t);
                 if (neg) {
                     const lty = self.applyNarrowing(data.lhs, sym, ty, neg);
@@ -8285,6 +8797,13 @@ pub const Checker = struct {
         const decl_node = self.semantic.symbols.getDeclNode(sym);
         const ty = self.declaredTypeAtBinding(decl_node);
         self.sym_types[sym.toInt()] = ty;
+        // Possibly truncated by the stack budget, or read a result that was:
+        // forget it once the query ends (see `trip_provisional`).
+        if (self.queryTripped()) {
+            self.trip_provisional_syms.append(self.gpa, sym.toInt()) catch {
+                self.sym_types[sym.toInt()] = TypeId.none;
+            };
+        }
         return ty;
     }
 
@@ -18347,7 +18866,8 @@ pub const Checker = struct {
                     return null;
                 },
             };
-            self.typeCachePut(name, scope, result);
+            // Built from possibly cut-short types: don't keep it past this query.
+            if (self.queryTripped()) self.typeCacheRemove(name, scope) else self.typeCachePut(name, scope, result);
             return result;
         }
 
@@ -18415,7 +18935,7 @@ pub const Checker = struct {
                 return null;
             },
         };
-        self.typeCachePut(name, null, result);
+        if (self.queryTripped()) self.typeCacheRemove(name, null) else self.typeCachePut(name, null, result);
         return result;
     }
 
@@ -20894,39 +21414,43 @@ pub const Checker = struct {
     }
 
     /// Check if two AST nodes are syntactically equal.
-    fn nodesSyntacticallyEqual(self: *Checker, a: NodeIndex, b: NodeIndex) bool {
-        if (a == b) return true;
-        if (a == .none or b == .none) return false;
-        const tag_a = self.ast_ref.nodeTag(a);
-        const tag_b = self.ast_ref.nodeTag(b);
-        if (tag_a != tag_b) return false;
-        const data_a = self.ast_ref.nodeData(a);
-        const data_b = self.ast_ref.nodeData(b);
-        return switch (tag_a) {
-            .identifier => blk: {
-                const tok_a = self.ast_ref.nodeMainToken(a);
-                const tok_b = self.ast_ref.nodeMainToken(b);
-                const name_a = self.ast_ref.tokenText(tok_a);
-                const name_b = self.ast_ref.tokenText(tok_b);
-                break :blk std.mem.eql(u8, name_a, name_b);
-            },
-            .this_expr => true,
-            .member_expr, .optional_member_expr => blk: {
-                const lhs_eq = self.nodesSyntacticallyEqual(data_a.lhs, data_b.lhs);
-                if (!lhs_eq) break :blk false;
-                const tok_a = self.ast_ref.nodeMainToken(data_a.rhs);
-                const tok_b = self.ast_ref.nodeMainToken(data_b.rhs);
-                const prop_a = self.ast_ref.tokenText(tok_a);
-                const prop_b = self.ast_ref.tokenText(tok_b);
-                break :blk std.mem.eql(u8, prop_a, prop_b);
-            },
-            .computed_member_expr, .optional_computed_member_expr => blk: {
-                const lhs_eq = self.nodesSyntacticallyEqual(data_a.lhs, data_b.lhs);
-                if (!lhs_eq) break :blk false;
-                break :blk self.nodesSyntacticallyEqual(data_a.rhs, data_b.rhs);
-            },
-            else => false,
-        };
+    fn nodesSyntacticallyEqual(self: *Checker, a0: NodeIndex, b0: NodeIndex) bool {
+        var a = a0;
+        var b = b0;
+        // Member chains (`a.b.c…`) are compared link by link in a loop: a
+        // chain can be arbitrarily long.
+        while (true) {
+            if (a == b) return true;
+            if (a == .none or b == .none) return false;
+            const tag_a = self.ast_ref.nodeTag(a);
+            const tag_b = self.ast_ref.nodeTag(b);
+            if (tag_a != tag_b) return false;
+            const data_a = self.ast_ref.nodeData(a);
+            const data_b = self.ast_ref.nodeData(b);
+            switch (tag_a) {
+                .identifier => {
+                    const tok_a = self.ast_ref.nodeMainToken(a);
+                    const tok_b = self.ast_ref.nodeMainToken(b);
+                    const name_a = self.ast_ref.tokenText(tok_a);
+                    const name_b = self.ast_ref.tokenText(tok_b);
+                    return std.mem.eql(u8, name_a, name_b);
+                },
+                .this_expr => return true,
+                .member_expr, .optional_member_expr => {
+                    const tok_a = self.ast_ref.nodeMainToken(data_a.rhs);
+                    const tok_b = self.ast_ref.nodeMainToken(data_b.rhs);
+                    const prop_a = self.ast_ref.tokenText(tok_a);
+                    const prop_b = self.ast_ref.tokenText(tok_b);
+                    if (!std.mem.eql(u8, prop_a, prop_b)) return false;
+                },
+                .computed_member_expr, .optional_computed_member_expr => {
+                    if (!self.nodesSyntacticallyEqual(data_a.rhs, data_b.rhs)) return false;
+                },
+                else => return false,
+            }
+            a = data_a.lhs;
+            b = data_b.lhs;
+        }
     }
 
     /// A bigint literal whose textual value is zero (`0n` / `-0n`).
@@ -22675,22 +23199,40 @@ pub const Checker = struct {
     /// propagates undefined" rule.
     fn calleeIsInOptionalChain(self: *Checker, node: NodeIndex) bool {
         var cur = node;
-        while (cur != .none) {
+        var steps: u32 = 0;
+        const result = walk: while (cur != .none) : (steps += 1) {
+            // Every link of a chain asks this, so on a long chain answer
+            // from (and fill) `optional_chain_memo` instead of walking the
+            // rest of the chain again each time.
+            if (steps >= spine_prewarm_min) {
+                if (self.optional_chain_memo.get(cur.toInt())) |r| break :walk r;
+            }
             const tag = self.ast_ref.nodeTag(cur);
             switch (tag) {
                 .optional_member_expr,
                 .optional_computed_member_expr,
-                .optional_call_expr => return true,
+                .optional_call_expr => break :walk true,
                 .member_expr, .computed_member_expr, .call_expr => {
                     cur = self.ast_ref.nodeData(cur).lhs;
                 },
                 .grouping_expr, .ts_non_null_expr => {
                     cur = self.ast_ref.nodeData(cur).lhs;
                 },
-                else => return false,
+                else => break :walk false,
+            }
+        } else false;
+        if (steps >= spine_prewarm_min) {
+            // Every link walked through shares the answer.
+            var n = node;
+            var k: u32 = 0;
+            while (k < steps and n != .none) : (k += 1) {
+                const gop = self.optional_chain_memo.getOrPut(self.gpa, n.toInt()) catch break;
+                if (gop.found_existing) break;
+                gop.value_ptr.* = result;
+                n = self.ast_ref.nodeData(n).lhs;
             }
         }
-        return false;
+        return result;
     }
 
     /// For `new X<T>()` / `new X()`: peel ts_instantiation_expr / new_expr
@@ -24001,16 +24543,21 @@ pub const Checker = struct {
         var start = span.start;
         var end = span.end;
         const tag = self.ast_ref.nodeTag(node);
-        if (tag == .member_expr or tag == .optional_member_expr) {
-            const d = self.ast_ref.nodeData(node);
-            if (d.lhs != .none) {
-                const ls = self.exprSourceSpan(d.lhs);
-                if (ls.start < start) start = ls.start;
-            }
-            if (d.rhs != .none) {
-                const rs = self.ast_ref.nodeSpan(d.rhs);
-                if (rs.end > end) end = rs.end;
-            }
+        if (tag != .member_expr and tag != .optional_member_expr) return .{ .start = start, .end = end };
+        const d = self.ast_ref.nodeData(node);
+        if (d.rhs != .none) {
+            const rs = self.ast_ref.nodeSpan(d.rhs);
+            if (rs.end > end) end = rs.end;
+        }
+        // The start is the earliest start along the whole `a.b.c…` object
+        // chain — walked link by link, not recursively.
+        var cur = d.lhs;
+        while (cur != .none) {
+            const ls = self.ast_ref.nodeSpan(cur);
+            if (ls.start < start) start = ls.start;
+            const ct = self.ast_ref.nodeTag(cur);
+            if (ct != .member_expr and ct != .optional_member_expr) break;
+            cur = self.ast_ref.nodeData(cur).lhs;
         }
         return .{ .start = start, .end = end };
     }
@@ -32022,4 +32569,358 @@ test "Checker: composites differing only in a module object's display tag merge 
         try std.testing.expectEqualStrings(c.want, shown);
         try std.testing.expect(checker.store.get(ty).kind != .union_t);
     }
+}
+
+// ── Deep expression chains (issue #25) ─────────────────────────────────
+// A generated or minified file can hold one expression with 100,000 links.
+// Typing it must neither overflow the native stack nor change the answer:
+// each long chain below must type exactly like its two-link version.
+
+const DeepCheck = struct {
+    display: []u8,
+    limit_hit: bool,
+};
+
+/// `head ++ link × n ++ mid ++ closer × n ++ tail`.
+fn deepSource(gpa: std.mem.Allocator, head: []const u8, link: []const u8, n: usize, mid: []const u8, closer: []const u8, tail: []const u8) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.appendSlice(gpa, head);
+    for (0..n) |_| try buf.appendSlice(gpa, link);
+    try buf.appendSlice(gpa, mid);
+    for (0..n) |_| try buf.appendSlice(gpa, closer);
+    try buf.appendSlice(gpa, tail);
+    return buf.toOwnedSlice(gpa);
+}
+
+/// Check `src`, querying its LAST identifier first — a lazy top-down query
+/// like a lint rule's, which reaches a deep initializer from its outermost
+/// node — then every node, outermost-first.  Returns the display of that
+/// identifier's type and whether any query ran out of stack budget.
+fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !DeepCheck {
+    // An arena: these tests are about depth, and some inference paths keep
+    // small allocations for the checker's lifetime (`typeof E` names).
+    var arena = std.heap.ArenaAllocator.init(out_gpa);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var lex_result = try parser.Lexer.tokenize(gpa, src);
+    defer lex_result.deinit(gpa);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(gpa, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(gpa);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(gpa, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(gpa);
+    var checker = try Checker.init(gpa, &ast_result, &sem, opts);
+    defer checker.deinit();
+
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var last_ident: ?NodeIndex = null;
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) == .identifier) last_ident = ni;
+    }
+    const ident = last_ident orelse return error.NoIdent;
+    const ty = checker.typeOf(ident);
+    i = total;
+    while (i > 1) {
+        i -= 1;
+        _ = checker.typeOf(@enumFromInt(i));
+    }
+    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .limit_hit = checker.depth_limit_hit };
+}
+
+/// The chain `head (link × n) mid (closer × n) tail` types the same at
+/// `n` links as at two, without touching the stack budget.
+fn expectDeepChainTypesLikeShortN(n: usize, head: []const u8, link: []const u8, mid: []const u8, closer: []const u8, tail: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const short_src = try deepSource(gpa, head, link, 2, mid, closer, tail);
+    defer gpa.free(short_src);
+    const short = try deepCheck(gpa, short_src, .{});
+    defer gpa.free(short.display);
+    const long_src = try deepSource(gpa, head, link, n, mid, closer, tail);
+    defer gpa.free(long_src);
+    const long = try deepCheck(gpa, long_src, .{});
+    defer gpa.free(long.display);
+    try std.testing.expectEqualStrings(short.display, long.display);
+    try std.testing.expect(!short.limit_hit);
+    try std.testing.expect(!long.limit_hit);
+}
+
+fn expectDeepChainTypesLikeShort(head: []const u8, link: []const u8, mid: []const u8, closer: []const u8, tail: []const u8) !void {
+    return expectDeepChainTypesLikeShortN(100_000, head, link, mid, closer, tail);
+}
+
+test "deep chains: arithmetic and string concatenation" {
+    try expectDeepChainTypesLikeShort("var x = 1", " + 1", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("var x = 1", " * 2 - 1", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("var x = \"\"", " + \"x\"", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("declare var s: string; var x = s", " + 1", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("var x = 1", " | 2", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("declare var b: bigint; var x = b", " << b", "", "", "; x;");
+}
+
+test "deep chains: logical operators" {
+    const head = "interface A { k: number } declare var a: A | undefined; var x = a";
+    try expectDeepChainTypesLikeShort(head, " || a", "", "", "; x;");
+    try expectDeepChainTypesLikeShort(head, " && a", "", "", "; x;");
+    try expectDeepChainTypesLikeShort(head, " ?? a", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("declare var a: any; var x = a", " || a", "", "", "; x;");
+}
+
+test "deep chains: member, element, call and method access" {
+    try expectDeepChainTypesLikeShort("interface A { b: A } declare var a: A; var x = a", ".b", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("interface A { b?: A } declare var a: A; var x = a", "?.b", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("interface A { 0: A } declare var a: A; var x = a", "[0]", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("interface F { (): F } declare var f: F; var x = f", "()", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("interface A { b(): A } declare var a: A; var x = a", ".b()", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("declare var a: any; var x = a", ".b", "", "", "; x;");
+    try expectDeepChainTypesLikeShort("class C { a: any; m() { return this", ".a", "", "", "; } } var x = new C().m(); x;");
+}
+
+test "deep chains: casts, non-null, conditionals and assignments" {
+    try expectDeepChainTypesLikeShort("interface A { b: A } declare var a: A | undefined; var x = a", "!", "", "", "; x;");
+    // `as`, nested `?:` and `=` at 2,000 levels: far past where the checker
+    // used to overflow in a Debug build.
+    try expectDeepChainTypesLikeShortN(2_000, "interface A { b: A } declare var a: any; var x = a", " as A", "", "", "; x;");
+    try expectDeepChainTypesLikeShortN(2_000, "declare var c: boolean; var x = ", "c ? 1 : ", "2", "", "; x;");
+    try expectDeepChainTypesLikeShortN(2_000, "declare var c: boolean; var x = ", "c ? ", "1", " : 2", "; x;");
+    try expectDeepChainTypesLikeShortN(2_000, "declare var a: number; var x = ", "a = ", "1", "", "; x;");
+}
+
+test "deep chains: guards, enum initializers, template literals" {
+    // The narrowing guard sits at the top of a long `&&` chain.
+    try expectDeepChainTypesLikeShort("declare var c: boolean; declare var v: string | number; if (c", " && c", " && typeof v === \"string\") { v; }", "", "");
+    try expectDeepChainTypesLikeShort("enum E { A = 1", " + 1", ", B } var x = E.B; x;", "", "");
+    try expectDeepChainTypesLikeShort("var x = `${1", " + 1", "}`; x;", "", "");
+    try expectDeepChainTypesLikeShort("function f(a: number) { return a", " + a", "; } var x = f(1); x;", "", "");
+}
+
+test "deep chains: a declaration chain stops at the stack budget instead of overflowing" {
+    const gpa = std.testing.allocator;
+    // `var x1 = x0; var x2 = x1; …` nests one inference per declaration —
+    // not a chain prewarmSpine can flatten — so one longer than the budget
+    // allows is cut off with `error` instead of overflowing the stack.
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "var x0 = 1;\n");
+    const n = 2_000;
+    for (1..n) |k| try buf.print(gpa, "var x{d} = x{d};\n", .{ k, k - 1 });
+    try buf.print(gpa, "x{d};\n", .{n - 1});
+    // An explicit budget: the default depends on the test thread's stack.
+    const deep = try deepCheck(gpa, buf.items, .{ .max_stack_bytes = 4 * 1024 * 1024 });
+    defer gpa.free(deep.display);
+    try std.testing.expect(deep.limit_hit);
+
+    // A short one is untouched.
+    const short = try deepCheck(gpa, "var x0 = 1; var x1 = x0; var x2 = x1; x2;", .{});
+    defer gpa.free(short.display);
+    try std.testing.expect(!short.limit_hit);
+    try std.testing.expectEqualStrings("number", short.display);
+
+    // The budget is the host's to choose: a tight one cuts a chain of 40.
+    var buf2: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf2.deinit(gpa);
+    try buf2.appendSlice(gpa, "var x0 = 1;\n");
+    for (1..40) |k| try buf2.print(gpa, "var x{d} = x{d};\n", .{ k, k - 1 });
+    try buf2.appendSlice(gpa, "x39;\n");
+    const roomy = try deepCheck(gpa, buf2.items, .{});
+    defer gpa.free(roomy.display);
+    try std.testing.expect(!roomy.limit_hit);
+    try std.testing.expectEqualStrings("number", roomy.display);
+    const tight = try deepCheck(gpa, buf2.items, .{ .max_stack_bytes = 16 * 1024 });
+    defer gpa.free(tight.display);
+    try std.testing.expect(tight.limit_hit);
+}
+
+/// `var x0 = 1; var x1 = x0; … var x{n-1} = x{n-2}; x{n-1};`: one nested
+/// inference per declaration when queried last-first.
+fn declChainSource(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "var x0 = 1;\n");
+    for (1..n) |k| try buf.print(gpa, "var x{d} = x{d};\n", .{ k, k - 1 });
+    try buf.print(gpa, "x{d};\n", .{n - 1});
+    return buf.toOwnedSlice(gpa);
+}
+
+const DeclChainOrder = enum { last_first, head_first, last_first_then_head_first };
+
+const DeclChainResult = struct {
+    /// The first query of the final `x{n-1}` (for `last_first_then_head_first`,
+    /// the last-first one).
+    first: []u8,
+    /// The final `x{n-1}` after every query.
+    last: []u8,
+    limit_hit: bool,
+    /// Node and symbol types left cached as `error` after the first query.
+    errors_cached: usize,
+};
+
+fn declChainCheck(out_gpa: std.mem.Allocator, n: usize, opts: CheckerOpts, order: DeclChainOrder) !DeclChainResult {
+    var arena = std.heap.ArenaAllocator.init(out_gpa);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const src = try declChainSource(gpa, n);
+    var lex_result = try parser.Lexer.tokenize(gpa, src);
+    defer lex_result.deinit(gpa);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(gpa, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(gpa);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(gpa, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(gpa);
+    var checker = try Checker.init(gpa, &ast_result, &sem, opts);
+    defer checker.deinit();
+
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var last: NodeIndex = .none;
+    for (0..total) |i| {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) == .identifier) last = ni;
+    }
+    const sweep = struct {
+        fn run(c: *Checker, count: u32) void {
+            for (1..count) |i| _ = c.typeOf(@enumFromInt(i));
+        }
+    }.run;
+    if (order == .head_first) sweep(&checker, total);
+    const first = checker.typeOf(last);
+    var errors_cached: usize = 0;
+    for (checker.node_types) |t| {
+        if (t.eq(tymod.ID_ERROR)) errors_cached += 1;
+    }
+    for (checker.sym_types) |t| {
+        if (t.eq(tymod.ID_ERROR)) errors_cached += 1;
+    }
+    const first_display = try out_gpa.dupe(u8, try checker.typeToString(first));
+    errdefer out_gpa.free(first_display);
+    if (order == .last_first_then_head_first) sweep(&checker, total);
+    return .{
+        .first = first_display,
+        .last = try out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last))),
+        .limit_hit = checker.depth_limit_hit,
+        .errors_cached = errors_cached,
+    };
+}
+
+/// Stack for the tests that type deep recursion in full: a Debug build
+/// uses tens of KiB per declaration-chain link.
+const big_test_stack: usize = 256 * 1024 * 1024;
+
+/// Runs `f(args)` on a thread with a `big_test_stack` stack.
+fn onBigStack(comptime f: anytype, args: anytype) !void {
+    const Ctx = struct {
+        args: @TypeOf(args),
+        result: anyerror!void = {},
+        fn run(c: *@This()) void {
+            c.result = @call(.auto, f, c.args);
+        }
+    };
+    var ctx: Ctx = .{ .args = args };
+    const t = try std.Thread.spawn(.{ .stack_size = big_test_stack }, Ctx.run, .{&ctx});
+    t.join();
+    return ctx.result;
+}
+
+/// The default budget where it can read the thread's stack (the case under
+/// test); elsewhere the default assumes a 16 MiB thread, so pass the big
+/// stack's size explicitly.
+fn bigStackOpts() CheckerOpts {
+    return .{ .max_stack_bytes = if (Checker.threadStackLow() != null) null else big_test_stack - 1024 * 1024 };
+}
+
+fn expectDeclChainTypes(n: usize, order: DeclChainOrder) !void {
+    const gpa = std.testing.allocator;
+    const r = try declChainCheck(gpa, n, bigStackOpts(), order);
+    defer gpa.free(r.first);
+    defer gpa.free(r.last);
+    try std.testing.expectEqualStrings("number", r.first);
+    try std.testing.expectEqualStrings("number", r.last);
+    try std.testing.expect(!r.limit_hit);
+}
+
+test "deep chains: the default budget types a 1,500-link declaration chain in either order" {
+    try onBigStack(expectDeclChainTypes, .{ 1_500, DeclChainOrder.last_first });
+    try onBigStack(expectDeclChainTypes, .{ 1_500, DeclChainOrder.head_first });
+}
+
+test "deep chains: a query cut by the budget leaves no truncated types cached" {
+    const gpa = std.testing.allocator;
+    const r = try declChainCheck(gpa, 2_000, .{ .max_stack_bytes = 512 * 1024 }, .last_first_then_head_first);
+    defer gpa.free(r.first);
+    defer gpa.free(r.last);
+    try std.testing.expect(r.limit_hit);
+    try std.testing.expectEqualStrings("error", r.first);
+    try std.testing.expectEqual(@as(usize, 0), r.errors_cached);
+    // Typed bottom-up afterwards, every link is within budget.
+    try std.testing.expectEqualStrings("number", r.last);
+}
+
+/// Appends `tail` to a 2,000-link `var xk = xk-1` chain, queries its last
+/// identifier once under a 512 KiB budget (cut short), sweeps every node
+/// head-first, and returns the last identifier's type after that.
+fn chainTailAfterCut(out_gpa: std.mem.Allocator, tail: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(out_gpa);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const chain = try declChainSource(gpa, 2_000);
+    const src = try std.mem.concat(gpa, u8, &.{ chain, tail });
+    var lex_result = try parser.Lexer.tokenize(gpa, src);
+    defer lex_result.deinit(gpa);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(gpa, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(gpa);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(gpa, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(gpa);
+    var checker = try Checker.init(gpa, &ast_result, &sem, .{ .max_stack_bytes = 512 * 1024 });
+    defer checker.deinit();
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var last: NodeIndex = .none;
+    for (0..total) |i| {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) == .identifier) last = ni;
+    }
+    _ = checker.typeOf(last);
+    try std.testing.expect(checker.depth_limit_hit);
+    for (1..total) |i| _ = checker.typeOf(@enumFromInt(i));
+    return out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last)));
+}
+
+fn expectChainTailAfterCut(tail: []const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const got = try chainTailAfterCut(gpa, tail);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(expected, got);
+}
+
+test "deep chains: a cut result read twice in one query is not kept" {
+    try expectChainTailAfterCut("var o = { p: x1999, q: x1999 };\no;\n", "{ p: number; q: number; }");
+    try expectChainTailAfterCut("var t = [x1999, x1999];\nt;\n", "number[]");
+    try expectChainTailAfterCut("var a = x1999; var r = x1999; var t = [a, r];\nt;\n", "number[]");
+}
+
+test "deep chains: a class type built during a cut is not kept" {
+    try expectChainTailAfterCut("class C { v = x1999; }\nvar v = new C().v;\nv;\n", "number");
+}
+
+test "deep chains: a member-path guard narrows past the budget" {
+    const head = "declare var c: boolean; declare var o: { a?: string }; if (o.a";
+    try expectDeepChainTypesLikeShortN(5_000, head, " && c", ") { var r = o.a; r; }", "", "");
+    try expectDeepChainTypesLikeShortN(5_000, head, " && c", ") {} else { var r = o.a; r; }", "", "");
+    try expectDeepChainTypesLikeShortN(5_000, "declare var c: boolean; declare var o: { a?: string }; if (!o.a", " || c", ") {} else { var r = o.a; r; }", "", "");
+    const gpa = std.testing.allocator;
+    const src = try deepSource(gpa, head, " && c", 5_000, ") { var r = o.a; r; }", "", "");
+    defer gpa.free(src);
+    const deep = try deepCheck(gpa, src, .{});
+    defer gpa.free(deep.display);
+    try std.testing.expectEqualStrings("string", deep.display);
 }
