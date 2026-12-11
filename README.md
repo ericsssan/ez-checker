@@ -115,7 +115,10 @@ with the same fields per expression.
 **Multiple files.** Every file is checked as its own module. A relative import
 (`./util`, `../lib/x.js`) resolves to the other file's exported types, whether
 that file is named on the command line or found on disk next to the importer
-(`.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`, `index.*`). Package imports
+(`.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`, `index.*`). Files on disk are only read
+from the working directory, the directories of the given files, and any
+`--root <dir>` (symlinks are followed before that check). An import outside them,
+or a chain more than 64 modules deep, stays unresolved (`any`). Package imports
 (`node_modules`) and `tsconfig.json` paths are not resolved; their types are `any`.
 
 **Options.** Files are checked as `strict: true` with `target: esnext`

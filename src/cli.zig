@@ -38,6 +38,9 @@ const usage =
     \\  --json             Machine-readable JSON output.
     \\  --baseline         (types) tsc `.types` layout: each source line followed
     \\                     by `>expr : type` for the expressions starting on it.
+    \\  --root <dir>       Also read imported files under <dir> (repeatable). By
+    \\                     default only the working directory and the
+    \\                     directories of the given files are read.
     \\  --target <es>      es5, es2015 … es2023, esnext (default: esnext).
     \\  --no-strict        Check as with `strict: false` (default: strict).
     \\  -h, --help         Show this help.
@@ -119,9 +122,36 @@ pub const Program = struct {
     /// report pass.
     deps: std.StringHashMapUnmanaged(?*Unit) = .empty,
     in_progress: std.StringHashMapUnmanaged(void) = .empty,
+    /// Nesting of cross-file type queries in progress (a → b → c …): each
+    /// level recurses through the checker, so a long import chain would
+    /// overflow the stack.  Past `max_import_depth` an import is unresolved.
+    query_depth: u32 = 0,
+    /// Directories (real paths) the disk fallback may read imported files
+    /// from.  An import resolving outside all of them stays unresolved, so a
+    /// `../../…` specifier can't read and print files elsewhere on disk.
+    roots: std.ArrayList([]const u8) = .empty,
 
     pub fn init(arena: Allocator, io: ?std.Io, opts: Options) Program {
         return .{ .arena = arena, .io = io, .opts = opts };
+    }
+
+    /// Allow the disk fallback to read files under `dir` (resolved to its
+    /// real path, so symlinks can't widen it).
+    pub fn addRoot(self: *Program, dir: []const u8) !void {
+        const io = self.io orelse return;
+        const real = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, self.arena);
+        for (self.roots.items) |r| if (std.mem.eql(u8, r, real)) return;
+        try self.roots.append(self.arena, real);
+    }
+
+    fn underRoot(self: *const Program, real: []const u8) bool {
+        for (self.roots.items) |r| {
+            if (!std.mem.startsWith(u8, real, r)) continue;
+            if (real.len == r.len) return true;
+            if (r.len > 0 and r[r.len - 1] == std.fs.path.sep) return true;
+            if (real[r.len] == std.fs.path.sep) return true;
+        }
+        return false;
     }
 
     pub fn addFile(self: *Program, display: []const u8, name: []const u8, source: []const u8) !*SourceFile {
@@ -187,9 +217,16 @@ pub const Program = struct {
         if (Language.fromExtension(base) != null) candidates.append(self.arena, base) catch return null;
         for (exts) |e| candidates.append(self.arena, std.mem.concat(self.arena, u8, &.{ stem, e }) catch return null) catch return null;
         for (exts) |e| candidates.append(self.arena, std.mem.concat(self.arena, u8, &.{ base, "/index", e }) catch return null) catch return null;
+        const cwd = std.Io.Dir.cwd();
         for (candidates.items) |path| {
-            const src = std.Io.Dir.cwd().readFileAlloc(io, path, self.arena, .limited(max_file_size)) catch continue;
-            const name = std.Io.Dir.cwd().realPathFileAlloc(io, path, self.arena) catch path;
+            // A regular file (not a FIFO or device that could block the read),
+            // whose real path — symlinks followed — lies under a root.
+            const st = cwd.statFile(io, path, .{}) catch continue;
+            if (st.kind != .file) continue;
+            const name = cwd.realPathFileAlloc(io, path, self.arena) catch continue;
+            if (!self.underRoot(name)) return null;
+            if (self.fileByName(name)) |f| return f;
+            const src = cwd.readFileAlloc(io, name, self.arena, .limited(max_file_size)) catch continue;
             return self.addFile(path, name, src) catch null;
         }
         return null;
@@ -222,6 +259,9 @@ fn resolveExportType(
 ) ?ez.types.TypeId {
     _ = gpa;
     const self: *Program = @ptrCast(@alignCast(ctx));
+    if (self.query_depth >= max_import_depth) return null;
+    self.query_depth += 1;
+    defer self.query_depth -= 1;
     const f = self.resolveSpec(from_dir, spec) orelse return null;
     const u = self.dependency(f) orelse return null;
     const ty = u.checker.exportedTypeOf(export_name) orelse return null;
@@ -238,11 +278,17 @@ fn resolveExportValueType(
 ) ?ez.types.TypeId {
     _ = gpa;
     const self: *Program = @ptrCast(@alignCast(ctx));
+    if (self.query_depth >= max_import_depth) return null;
+    self.query_depth += 1;
+    defer self.query_depth -= 1;
     const f = self.resolveSpec(from_dir, spec) orelse return null;
     const u = self.dependency(f) orelse return null;
     const ty = u.checker.exportedValueTypeOf(export_name) orelse return null;
     return local_store.cloneTypeInto(&u.checker.store, ty, 0) catch null;
 }
+
+/// How many cross-file type queries may nest (see `Program.query_depth`).
+pub const max_import_depth = 64;
 
 pub const max_file_size = 64 * 1024 * 1024;
 
@@ -584,16 +630,55 @@ pub fn entryAt(entries: []const Entry, offset: u32) ?Entry {
 
 fn writeJsonString(w: *Writer, s: []const u8) !void {
     try w.writeByte('"');
-    for (s) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0...8, 11, 12, 14...0x1f => try w.print("\\u{x:0>4}", .{c}),
-        else => try w.writeByte(c),
-    };
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            // Copy a valid UTF-8 sequence; an invalid byte becomes U+FFFD so
+            // the output stays valid JSON.
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+                try w.writeAll("\\ufffd");
+                i += 1;
+            } else {
+                try w.writeAll(s[i .. i + n]);
+                i += n;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0...8, 11, 12, 14...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
+            else => try w.writeByte(c),
+        }
+        i += 1;
+    }
     try w.writeByte('"');
+}
+
+fn writeEntryText(w: *Writer, e: Entry) !void {
+    try writeText(w, e.text);
+    try w.writeAll(" : ");
+    try writeText(w, e.type);
+    try w.writeByte('\n');
+}
+
+/// Plain-text output of source-derived text: control bytes (other than tab)
+/// are written as `\xNN`, so a file can't send escape sequences to a terminal.
+fn writeText(w: *Writer, s: []const u8) !void {
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) {
+            try w.writeAll(s[start..i]);
+            try w.print("\\x{x:0>2}", .{c});
+            start = i + 1;
+        }
+    }
+    try w.writeAll(s[start..]);
 }
 
 fn writeEntryJson(w: *Writer, e: Entry) !void {
@@ -642,26 +727,32 @@ pub fn writeTypes(w: *Writer, format: Format, reports: []const FileReport) !void
         },
         .list => for (reports, 0..) |r, ri| {
             if (ri > 0) try w.writeByte('\n');
-            try w.print("=== {s} ===\n", .{r.display});
+            try w.writeAll("=== ");
+            try writeText(w, r.display);
+            try w.writeAll(" ===\n");
             var width: usize = 0;
             for (r.entries) |e| width = @max(width, std.fmt.count("{d}:{d}", .{ e.pos.line, e.pos.col }));
             for (r.entries) |e| {
                 const n = std.fmt.count("{d}:{d}", .{ e.pos.line, e.pos.col });
                 try w.print("{d}:{d}", .{ e.pos.line, e.pos.col });
                 try w.splatByteAll(' ', width - n + 2);
-                try w.print("{s} : {s}\n", .{ e.text, e.type });
+                try writeEntryText(w, e);
             }
         },
         .baseline => for (reports, 0..) |r, ri| {
             if (ri > 0) try w.writeByte('\n');
-            try w.print("=== {s} ===\n", .{r.display});
+            try w.writeAll("=== ");
+            try writeText(w, r.display);
+            try w.writeAll(" ===\n");
             var ei: usize = 0;
             for (0..r.lines.starts.len) |li| {
                 // A trailing newline leaves an empty final "line"; tsc omits it.
                 if (li + 1 == r.lines.starts.len and r.lines.starts[li] == r.lines.source.len and li > 0) break;
-                try w.print("{s}\n", .{r.lines.lineText(li)});
+                try writeText(w, r.lines.lineText(li));
+                try w.writeByte('\n');
                 while (ei < r.entries.len and r.entries[ei].pos.line == li + 1) : (ei += 1) {
-                    try w.print(">{s} : {s}\n", .{ r.entries[ei].text, r.entries[ei].type });
+                    try w.writeByte('>');
+                    try writeEntryText(w, r.entries[ei]);
                 }
             }
         },
@@ -678,9 +769,12 @@ pub fn writeTypeAt(w: *Writer, format: Format, display: []const u8, at: Pos, e: 
             try w.writeAll("}\n");
         },
         .list, .baseline => if (e) |x| {
-            try w.print("{s}:{d}:{d}  {s} : {s}\n", .{ display, x.pos.line, x.pos.col, x.text, x.type });
+            try writeText(w, display);
+            try w.print(":{d}:{d}  ", .{ x.pos.line, x.pos.col });
+            try writeEntryText(w, x);
         } else {
-            try w.print("{s}:{d}:{d}  (no expression)\n", .{ display, at.line, at.col });
+            try writeText(w, display);
+            try w.print(":{d}:{d}  (no expression)\n", .{ at.line, at.col });
         },
     }
 }
@@ -733,6 +827,7 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
     var baseline = false;
     var command: ?Command = null;
     var positionals: std.ArrayList([]const u8) = .empty;
+    var root_dirs: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -751,6 +846,13 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             opts.strict = false;
         } else if (std.mem.eql(u8, a, "--strict")) {
             opts.strict = true;
+        } else if (std.mem.eql(u8, a, "--root") or std.mem.startsWith(u8, a, "--root=")) {
+            const val = if (std.mem.indexOfScalar(u8, a, '=')) |eq| a[eq + 1 ..] else blk: {
+                i += 1;
+                if (i >= args.len) return usageError(err, "--root needs a directory", .{});
+                break :blk args[i];
+            };
+            try root_dirs.append(arena, val);
         } else if (std.mem.eql(u8, a, "--target") or std.mem.startsWith(u8, a, "--target=")) {
             const val = if (std.mem.indexOfScalar(u8, a, '=')) |eq| a[eq + 1 ..] else blk: {
                 i += 1;
@@ -775,6 +877,11 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
     opts.format = if (json) .json else if (baseline) .baseline else .list;
 
     var program = Program.init(arena, io, opts);
+    // Imports may be read from the working directory, the directories of the
+    // given files (added as they load), and any --root.
+    program.addRoot(".") catch {};
+    for (root_dirs.items) |r| program.addRoot(r) catch
+        return usageError(err, "--root '{s}' is not an accessible directory", .{r});
     var status: ExitCode = .ok;
 
     switch (cmd) {
@@ -826,6 +933,7 @@ fn loadFile(arena: Allocator, io: std.Io, program: *Program, path: []const u8, e
         return null;
     };
     const name = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+    program.addRoot(std.fs.path.dirname(name) orelse ".") catch {};
     return program.addFile(path, name, src) catch null;
 }
 
