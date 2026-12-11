@@ -7067,7 +7067,6 @@ pub const Checker = struct {
             spine.append(self.gpa, cur) catch return ty;
             cur = self.ast_ref.nodeData(cur).lhs;
         }
-        const trips_before = self.depth_limit_trips;
         // [0] = narrowed by the link being true, [1] = by it being false.
         var pair: [2]TypeId = below orelse .{
             self.applyNarrowing(cur, sym, ty, false),
@@ -7098,7 +7097,7 @@ pub const Checker = struct {
                     self.store.unionOf(&.{ lty, rty }) catch ty;
                 pair[1] = self.applyNarrowing(rhs, sym, pair[1], true);
             }
-            if (memoizable and self.depth_limit_trips == trips_before) {
+            if (memoizable and !self.queryTripped()) {
                 self.narrow_spine_memo.put(self.gpa, .{ .node = link.toInt(), .sym = sym.toInt(), .ty = ty.toInt() }, pair) catch {};
             }
         }
@@ -32955,11 +32954,21 @@ test "deep chains: a query cut by the budget leaves no truncated types cached" {
 /// identifier once under a 512 KiB budget (cut short), sweeps every node
 /// head-first, and returns the last identifier's type after that.
 fn chainTailAfterCut(out_gpa: std.mem.Allocator, tail: []const u8) ![]u8 {
+    const chain = try declChainSource(out_gpa, 2_000);
+    defer out_gpa.free(chain);
+    const src = try std.mem.concat(out_gpa, u8, &.{ chain, tail });
+    defer out_gpa.free(src);
+    return cutThenSweep(out_gpa, src, false);
+}
+
+/// Queries the last identifier of `src` (or, with `first_query_array`, its
+/// last array literal) once under a 512 KiB budget (which must cut it short),
+/// sweeps every node head-first, and returns the last identifier's type
+/// after that.
+fn cutThenSweep(out_gpa: std.mem.Allocator, src: []const u8, first_query_array: bool) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(out_gpa);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const chain = try declChainSource(gpa, 2_000);
-    const src = try std.mem.concat(gpa, u8, &.{ chain, tail });
     var lex_result = try parser.Lexer.tokenize(gpa, src);
     defer lex_result.deinit(gpa);
     var tokens = lex_result.tokens;
@@ -32978,7 +32987,14 @@ fn chainTailAfterCut(out_gpa: std.mem.Allocator, tail: []const u8) ![]u8 {
         const ni: NodeIndex = @enumFromInt(i);
         if (ast_result.nodeTag(ni) == .identifier) last = ni;
     }
-    _ = checker.typeOf(last);
+    var first = last;
+    if (first_query_array) {
+        for (0..total) |i| {
+            const ni: NodeIndex = @enumFromInt(i);
+            if (ast_result.nodeTag(ni) == .array_literal) first = ni;
+        }
+    }
+    _ = checker.typeOf(first);
     try std.testing.expect(checker.depth_limit_hit);
     for (1..total) |i| _ = checker.typeOf(@enumFromInt(i));
     return out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last)));
@@ -32995,6 +33011,86 @@ test "deep chains: a cut result read twice in one query is not kept" {
     try expectChainTailAfterCut("var o = { p: x1999, q: x1999 };\no;\n", "{ p: number; q: number; }");
     try expectChainTailAfterCut("var t = [x1999, x1999];\nt;\n", "number[]");
     try expectChainTailAfterCut("var a = x1999; var r = x1999; var t = [a, r];\nt;\n", "number[]");
+}
+
+test "deep chains: a guard narrowed after a cut in the same query is not memoized" {
+    // `k1999` is the literal `1` at the end of a 2,000-link const chain.  The
+    // array's first element cuts the query on it; the second reads `y`, whose
+    // guard is a spine long enough for `narrowLogicalSpine` and compares
+    // against the same (now provisional) `k1999` without tripping again.
+    // Those per-link narrowings must not outlive the query: swept afterwards,
+    // `y` narrows to `1`.
+    const gpa = std.testing.allocator;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "declare var c: boolean; declare var y: string | 1;\nconst k0 = 1;\n");
+    for (1..2_000) |k| try src.print(gpa, "const k{d} = k{d};\n", .{ k, k - 1 });
+    try src.appendSlice(gpa, "if (y === k1999");
+    for (0..100) |_| try src.appendSlice(gpa, " && c");
+    try src.appendSlice(gpa, ") { [k1999, y]; }\n");
+    const got = try cutThenSweep(gpa, src.items, true);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("1", got);
+}
+
+/// Recurses until the frame is just above `limit` (the bottom of the query
+/// budget), then prints `ty` there: the display code must fit in
+/// `CheckerOpts.stack_margin_bytes`.
+fn printAtStackLimit(checker: *Checker, ty: TypeId, limit: usize) ![]const u8 {
+    if (@frameAddress() > limit + 4 * 1024) {
+        var pad: [1024]u8 = undefined;
+        std.mem.doNotOptimizeAway(&pad);
+        return printAtStackLimit(checker, ty, limit);
+    }
+    return checker.typeToString(ty);
+}
+
+fn printCutTypeAtStackLimit(ast_result: *const Ast, sem: *const SemanticResult, done: *bool) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var checker = Checker.init(arena.allocator(), ast_result, sem, .{}) catch |e| {
+        std.debug.print("init: {t}\n", .{e});
+        return;
+    };
+    var last: NodeIndex = .none;
+    for (0..ast_result.nodes.len) |i| {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) == .identifier) last = ni;
+    }
+    const ty = checker.typeOf(last);
+    if (!checker.depth_limit_hit) {
+        std.debug.print("not cut\n", .{});
+        return;
+    }
+    const text = printAtStackLimit(&checker, ty, checker.stack_limit) catch |e| {
+        std.debug.print("print: {t}\n", .{e});
+        return;
+    };
+    std.debug.print("printed a cut type of {d} bytes at the stack limit: {s}\n", .{ text.len, text });
+    // The display stops nesting at a fixed depth (`...`), so its recursion
+    // does not follow the type's depth.
+    done.* = std.mem.indexOf(u8, text, "...") != null;
+}
+
+test "deep chains: a type cut at the stack limit prints within the stack margin" {
+    // Debug frames are the largest, so the margin is tightest there.  The
+    // check runs on a 2 MiB thread, whose default budget is its stack less
+    // the margin; parsing (not under test) stays on this thread.
+    if (@import("builtin").mode != .debug) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try deepSource(a, "declare function f<T>(x: T): { p: T };\nvar v = ", "f(", 5_000, "1", ")", ";\nv;\n");
+    var lex_result = try parser.Lexer.tokenize(a, src);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(a, src, tokens.slice(), .ts, true);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(a, &ast_result, .{ .is_module = true, .build_parents = true });
+    _ = &lex_result;
+    _ = &sem;
+    var done = false;
+    const th = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, printCutTypeAtStackLimit, .{ &ast_result, &sem, &done });
+    th.join();
+    try std.testing.expect(done);
 }
 
 test "deep chains: a class type built during a cut is not kept" {
