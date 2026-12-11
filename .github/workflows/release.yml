@@ -24,13 +24,16 @@ jobs:
           - { name: linux-x64,   target: x86_64-linux-musl }
           - { name: linux-arm64, target: aarch64-linux-musl }
     steps:
-      # The CLI doesn't need the TypeScript corpus submodule.
-      - uses: actions/checkout@v5
+      # Actions are pinned by commit SHA. The CLI doesn't need the
+      # TypeScript corpus submodule.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Same pin as ci.yml (build.zig.zon's minimum_zig_version).
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0-dev.1970+67f39b551
+          # A release build must not restore a cache another run wrote.
+          use-cache: false
 
       # Zig cross-compiles every target from one Linux runner; Linux builds
       # are static (musl).
@@ -44,7 +47,7 @@ jobs:
           cp out/bin/ez-checker LICENSE README.md "$name/"
           tar -czf "dist/$name.tar.gz" "$name"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ez-checker-${{ matrix.name }}
           path: dist/*.tar.gz
@@ -58,7 +61,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true

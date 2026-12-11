@@ -253,3 +253,82 @@ test "run: usage errors exit 2, unreadable files exit 1" {
         try testing.expectEqual(c.code, r.code);
     }
 }
+
+test "types: an import chain past max_import_depth is unresolved, not a stack overflow" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 300;
+    var files: std.ArrayList(File) = .empty;
+    for (0..n) |i| {
+        const name = try std.fmt.allocPrint(a, "/chain/m{d}.ts", .{i});
+        const src = if (i + 1 == n)
+            "export const v = 1;\n"
+        else
+            try std.fmt.allocPrint(a, "import {{ v as u }} from \"./m{d}\";\nexport const v = u;\n", .{i + 1});
+        try files.append(a, .{ .name = name, .source = src });
+    }
+    // Deep enough to hit the cap: the head of the chain can't see the `1`.
+    var r = try render(files.items, &.{0}, .list);
+    defer r.deinit();
+    try testing.expect(std.mem.indexOf(u8, r.out, "2:14  v : any\n") != null);
+    // Within the cap the chain resolves.
+    var short = try render(files.items[n - 10 ..], &.{0}, .list);
+    defer short.deinit();
+    try testing.expect(std.mem.indexOf(u8, short.out, "2:14  v : 1\n") != null);
+}
+
+test "types: the disk fallback only reads files under a root" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.ts", .data = "export const s = \"secret\";\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/near.ts", .data = "export const n = \"near\";\n" });
+    // A symlink inside the project pointing outside it doesn't count.
+    try tmp.dir.symLink(io, "../outside/secret.ts", "proj/link.ts", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/main.ts", .data = 
+        \\import { s } from "../outside/secret";
+        \\import { s as t } from "./link";
+        \\import { n } from "./near";
+        \\
+    });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const proj = try tmp.dir.realPathFileAlloc(io, "proj", a);
+    var program = cli.Program.init(a, io, .{});
+    try program.addRoot(proj);
+    const main_path = try std.fs.path.join(a, &.{ proj, "main.ts" });
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, main_path, a, .limited(1 << 20));
+    const main = try program.addFile("main.ts", main_path, src);
+    var had_errors = false;
+    const reports = try cli.reportFiles(a, &program, &.{main}, &had_errors);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try cli.writeTypes(&aw.writer, .list, reports);
+    try testing.expectEqualStrings(
+        \\=== main.ts ===
+        \\1:10  s : any
+        \\2:15  t : any
+        \\3:10  n : "near"
+        \\
+    , aw.written());
+    // Nothing outside the root was even read.
+    for (program.files.items) |f| try testing.expect(std.mem.indexOf(u8, f.source, "\"secret\"") == null);
+    try testing.expectEqual(@as(usize, 2), program.files.items.len); // main.ts, near.ts
+}
+
+test "output: control bytes are escaped in text, invalid UTF-8 replaced in JSON" {
+    const files = [_]File{.{ .name = "/p/c.ts", .source = "const s = \"\x1b[31m\xff\";\n" }};
+    var text = try render(&files, &.{0}, .baseline);
+    defer text.deinit();
+    try testing.expect(std.mem.indexOfScalar(u8, text.out, 0x1b) == null);
+    try testing.expect(std.mem.indexOf(u8, text.out, "\\x1b[31m") != null);
+    var json = try render(&files, &.{0}, .json);
+    defer json.deinit();
+    try testing.expect(std.unicode.utf8ValidateSlice(json.out));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json.out, .{});
+    defer parsed.deinit();
+}
