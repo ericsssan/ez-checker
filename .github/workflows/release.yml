@@ -1,0 +1,79 @@
+name: Release
+
+# Pushing a `v*` tag builds the `ez-checker` CLI for macOS and Linux and
+# attaches the archives to a DRAFT GitHub release, for the owner to review and
+# publish.  `workflow_dispatch` runs the builds only (artifacts, no release).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, target: aarch64-macos }
+          - { name: macos-x64,   target: x86_64-macos }
+          - { name: linux-x64,   target: x86_64-linux-musl }
+          - { name: linux-arm64, target: aarch64-linux-musl }
+    steps:
+      # Actions are pinned by commit SHA. The CLI doesn't need the
+      # TypeScript corpus submodule.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # Same pin as ci.yml (build.zig.zon's minimum_zig_version).
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0-dev.1970+67f39b551
+          # A release build must not restore a cache another run wrote.
+          use-cache: false
+
+      # Zig cross-compiles every target from one Linux runner; Linux builds
+      # are static (musl).
+      - name: Build
+        run: zig build cli -Dtarget=${{ matrix.target }} -Doptimize=ReleaseFast -Dstrip=true --prefix out
+
+      - name: Package
+        run: |
+          name="ez-checker-${GITHUB_REF_NAME//\//-}-${{ matrix.name }}"
+          mkdir -p dist "$name"
+          cp out/bin/ez-checker LICENSE README.md "$name/"
+          tar -czf "dist/$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ez-checker-${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes \
+            --title "ez-checker $GITHUB_REF_NAME"

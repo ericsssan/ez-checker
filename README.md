@@ -12,6 +12,123 @@ Built on [es-parser](https://github.com/ericsssan/es-parser). Written in Zig.
 
 ---
 
+## Try it
+
+The `ez-checker` CLI prints the types ez-checker infers, no Zig code needed.
+
+**Install.** Prebuilt binaries for macOS (arm64, x64) and Linux (x64, arm64)
+are attached to each [GitHub release](https://github.com/ericsssan/ez-checker/releases):
+
+```sh
+# pick macos-arm64, macos-x64, linux-x64 or linux-arm64
+curl -L https://github.com/ericsssan/ez-checker/releases/download/<version>/ez-checker-<version>-macos-arm64.tar.gz | tar -xz
+./ez-checker-<version>-macos-arm64/ez-checker --help
+```
+
+On macOS, a downloaded binary may need `xattr -d com.apple.quarantine ez-checker` before it runs.
+Or build from source with the Zig version in `build.zig.zon`: `zig build cli -Doptimize=ReleaseFast` installs `zig-out/bin/ez-checker`.
+
+**Every expression in a file.** Given [`tests/cli/fixtures`](tests/cli/fixtures)'s `main.ts`:
+
+```ts
+import { greet, users, User } from "./util";
+
+const message = greet("world");
+const first = users[0];
+const adults = users.filter(u => u.age >= 18).map(u => u.name);
+
+function describe(u: User | undefined) {
+    if (u === undefined) return "nobody";
+    return `${u.name} (${u.age})`;
+}
+```
+
+```console
+$ ez-checker types main.ts
+=== main.ts ===
+1:10  greet : (name: string) => string
+1:17  users : User[]
+1:24  User : any
+3:7   message : string
+3:17  greet("world") : string
+3:17  greet : (name: string) => string
+3:23  "world" : "world"
+4:7   first : User
+4:15  users[0] : User
+4:15  users : User[]
+4:21  0 : 0
+5:7   adults : string[]
+5:16  users.filter(u => u.age >= 18).map(u => u.name) : string[]
+...
+8:9   u === undefined : boolean
+8:9   u : User | undefined
+8:15  undefined : undefined
+8:33  "nobody" : "nobody"
+9:12  `${u.name} (${u.age})` : string
+9:15  u.name : string
+9:15  u : User
+9:26  u.age : number
+9:26  u : User
+```
+
+Each row is `line:col  expression : type`, in source order (outer expressions
+before the ones inside them). Columns are 1-based and count characters.
+`--baseline` prints the layout of tsc's `.types` baselines instead (each source
+line, then `>expression : type` for the expressions starting on it), so the
+output can be diffed against tsc's:
+
+```console
+$ ez-checker types --baseline util.ts
+=== util.ts ===
+export interface User {
+    name: string;
+    age: number;
+}
+
+export function greet(name: string): string {
+>greet : (name: string) => string
+>name : string
+    return `Hello, ${name}!`;
+>`Hello, ${name}!` : string
+>name : string
+}
+...
+```
+
+**The type at one position** (the innermost expression there):
+
+```console
+$ ez-checker type main.ts:5:58
+main.ts:5:56  u.name : string
+```
+
+**JSON.** `--json` works with both commands:
+
+```console
+$ ez-checker type --json main.ts:4:7
+{"file":"main.ts","line":4,"column":7,"expression":{"line":4,"column":7,"endLine":4,"endColumn":12,"text":"first","type":"User"}}
+```
+
+`ez-checker types --json` prints `{"files":[{"file","errors","expressions":[…]}]}`
+with the same fields per expression.
+
+**Multiple files.** Every file is checked as its own module. A relative import
+(`./util`, `../lib/x.js`) resolves to the other file's exported types, whether
+that file is named on the command line or found on disk next to the importer
+(`.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`, `index.*`). Files on disk are only read
+from the working directory, the directories of the given files, and any
+`--root <dir>` (symlinks are followed before that check). An import outside them,
+or a chain more than 64 modules deep, stays unresolved (`any`). Package imports
+(`node_modules`) and `tsconfig.json` paths are not resolved; their types are `any`.
+
+**Options.** Files are checked as `strict: true` with `target: esnext`
+(`--no-strict`, `--target es5…esnext` to change); `.js`/`.jsx` files read JSDoc
+types. Exit status is 0 on success, 1 when a file can't be read or has syntax
+errors (types are still printed for what parsed, errors go to stderr), and 2 on
+a usage error.
+
+---
+
 ## What it implements
 
 **Expression inference**
@@ -143,6 +260,11 @@ checker.module_resolver = .{
     .ctx               = @ptrCast(my_cache),
     .resolve_fn        = &resolveImpl,
     .module_source_fn  = &moduleSourceImpl,
+    // Optional: types for imported VALUES (functions, variables). Same
+    // signature as `resolve_fn`; implement it with the exporting module's
+    // `checker.exportedValueTypeOf(export_name)`. Without it, value imports
+    // are `any`. `src/cli.zig` has a complete resolver.
+    .resolve_value_fn  = &resolveValueImpl,
 };
 ```
 
