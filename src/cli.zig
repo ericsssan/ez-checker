@@ -787,18 +787,25 @@ fn writeText(w: *Writer, s: []const u8) !void {
             continue;
         }
         if (c >= 0x80) {
-            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
-            if (i + len <= s.len and len > 1) {
-                if (std.unicode.utf8Decode(s[i .. i + len])) |cp| {
-                    if ((cp >= 0x80 and cp <= 0x9f) or (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069)) {
-                        try w.writeAll(s[start..i]);
-                        try w.print("\\u{{{x:0>4}}}", .{cp});
-                        start = i + len;
-                    }
-                } else |_| {}
+            // A valid sequence is checked as one code point; any other byte
+            // >= 0x80 (stray, truncated, overlong) is escaped on its own so
+            // the bytes after it are still checked.
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            const cp: ?u21 = if (len > 1 and i + len <= s.len) std.unicode.utf8Decode(s[i .. i + len]) catch null else null;
+            if (cp) |v| {
+                if ((v >= 0x80 and v <= 0x9f) or (v >= 0x202a and v <= 0x202e) or (v >= 0x2066 and v <= 0x2069)) {
+                    try w.writeAll(s[start..i]);
+                    try w.print("\\u{{{x:0>4}}}", .{v});
+                    start = i + len;
+                }
                 i += len;
-                continue;
+            } else {
+                try w.writeAll(s[start..i]);
+                try w.print("\\x{x:0>2}", .{c});
+                i += 1;
+                start = i;
             }
+            continue;
         }
         i += 1;
     }
