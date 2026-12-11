@@ -31969,3 +31969,57 @@ test "Checker: a CommonJS module object displays as typeof import but stays any"
     const u = try checker.store.unionOf(&.{ ex_ty, tymod.ID_NUMBER });
     try std.testing.expect(u.eq(tymod.ID_ANY));
 }
+
+test "Checker: composites differing only in a module object's display tag merge in unions" {
+    // A module object is an `any` carrying a `typeof import("…")` display tag.
+    // The tag is display-only, so `Promise<typeof import("./m")>` and
+    // `Promise<any>` (and the object/function twins) are one union member,
+    // spelled with the plain `any`.
+    const allocator = std.testing.allocator;
+    const src =
+        \\exports.a = 1;
+        \\var pu = Math.random() ? Promise.resolve(exports) : Promise.resolve(JSON.parse("1"));
+        \\var pt = pu.then(v => v);
+        \\var po = Math.random() ? { e: exports } : { e: JSON.parse("1") };
+        \\var pf = Math.random() ? () => exports : () => JSON.parse("1");
+    ;
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .js);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .js, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(allocator);
+
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{ .is_js_file = true });
+    defer checker.deinit();
+    checker.file_path = "m.js";
+
+    const cases = [_]struct { name: []const u8, want: []const u8 }{
+        .{ .name = "pu", .want = "Promise<any>" },
+        .{ .name = "pt", .want = "Promise<any>" },
+        .{ .name = "po", .want = "{ e: any; }" },
+        .{ .name = "pf", .want = "() => any" },
+    };
+    for (cases) |c| {
+        var init_node: ?NodeIndex = null;
+        const total: u32 = @intCast(ast_result.nodes.len);
+        var i: u32 = 0;
+        while (i < total) : (i += 1) {
+            const ni: NodeIndex = @enumFromInt(i);
+            if (ast_result.nodeTag(ni) != .declarator) continue;
+            const dd = ast_result.nodeData(ni);
+            if (!std.mem.eql(u8, ast_result.tokenText(ast_result.nodeMainToken(dd.lhs)), c.name)) continue;
+            init_node = dd.rhs;
+        }
+        const n = init_node orelse return error.NoDeclarator;
+        const ty = checker.typeOf(n);
+        const shown = try checker.typeToString(ty);
+        defer allocator.free(shown);
+        try std.testing.expectEqualStrings(c.want, shown);
+        try std.testing.expect(checker.store.get(ty).kind != .union_t);
+    }
+}
