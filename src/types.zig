@@ -954,7 +954,7 @@ pub const TypeStore = struct {
         if (buf.items.len == 0) return ID_NEVER;
         if (buf.items.len == 1) return buf.items[0];
         // any-in-union collapses to any (TS semantics).
-        for (buf.items) |m| if (m.eq(ID_ANY)) return ID_ANY;
+        for (buf.items) |m| if (isAny(self, m)) return ID_ANY;
         // Subtype reduction: drop any member that is a strict subtype of a
         // distinct member (TS keeps the widest type — e.g. `number[] | never[]`
         // → `number[]`).  Primitives/literals are already handled above and are
@@ -1198,11 +1198,38 @@ pub const TypeStore = struct {
     /// not leak into a type's observable shape — without this, `[f, g]` of two
     /// such functions prints as a two-member union.
     fn addUniqueStructural(self: *TypeStore, buf: *std.ArrayList(TypeId), id: TypeId) !void {
-        for (buf.items) |x| {
+        for (buf.items) |*x| {
             if (x.eq(id)) return;
-            if (self.eqlIgnoringOwner(x, id, 0)) return;
+            if (self.eqlIgnoringOwner(x.*, id, 0)) {
+                // Twins that differ only in an `any`'s display tag (a module
+                // object shown as `typeof import("…")`) merge to the plain-any
+                // spelling, whichever order they arrive in — the tag is
+                // display-only and must not change the union's shape.
+                if (self.containsTaggedAny(x.*, 0) and !self.containsTaggedAny(id, 0)) x.* = id;
+                return;
+            }
         }
         try buf.append(self.gpa, id);
+    }
+
+    /// True when an `any` carrying a display tag (see `eqlIgnoringOwner`) is
+    /// reachable from `id` through the same children that comparison walks.
+    fn containsTaggedAny(self: *const TypeStore, id: TypeId, depth: u8) bool {
+        if (depth > 6 or id.eq(TypeId.none)) return false;
+        const t = &self.types.items[id.toInt()];
+        if (t.kind == .any) return t.display_name.len > 0;
+        for (self.idsOf(t.alias_args)) |c| if (self.containsTaggedAny(c, depth + 1)) return true;
+        for (self.idsOf(t.list_data)) |c| if (self.containsTaggedAny(c, depth + 1)) return true;
+        for (self.propsOf(t.object_props)) |p| {
+            if (self.containsTaggedAny(p.type_id, depth + 1)) return true;
+            if (p.has_write_type and self.containsTaggedAny(p.write_type_id, depth + 1)) return true;
+        }
+        for (self.signaturesOf(t.signatures)) |s| {
+            if (self.containsTaggedAny(s.return_type, depth + 1)) return true;
+            if (self.containsTaggedAny(s.predicate_target, depth + 1)) return true;
+            for (self.signatureParamsOf(s)) |c| if (self.containsTaggedAny(c, depth + 1)) return true;
+        }
+        return false;
     }
 
     /// Mirrors the intern `eql` field-for-field, except that a `.type_param`'s
@@ -1220,7 +1247,11 @@ pub const TypeStore = struct {
         if (!literalEql(ta.literal_value, tb.literal_value)) return false;
         if (!std.mem.eql(u8, ta.name, tb.name)) return false;
         if (!std.mem.eql(u8, ta.alias_name, tb.alias_name)) return false;
-        if (!std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
+        // An `any`'s display tag (a module object rendered `typeof
+        // import("…")`) is display-only: it stays in intern identity so the
+        // tagged type keeps its own slot, but composites that differ only in
+        // it are the same type for union dedup.
+        if (ta.kind != .any and !std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
         if (!std.mem.eql(u8, ta.symbol_scope, tb.symbol_scope)) return false;
         if (!std.mem.eql(u8, ta.enum_name, tb.enum_name)) return false;
         if (ta.is_overload_set != tb.is_overload_set) return false;
