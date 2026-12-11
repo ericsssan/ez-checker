@@ -10,3 +10,6 @@ zig-out/
 
 # Stale in-tree backups
 *.backup
+
+# TypeScript 7 (tsgo) reference — fetched by oracle/fetch-tsgo.sh
+/tsgo/
