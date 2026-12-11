@@ -45,7 +45,7 @@ const usage =
     \\                     Largest file read, given or imported (default: 8).
     \\  --max-total-size <MiB>
     \\                     Most bytes read across all files in a run (default:
-    \\                     32).  Memory use is roughly 100x the input size.
+    \\                     16).  Peak memory is roughly 75x the input size.
     \\  --target <es>      es5, es2015 … es2023, esnext (default: esnext).
     \\  --no-strict        Check as with `strict: false` (default: strict).
     \\  -h, --help         Show this help.
@@ -243,9 +243,20 @@ pub const Program = struct {
             if (st.kind != .file) continue;
             const name = cwd.realPathFileAlloc(io, path, self.arena) catch continue;
             if (!self.underRoot(name)) return null;
-            self.checkCase(spec, path, name);
+            self.checkCase(io, spec, path, name);
             if (self.fileByName(name)) |f| return f;
-            const src = self.readSource(io, name) catch continue;
+            const src = self.readSource(io, name) catch |e| {
+                // Report a file we found but refuse to read, rather than
+                // letting the import silently become `any`.
+                const why: []const u8 = switch (e) {
+                    error.StreamTooLong => "larger than --max-file-size",
+                    error.BinaryFile => "binary file",
+                    error.TotalSizeExceeded => return null, // reported once at exit
+                    else => return null,
+                };
+                self.addDiag("import \"{s}\" names {s}, which was not read: {s}", .{ spec, path, why });
+                return null;
+            };
             return self.addFile(path, name, src) catch null;
         }
         return null;
@@ -275,8 +286,10 @@ pub const Program = struct {
     /// file at `real` with different letter case, as a case-insensitive file
     /// system allows (tsc: forceConsistentCasingInFileNames).  The trailing
     /// path components the specifier wrote are compared against the real
-    /// path's; ones that differ beyond case (symlinks) are left alone.
-    fn checkCase(self: *Program, spec: []const u8, path: []const u8, real: []const u8) void {
+    /// path's; ones that differ beyond case are left alone, and so is any
+    /// path whose written components include a symlink (its target's name
+    /// may legitimately differ in case).  The comparison is ASCII-only.
+    fn checkCase(self: *Program, io: std.Io, spec: []const u8, path: []const u8, real: []const u8) void {
         var wi = std.mem.splitBackwardsScalar(u8, path, std.fs.path.sep);
         var ri = std.mem.splitBackwardsScalar(u8, real, std.fs.path.sep);
         // Only the components the specifier itself contributed.
@@ -287,18 +300,36 @@ pub const Program = struct {
             n += 1;
         }
         // `./dir` may resolve to `dir/index.ts`.
-        if (std.mem.endsWith(u8, std.fs.path.stem(path), "index") and !std.mem.endsWith(u8, spec, "index")) n += 1;
+        if (std.mem.eql(u8, std.fs.path.stem(path), "index") and !std.mem.endsWith(u8, spec, "index")) n += 1;
+        // Any written component that is a symlink: skip the check.
+        {
+            var prefix = path;
+            var k: usize = 0;
+            while (k < n) {
+                const base = std.fs.path.basename(prefix);
+                if (!std.mem.eql(u8, base, ".") and !std.mem.eql(u8, base, "..")) {
+                    const st = std.Io.Dir.cwd().statFile(io, prefix, .{ .follow_symlinks = false }) catch return;
+                    if (st.kind == .sym_link) return;
+                    k += 1;
+                }
+                prefix = std.fs.path.dirname(prefix) orelse break;
+            }
+        }
         var k: usize = 0;
         while (k < n) : (k += 1) {
             const w = wi.next() orelse return;
             const rc = ri.next() orelse return;
             if (std.mem.eql(u8, w, rc)) continue;
             if (!std.ascii.eqlIgnoreCase(w, rc)) return;
-            const msg = std.fmt.allocPrint(self.arena, "import \"{s}\" names {s} with different letter case (on disk: {s})", .{ spec, path, real }) catch return;
-            for (self.diags.items) |d| if (std.mem.eql(u8, d, msg)) return;
-            self.diags.append(self.arena, msg) catch {};
+            self.addDiag("import \"{s}\" names {s} with different letter case (on disk: {s})", .{ spec, path, real });
             return;
         }
+    }
+
+    fn addDiag(self: *Program, comptime fmt: []const u8, args: anytype) void {
+        const msg = std.fmt.allocPrint(self.arena, fmt, args) catch return;
+        for (self.diags.items) |d| if (std.mem.eql(u8, d, msg)) return;
+        self.diags.append(self.arena, msg) catch {};
     }
 
     fn dependency(self: *Program, file: *const SourceFile) ?*Unit {
@@ -360,9 +391,9 @@ fn resolveExportValueType(
 pub const max_import_depth = 64;
 
 /// Defaults for `--max-file-size` and `--max-total-size`.  Peak memory is
-/// roughly 110x the bytes read, so 32 MiB of input is ~3.5 GB.
+/// roughly 75x the bytes read, so 16 MiB of input is ~1.2 GB.
 pub const default_max_file_size = 8 * 1024 * 1024;
-pub const default_max_total_size = 32 * 1024 * 1024;
+pub const default_max_total_size = 16 * 1024 * 1024;
 
 // ── which nodes are expressions, and their source spans ─────────────────────
 
@@ -739,16 +770,37 @@ fn writeEntryText(w: *Writer, e: Entry) !void {
     try w.writeByte('\n');
 }
 
-/// Plain-text output of source-derived text: control bytes (other than tab)
-/// are written as `\xNN`, so a file can't send escape sequences to a terminal.
+/// Plain-text output of source-derived text: C0 controls (other than tab),
+/// DEL, C1 controls and bidi overrides/isolates (U+202A-U+202E,
+/// U+2066-U+2069) are escaped as `\xNN` / `\u{NNNN}`, so a file can't send
+/// escape sequences to a terminal or reorder what it shows.
 fn writeText(w: *Writer, s: []const u8) !void {
     var start: usize = 0;
-    for (s, 0..) |c, i| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
         if ((c < 0x20 and c != '\t') or c == 0x7f) {
             try w.writeAll(s[start..i]);
             try w.print("\\x{x:0>2}", .{c});
-            start = i + 1;
+            i += 1;
+            start = i;
+            continue;
         }
+        if (c >= 0x80) {
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            if (i + len <= s.len and len > 1) {
+                if (std.unicode.utf8Decode(s[i .. i + len])) |cp| {
+                    if ((cp >= 0x80 and cp <= 0x9f) or (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069)) {
+                        try w.writeAll(s[start..i]);
+                        try w.print("\\u{{{x:0>4}}}", .{cp});
+                        start = i + len;
+                    }
+                } else |_| {}
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
     }
     try w.writeAll(s[start..]);
 }
@@ -938,9 +990,13 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
                 if (i >= args.len) return usageError(err, "{s} needs a size in MiB", .{flag});
                 break :blk args[i];
             };
-            const mib = std.fmt.parseInt(u32, val, 10) catch 0;
-            if (mib == 0) return usageError(err, "{s}: expected a positive number of MiB, got '{s}'", .{ flag, val });
-            const bytes = @as(usize, mib) * 1024 * 1024;
+            // Digits only: parseInt would also take `+5` and `1_0`.
+            const digits = val.len > 0 and for (val) |ch| {
+                if (!std.ascii.isDigit(ch)) break false;
+            } else true;
+            const mib = if (digits) std.fmt.parseInt(u32, val, 10) catch 0 else 0;
+            const bytes = std.math.mul(usize, mib, 1024 * 1024) catch 0;
+            if (mib == 0 or bytes == 0) return usageError(err, "{s}: expected a positive number of MiB, got '{s}'", .{ flag, val });
             if (std.mem.eql(u8, flag, "--max-file-size")) opts.max_file_size = bytes else opts.max_total_size = bytes;
         } else if (std.mem.eql(u8, a, "--")) {
             for (args[i + 1 ..]) |rest| try positionals.append(arena, rest);
@@ -1029,6 +1085,19 @@ fn usageError(err: *Writer, comptime fmt: []const u8, args: anytype) !ExitCode {
 }
 
 fn loadFile(arena: Allocator, io: std.Io, program: *Program, path: []const u8, err: *Writer) ?*SourceFile {
+    // A FIFO or device would block the read: regular files only.
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| {
+        err.print("ez-checker: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+        return null;
+    };
+    if (st.kind != .file) {
+        err.print("ez-checker: cannot read {s}: not a regular file\n", .{path}) catch {};
+        return null;
+    }
+    // Named twice (`types m.ts m.ts`): read and charge it once.
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, path, arena)) |real| {
+        if (program.fileByName(real)) |f| return f;
+    } else |_| {}
     const src = program.readSource(io, path) catch |e| {
         const why = switch (e) {
             error.StreamTooLong => "larger than --max-file-size",

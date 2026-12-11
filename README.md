@@ -125,7 +125,10 @@ or a chain more than 64 modules deep, stays unresolved (`any`). Package imports
 (`--no-strict`, `--target es5…esnext` to change); `.js`/`.jsx` files read JSDoc
 types. Exit status is 0 on success, 1 when a file can't be read or has syntax
 errors (types are still printed for what parsed, errors go to stderr), and 2 on
-a usage error.
+a usage error. Input is capped at `--max-file-size` (default 8 MiB per file)
+and `--max-total-size` (default 16 MiB per run); peak memory is roughly 75x
+the bytes read. An import that names a file over the cap, a binary file, or
+the right file with different letter case is reported and exits 1.
 
 ---
 
