@@ -1,0 +1,255 @@
+//! Tests for the `ez-checker` CLI (src/cli.zig): golden output over the
+//! fixtures in tests/cli/fixtures, run in-process on in-memory copies.
+//! `zig build test-cli` also runs the installed binary end to end.
+
+const std = @import("std");
+const cli = @import("cli");
+const testing = std.testing;
+
+const util_ts = @embedFile("fixtures/util.ts");
+const main_ts = @embedFile("fixtures/main.ts");
+
+const Run = struct {
+    arena: std.heap.ArenaAllocator,
+    out: []const u8,
+    had_errors: bool,
+
+    fn deinit(self: *Run) void {
+        self.arena.deinit();
+    }
+};
+
+const File = struct { name: []const u8, source: []const u8 };
+
+/// Check `roots` (all of `files` are loaded) and render them as `format`.
+fn render(files: []const File, roots: []const usize, format: cli.Format) !Run {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, null, .{});
+    var srcs: std.ArrayList(*cli.SourceFile) = .empty;
+    for (files) |f| {
+        const display = std.fs.path.basename(f.name);
+        try srcs.append(a, try program.addFile(display, f.name, f.source));
+    }
+    var picked: std.ArrayList(*cli.SourceFile) = .empty;
+    for (roots) |r| try picked.append(a, srcs.items[r]);
+    var had_errors = false;
+    const reports = try cli.reportFiles(a, &program, picked.items, &had_errors);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try cli.writeTypes(&aw.writer, format, reports);
+    return .{ .arena = arena, .out = aw.written(), .had_errors = had_errors };
+}
+
+const project = [_]File{
+    .{ .name = "/proj/main.ts", .source = main_ts },
+    .{ .name = "/proj/util.ts", .source = util_ts },
+};
+
+test "types: list format, cross-file imports resolve" {
+    var r = try render(&project, &.{0}, .list);
+    defer r.deinit();
+    try testing.expect(!r.had_errors);
+    try testing.expectEqualStrings(
+        \\=== main.ts ===
+        \\1:10  greet : (name: string) => string
+        \\1:17  users : User[]
+        \\1:24  User : any
+        \\3:7   message : string
+        \\3:17  greet("world") : string
+        \\3:17  greet : (name: string) => string
+        \\3:23  "world" : "world"
+        \\4:7   first : User
+        \\4:15  users[0] : User
+        \\4:15  users : User[]
+        \\4:21  0 : 0
+        \\5:7   adults : string[]
+        \\5:16  users.filter(u => u.age >= 18).map(u => u.name) : string[]
+        \\5:16  users.filter(u => u.age >= 18).map : <U>(callbackfn: (value: User, index: number, array: User[]) => U, thisArg?: any) => U[]
+        \\5:16  users.filter(u => u.age >= 18) : User[]
+        \\5:16  users.filter : { <S extends User>(predicate: (value: User, index: number, array: User[]) => value is S, thisArg?: any): S[]; (predicate: (value: User, index: number, array: User[]) => unknown, thisArg?: any): User[]; }
+        \\5:16  users : User[]
+        \\5:29  u => u.age >= 18 : (u: User) => boolean
+        \\5:29  u : User
+        \\5:34  u.age >= 18 : boolean
+        \\5:34  u.age : number
+        \\5:34  u : User
+        \\5:43  18 : 18
+        \\5:51  u => u.name : (u: User) => string
+        \\5:51  u : User
+        \\5:56  u.name : string
+        \\5:56  u : User
+        \\7:10  describe : (u: User | undefined) => string
+        \\7:19  u : User | undefined
+        \\8:9   u === undefined : boolean
+        \\8:9   u : User | undefined
+        \\8:15  undefined : undefined
+        \\8:33  "nobody" : "nobody"
+        \\9:12  `${u.name} (${u.age})` : string
+        \\9:15  u.name : string
+        \\9:15  u : User
+        \\9:26  u.age : number
+        \\9:26  u : User
+        \\
+    , r.out);
+}
+
+test "types: baseline format interleaves source lines" {
+    var r = try render(&project, &.{1}, .baseline);
+    defer r.deinit();
+    try testing.expectEqualStrings(
+        \\=== util.ts ===
+        \\export interface User {
+        \\    name: string;
+        \\    age: number;
+        \\}
+        \\
+        \\export function greet(name: string): string {
+        \\>greet : (name: string) => string
+        \\>name : string
+        \\    return `Hello, ${name}!`;
+        \\>`Hello, ${name}!` : string
+        \\>name : string
+        \\}
+        \\
+        \\export const users: User[] = [{ name: "Ada", age: 36 }];
+        \\>users : User[]
+        \\>[{ name: "Ada", age: 36 }] : { name: string; age: number; }[]
+        \\>{ name: "Ada", age: 36 } : { name: string; age: number; }
+        \\>name : string
+        \\>"Ada" : "Ada"
+        \\>age : number
+        \\>36 : 36
+        \\
+    , r.out);
+}
+
+test "types: exported var widens, exported const keeps its literal" {
+    const files = [_]File{
+        .{ .name = "/p/a.ts", .source = "import { v, c } from \"./b\";\nconst x = v;\nconst y = c;\n" },
+        .{ .name = "/p/b.ts", .source = "export var v = 10;\nexport const c = 10;\n" },
+    };
+    var r = try render(&files, &.{0}, .list);
+    defer r.deinit();
+    try testing.expectEqualStrings(
+        \\=== a.ts ===
+        \\1:10  v : number
+        \\1:13  c : 10
+        \\2:7   x : number
+        \\2:11  v : number
+        \\3:7   y : 10
+        \\3:11  c : 10
+        \\
+    , r.out);
+}
+
+test "types: import cycle terminates" {
+    const files = [_]File{
+        .{ .name = "/p/a.ts", .source = "import { b } from \"./b\";\nexport const a = 1;\nconst x = b;\n" },
+        .{ .name = "/p/b.ts", .source = "import { a } from \"./a\";\nexport const b = a;\n" },
+    };
+    var r = try render(&files, &.{ 0, 1 }, .list);
+    defer r.deinit();
+    try testing.expect(std.mem.indexOf(u8, r.out, "3:7   x : 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "2:14  b : 1\n") != null);
+}
+
+test "types: json output is valid and carries positions" {
+    var r = try render(&project, &.{1}, .json);
+    defer r.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.out, .{});
+    defer parsed.deinit();
+    const file = parsed.value.object.get("files").?.array.items[0].object;
+    try testing.expectEqualStrings("util.ts", file.get("file").?.string);
+    const first = file.get("expressions").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 6), first.get("line").?.integer);
+    try testing.expectEqual(@as(i64, 17), first.get("column").?.integer);
+    try testing.expectEqual(@as(i64, 22), first.get("endColumn").?.integer);
+    try testing.expectEqualStrings("greet", first.get("text").?.string);
+    try testing.expectEqualStrings("(name: string) => string", first.get("type").?.string);
+}
+
+test "types: syntax errors are reported, types still printed" {
+    const files = [_]File{.{ .name = "/p/bad.ts", .source = "const a = 1;\nconst = ;\n" }};
+    var r = try render(&files, &.{0}, .list);
+    defer r.deinit();
+    try testing.expect(r.had_errors);
+    try testing.expect(std.mem.indexOf(u8, r.out, "1:7   a : 1\n") != null);
+}
+
+test "type: innermost expression at a position" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, null, .{});
+    const main = try program.addFile("main.ts", "/proj/main.ts", main_ts);
+    _ = try program.addFile("util.ts", "/proj/util.ts", util_ts);
+    var had_errors = false;
+    const reports = try cli.reportFiles(a, &program, &.{main}, &had_errors);
+    const lines = reports[0].lines;
+    const Case = struct { line: u32, col: u32, text: []const u8, type: []const u8 };
+    const cases = [_]Case{
+        .{ .line = 4, .col = 7, .text = "first", .type = "User" },
+        .{ .line = 4, .col = 18, .text = "users", .type = "User[]" },
+        .{ .line = 4, .col = 20, .text = "users[0]", .type = "User" },
+        .{ .line = 5, .col = 58, .text = "u.name", .type = "string" },
+        .{ .line = 9, .col = 15, .text = "u", .type = "User" },
+    };
+    for (cases) |c| {
+        const off = lines.offset(.{ .line = c.line, .col = c.col }).?;
+        const e = cli.entryAt(reports[0].entries, off).?;
+        try testing.expectEqualStrings(c.text, e.text);
+        try testing.expectEqualStrings(c.type, e.type);
+    }
+    // Whitespace between expressions: nothing there.
+    try testing.expect(cli.entryAt(reports[0].entries, lines.offset(.{ .line = 2, .col = 1 }).?) == null);
+}
+
+test "positions count code points; locations parse from the right" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const li = try cli.LineIndex.init(arena.allocator(), "const é = 1;\nx\n");
+    // "=" is byte 9 but column 9 too: the 2-byte "é" is one column.
+    try testing.expectEqual(cli.Pos{ .line = 1, .col = 9 }, li.pos(9));
+    try testing.expectEqual(@as(?u32, 9), li.offset(.{ .line = 1, .col = 9 }));
+    try testing.expectEqual(cli.Pos{ .line = 2, .col = 1 }, li.pos(14));
+    try testing.expectEqual(@as(?u32, null), li.offset(.{ .line = 9, .col = 1 }));
+    try testing.expectEqual(@as(?u32, null), li.offset(.{ .line = 2, .col = 5 }));
+
+    const loc = cli.parseLocation("C:/dir/a.ts:3:14").?;
+    try testing.expectEqualStrings("C:/dir/a.ts", loc.path);
+    try testing.expectEqual(cli.Pos{ .line = 3, .col = 14 }, loc.pos);
+    try testing.expect(cli.parseLocation("a.ts:3") == null);
+    try testing.expect(cli.parseLocation("a.ts:0:1") == null);
+}
+
+fn runCli(args: []const []const u8) !struct { code: cli.ExitCode, out: []const u8, err: []const u8, arena: std.heap.ArenaAllocator } {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var err: std.Io.Writer.Allocating = .init(a);
+    const code = try cli.run(a, testing.io, args, &out.writer, &err.writer);
+    return .{ .code = code, .out = out.written(), .err = err.written(), .arena = arena };
+}
+
+test "run: usage errors exit 2, unreadable files exit 1" {
+    const Case = struct { args: []const []const u8, code: cli.ExitCode };
+    const cases = [_]Case{
+        .{ .args = &.{}, .code = .usage },
+        .{ .args = &.{"frobnicate"}, .code = .usage },
+        .{ .args = &.{"types"}, .code = .usage },
+        .{ .args = &.{ "types", "--bogus", "a.ts" }, .code = .usage },
+        .{ .args = &.{ "types", "--json", "--baseline", "a.ts" }, .code = .usage },
+        .{ .args = &.{ "types", "--target", "es1999", "a.ts" }, .code = .usage },
+        .{ .args = &.{ "type", "a.ts" }, .code = .usage },
+        .{ .args = &.{ "types", "/nonexistent/ez-checker-test/a.ts" }, .code = .failure },
+        .{ .args = &.{"--help"}, .code = .ok },
+        .{ .args = &.{"--version"}, .code = .ok },
+    };
+    for (cases) |c| {
+        var r = try runCli(c.args);
+        defer r.arena.deinit();
+        try testing.expectEqual(c.code, r.code);
+    }
+}
