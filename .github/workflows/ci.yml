@@ -15,14 +15,18 @@ jobs:
     name: unit tests + conformance ratchet
     runs-on: ubuntu-latest
     steps:
-      # The TypeScript test corpus the oracle reads is a git submodule
-      # (microsoft/TypeScript), so it must be checked out. fetch-depth: 1 keeps
-      # the (large) submodule clone shallow.
-      - name: Checkout (with TypeScript corpus submodule)
+      # The oracle's reference is TypeScript 7 (tsgo), fetched below; the tsc 6
+      # corpus submodule is not needed by any gated step.
+      - name: Checkout
         uses: actions/checkout@v5
         with:
-          submodules: recursive
           fetch-depth: 1
+
+      # Sparse, blobless fetch of the pinned tsgo .types baselines and test
+      # sources (oracle/baseline.lock: reference_commit / reference_cases_commit),
+      # verified against reference_sha256.
+      - name: Fetch tsgo reference
+        run: oracle/fetch-tsgo.sh
 
       # Pinned to the exact dev toolchain in build.zig.zon's minimum_zig_version.
       # Keep this in step with the toolchain used for development: std moves
@@ -36,7 +40,8 @@ jobs:
       - name: Unit tests
         run: zig build test
 
-      # The ratchet: fails if conformance regresses below oracle/baseline.lock
+      # The ratchet: fails if tsgo/ is not the pinned reference
+      # (reference_sha256) or conformance regresses below oracle/baseline.lock
       # (match_min / wrong_max / prim_match_min / prim_wrong_max).
       - name: Conformance ratchet (oracle)
         run: zig build test-oracle
