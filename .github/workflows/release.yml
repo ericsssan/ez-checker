@@ -46,11 +46,16 @@ jobs:
           mkdir -p dist "$name"
           cp out/bin/ez-checker LICENSE README.md "$name/"
           tar -czf "dist/$name.tar.gz" "$name"
+          # Checksum where the archive was built, before the artifact round
+          # trip; the release job verifies it after download.
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ez-checker-${{ matrix.name }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
           if-no-files-found: error
 
   release:
@@ -66,8 +71,15 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Verify each archive against the checksum taken in its build job, then
+      # publish those same checksums.
       - name: Checksums
-        run: cd dist && sha256sum *.tar.gz > SHA256SUMS
+        run: |
+          cd dist
+          ls *.tar.gz | sed 's/$/.sha256/' | xargs cat > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq "$(ls *.tar.gz | wc -l)"
+          sha256sum --strict -c SHA256SUMS
+          rm *.tar.gz.sha256
 
       - name: Create draft release
         env:

@@ -38,15 +38,22 @@ const usage =
     \\  --json             Machine-readable JSON output.
     \\  --baseline         (types) tsc `.types` layout: each source line followed
     \\                     by `>expr : type` for the expressions starting on it.
-    \\  --root <dir>       Also read imported files under <dir> (repeatable). By
-    \\                     default only the working directory and the
-    \\                     directories of the given files are read.
+    \\  --root <dir>       Also read imported files under <dir> (repeatable).
+    \\                     The working directory and the directories of the
+    \\                     given files are always readable.
+    \\  --max-file-size <MiB>
+    \\                     Largest file read, given or imported (default: 8).
+    \\  --max-total-size <MiB>
+    \\                     Most bytes read across all files in a run (default:
+    \\                     16).  Peak memory is roughly 75x the input size.
     \\  --target <es>      es5, es2015 … es2023, esnext (default: esnext).
     \\  --no-strict        Check as with `strict: false` (default: strict).
     \\  -h, --help         Show this help.
     \\  --version          Show the version.
     \\
-    \\Exit status: 0 ok, 1 unreadable file or syntax errors, 2 usage error.
+    \\Exit status: 0 ok, 1 unreadable file, syntax errors, an import whose
+    \\letter case differs from the file on disk, or a size limit exceeded;
+    \\2 usage error.
     \\
 ;
 
@@ -58,6 +65,10 @@ pub const Options = struct {
     format: Format = .list,
     strict: bool = true,
     target: ez.CheckerOpts.Target = .esnext,
+    /// Largest single file read (bytes).
+    max_file_size: usize = default_max_file_size,
+    /// Most bytes read across every file in one run.
+    max_total_size: usize = default_max_total_size,
 
     pub fn checkerOpts(self: Options) ez.CheckerOpts {
         return .{
@@ -130,6 +141,13 @@ pub const Program = struct {
     /// from.  An import resolving outside all of them stays unresolved, so a
     /// `../../…` specifier can't read and print files elsewhere on disk.
     roots: std.ArrayList([]const u8) = .empty,
+    /// Bytes of source read so far, against `opts.max_total_size`.
+    bytes_read: usize = 0,
+    /// Set when a read was refused because it would exceed the total budget.
+    budget_exceeded: bool = false,
+    /// Problems found while resolving imports (letter-case mismatches), one
+    /// message each; `run` prints them and exits 1.
+    diags: std.ArrayList([]const u8) = .empty,
 
     pub fn init(arena: Allocator, io: ?std.Io, opts: Options) Program {
         return .{ .arena = arena, .io = io, .opts = opts };
@@ -225,11 +243,93 @@ pub const Program = struct {
             if (st.kind != .file) continue;
             const name = cwd.realPathFileAlloc(io, path, self.arena) catch continue;
             if (!self.underRoot(name)) return null;
+            self.checkCase(io, spec, path, name);
             if (self.fileByName(name)) |f| return f;
-            const src = cwd.readFileAlloc(io, name, self.arena, .limited(max_file_size)) catch continue;
+            const src = self.readSource(io, name) catch |e| {
+                // Report a file we found but refuse to read, rather than
+                // letting the import silently become `any`.
+                const why: []const u8 = switch (e) {
+                    error.StreamTooLong => "larger than --max-file-size",
+                    error.BinaryFile => "binary file",
+                    error.TotalSizeExceeded => return null, // reported once at exit
+                    else => return null,
+                };
+                self.addDiag("import \"{s}\" names {s}, which was not read: {s}", .{ spec, path, why });
+                return null;
+            };
             return self.addFile(path, name, src) catch null;
         }
         return null;
+    }
+
+    pub const ReadError = error{ TotalSizeExceeded, BinaryFile } || Allocator.Error || std.Io.Dir.ReadFileAllocError;
+
+    /// Read a source file within the per-file and total size limits.  A file
+    /// with a NUL byte in its first 8 KiB is refused as binary.
+    pub fn readSource(self: *Program, io: std.Io, path: []const u8) ReadError![]const u8 {
+        const left = self.opts.max_total_size -| self.bytes_read;
+        const limit = @min(self.opts.max_file_size, left);
+        const src = std.Io.Dir.cwd().readFileAlloc(io, path, self.arena, .limited(limit)) catch |e| {
+            // Within the per-file cap but over what's left of the budget.
+            if (e == error.StreamTooLong and limit < self.opts.max_file_size) {
+                self.budget_exceeded = true;
+                return error.TotalSizeExceeded;
+            }
+            return e;
+        };
+        if (std.mem.indexOfScalar(u8, src[0..@min(src.len, 8192)], 0) != null) return error.BinaryFile;
+        self.bytes_read += src.len;
+        return src;
+    }
+
+    /// Record a diagnostic when the import `spec` names the
+    /// file at `real` with different letter case, as a case-insensitive file
+    /// system allows (tsc: forceConsistentCasingInFileNames).  The trailing
+    /// path components the specifier wrote are compared against the real
+    /// path's; ones that differ beyond case are left alone, and so is any
+    /// path whose written components include a symlink (its target's name
+    /// may legitimately differ in case).  The comparison is ASCII-only.
+    fn checkCase(self: *Program, io: std.Io, spec: []const u8, path: []const u8, real: []const u8) void {
+        var wi = std.mem.splitBackwardsScalar(u8, path, std.fs.path.sep);
+        var ri = std.mem.splitBackwardsScalar(u8, real, std.fs.path.sep);
+        // Only the components the specifier itself contributed.
+        var n: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, spec, '/');
+        while (it.next()) |c| {
+            if (std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) continue;
+            n += 1;
+        }
+        // `./dir` may resolve to `dir/index.ts`.
+        if (std.mem.eql(u8, std.fs.path.stem(path), "index") and !std.mem.endsWith(u8, spec, "index")) n += 1;
+        // Any written component that is a symlink: skip the check.
+        {
+            var prefix = path;
+            var k: usize = 0;
+            while (k < n) {
+                const base = std.fs.path.basename(prefix);
+                if (!std.mem.eql(u8, base, ".") and !std.mem.eql(u8, base, "..")) {
+                    const st = std.Io.Dir.cwd().statFile(io, prefix, .{ .follow_symlinks = false }) catch return;
+                    if (st.kind == .sym_link) return;
+                    k += 1;
+                }
+                prefix = std.fs.path.dirname(prefix) orelse break;
+            }
+        }
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            const w = wi.next() orelse return;
+            const rc = ri.next() orelse return;
+            if (std.mem.eql(u8, w, rc)) continue;
+            if (!std.ascii.eqlIgnoreCase(w, rc)) return;
+            self.addDiag("import \"{s}\" names {s} with different letter case (on disk: {s})", .{ spec, path, real });
+            return;
+        }
+    }
+
+    fn addDiag(self: *Program, comptime fmt: []const u8, args: anytype) void {
+        const msg = std.fmt.allocPrint(self.arena, fmt, args) catch return;
+        for (self.diags.items) |d| if (std.mem.eql(u8, d, msg)) return;
+        self.diags.append(self.arena, msg) catch {};
     }
 
     fn dependency(self: *Program, file: *const SourceFile) ?*Unit {
@@ -290,7 +390,10 @@ fn resolveExportValueType(
 /// How many cross-file type queries may nest (see `Program.query_depth`).
 pub const max_import_depth = 64;
 
-pub const max_file_size = 64 * 1024 * 1024;
+/// Defaults for `--max-file-size` and `--max-total-size`.  Peak memory is
+/// roughly 75x the bytes read, so 16 MiB of input is ~1.2 GB.
+pub const default_max_file_size = 8 * 1024 * 1024;
+pub const default_max_total_size = 16 * 1024 * 1024;
 
 // ── which nodes are expressions, and their source spans ─────────────────────
 
@@ -667,16 +770,44 @@ fn writeEntryText(w: *Writer, e: Entry) !void {
     try w.writeByte('\n');
 }
 
-/// Plain-text output of source-derived text: control bytes (other than tab)
-/// are written as `\xNN`, so a file can't send escape sequences to a terminal.
+/// Plain-text output of source-derived text: C0 controls (other than tab),
+/// DEL, C1 controls and bidi overrides/isolates (U+202A-U+202E,
+/// U+2066-U+2069) are escaped as `\xNN` / `\u{NNNN}`, so a file can't send
+/// escape sequences to a terminal or reorder what it shows.
 fn writeText(w: *Writer, s: []const u8) !void {
     var start: usize = 0;
-    for (s, 0..) |c, i| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
         if ((c < 0x20 and c != '\t') or c == 0x7f) {
             try w.writeAll(s[start..i]);
             try w.print("\\x{x:0>2}", .{c});
-            start = i + 1;
+            i += 1;
+            start = i;
+            continue;
         }
+        if (c >= 0x80) {
+            // A valid sequence is checked as one code point; any other byte
+            // >= 0x80 (stray, truncated, overlong) is escaped on its own so
+            // the bytes after it are still checked.
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            const cp: ?u21 = if (len > 1 and i + len <= s.len) std.unicode.utf8Decode(s[i .. i + len]) catch null else null;
+            if (cp) |v| {
+                if ((v >= 0x80 and v <= 0x9f) or (v >= 0x202a and v <= 0x202e) or (v >= 0x2066 and v <= 0x2069)) {
+                    try w.writeAll(s[start..i]);
+                    try w.print("\\u{{{x:0>4}}}", .{v});
+                    start = i + len;
+                }
+                i += len;
+            } else {
+                try w.writeAll(s[start..i]);
+                try w.print("\\x{x:0>2}", .{c});
+                i += 1;
+                start = i;
+            }
+            continue;
+        }
+        i += 1;
     }
     try w.writeAll(s[start..]);
 }
@@ -860,6 +991,20 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
                 break :blk args[i];
             };
             opts.target = parseTarget(val) orelse return usageError(err, "unknown --target '{s}'", .{val});
+        } else if (sizeFlag(a)) |flag| {
+            const val = if (std.mem.indexOfScalar(u8, a, '=')) |eq| a[eq + 1 ..] else blk: {
+                i += 1;
+                if (i >= args.len) return usageError(err, "{s} needs a size in MiB", .{flag});
+                break :blk args[i];
+            };
+            // Digits only: parseInt would also take `+5` and `1_0`.
+            const digits = val.len > 0 and for (val) |ch| {
+                if (!std.ascii.isDigit(ch)) break false;
+            } else true;
+            const mib = if (digits) std.fmt.parseInt(u32, val, 10) catch 0 else 0;
+            const bytes = std.math.mul(usize, mib, 1024 * 1024) catch 0;
+            if (mib == 0 or bytes == 0) return usageError(err, "{s}: expected a positive number of MiB, got '{s}'", .{ flag, val });
+            if (std.mem.eql(u8, flag, "--max-file-size")) opts.max_file_size = bytes else opts.max_total_size = bytes;
         } else if (std.mem.eql(u8, a, "--")) {
             for (args[i + 1 ..]) |rest| try positionals.append(arena, rest);
             break;
@@ -918,7 +1063,26 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             try writeTypeAt(out, opts.format, f.display, loc.pos, entryAt(r.entries, off));
         },
     }
+    // Specifiers come from source text: escape control bytes.
+    for (program.diags.items) |d| {
+        try err.writeAll("ez-checker: error: ");
+        try writeText(err, d);
+        try err.writeAll("\n");
+    }
+    if (program.diags.items.len > 0) status = .failure;
+    if (program.budget_exceeded) {
+        try err.print("ez-checker: error: input exceeds --max-total-size ({d} MiB); some files were not read\n", .{opts.max_total_size / (1024 * 1024)});
+        status = .failure;
+    }
     return status;
+}
+
+fn sizeFlag(a: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "--max-file-size", "--max-total-size" }) |f| {
+        if (std.mem.eql(u8, a, f)) return f;
+        if (std.mem.startsWith(u8, a, f) and a.len > f.len and a[f.len] == '=') return f;
+    }
+    return null;
 }
 
 fn usageError(err: *Writer, comptime fmt: []const u8, args: anytype) !ExitCode {
@@ -928,8 +1092,27 @@ fn usageError(err: *Writer, comptime fmt: []const u8, args: anytype) !ExitCode {
 }
 
 fn loadFile(arena: Allocator, io: std.Io, program: *Program, path: []const u8, err: *Writer) ?*SourceFile {
-    const src = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file_size)) catch |e| {
+    // A FIFO or device would block the read: regular files only.
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| {
         err.print("ez-checker: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+        return null;
+    };
+    if (st.kind != .file) {
+        err.print("ez-checker: cannot read {s}: not a regular file\n", .{path}) catch {};
+        return null;
+    }
+    // Named twice (`types m.ts m.ts`): read and charge it once.
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, path, arena)) |real| {
+        if (program.fileByName(real)) |f| return f;
+    } else |_| {}
+    const src = program.readSource(io, path) catch |e| {
+        const why = switch (e) {
+            error.StreamTooLong => "larger than --max-file-size",
+            error.TotalSizeExceeded => "total input exceeds --max-total-size",
+            error.BinaryFile => "binary file",
+            else => @errorName(e),
+        };
+        err.print("ez-checker: cannot read {s}: {s}\n", .{ path, why }) catch {};
         return null;
     };
     const name = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;

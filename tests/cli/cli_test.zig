@@ -332,3 +332,176 @@ test "output: control bytes are escaped in text, invalid UTF-8 replaced in JSON"
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json.out, .{});
     defer parsed.deinit();
 }
+
+/// Write `files` under a fresh temp dir; returns its real path.
+fn tmpProject(tmp: *testing.TmpDir, a: std.mem.Allocator, files: []const File) ![]const u8 {
+    const io = testing.io;
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.source });
+    return tmp.dir.realPathFileAlloc(io, ".", a);
+}
+
+test "run: error paths (bad location, bad --root, binary file, size limits)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two ~0.7 MiB files: each fits in 1 MiB, both together don't.
+    const big = try a.alloc(u8, 700 * 1024);
+    for (big, 0..) |*c, i| c.* = if (i % 64 == 63) '\n' else '/';
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "ok.ts", .source = "const x = 1;\n" },
+        .{ .name = "bin.ts", .source = "\x7fELF\x00\x00\x01" },
+        .{ .name = "big1.ts", .source = big },
+        .{ .name = "big2.ts", .source = big },
+    });
+    const ok = try std.fs.path.join(a, &.{ dir, "ok.ts" });
+    const Case = struct { args: []const []const u8, code: cli.ExitCode, err: []const u8 };
+    const cases = [_]Case{
+        .{ .args = &.{ "type", try std.fmt.allocPrint(a, "{s}:99:1", .{ok}) }, .code = .usage, .err = "is outside the file" },
+        .{ .args = &.{ "type", try std.fmt.allocPrint(a, "{s}:1:999", .{ok}) }, .code = .usage, .err = "is outside the file" },
+        .{ .args = &.{ "type", try std.fmt.allocPrint(a, "{s}:x:1", .{ok}) }, .code = .usage, .err = "expected <file>:<line>:<col>" },
+        .{ .args = &.{ "type", try std.fmt.allocPrint(a, "{s}:0:1", .{ok}) }, .code = .usage, .err = "expected <file>:<line>:<col>" },
+        .{ .args = &.{ "type", ok }, .code = .usage, .err = "expected <file>:<line>:<col>" },
+        .{ .args = &.{ "types", "--root", "/nonexistent/ez-checker-test", ok }, .code = .usage, .err = "is not an accessible directory" },
+        .{ .args = &.{ "types", "--root" }, .code = .usage, .err = "--root needs a directory" },
+        .{ .args = &.{ "types", try std.fs.path.join(a, &.{ dir, "bin.ts" }) }, .code = .failure, .err = "binary file" },
+        .{ .args = &.{ "types", "--max-file-size=0", ok }, .code = .usage, .err = "expected a positive number" },
+        .{ .args = &.{ "types", "--max-total-size", "lots", ok }, .code = .usage, .err = "expected a positive number" },
+        .{ .args = &.{ "types", "--max-file-size", "1", try std.fs.path.join(a, &.{ dir, "big1.ts" }) }, .code = .ok, .err = "" },
+        .{ .args = &.{ "types", "--max-total-size=1", try std.fs.path.join(a, &.{ dir, "big1.ts" }), try std.fs.path.join(a, &.{ dir, "big2.ts" }) }, .code = .failure, .err = "total input exceeds --max-total-size" },
+    };
+    for (cases) |c| {
+        var r = try runCli(c.args);
+        defer r.arena.deinit();
+        testing.expectEqual(c.code, r.code) catch |e| {
+            std.debug.print("args {s}: stderr {s}\n", .{ c.args[c.args.len - 1], r.err });
+            return e;
+        };
+        try testing.expect(std.mem.indexOf(u8, r.err, c.err) != null);
+    }
+}
+
+test "run: --max-file-size refuses a larger file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 1024 * 1024 + 1);
+    @memset(big, '\n');
+    const dir = try tmpProject(&tmp, a, &.{.{ .name = "big.ts", .source = big }});
+    var r = try runCli(&.{ "types", "--max-file-size", "1", try std.fs.path.join(a, &.{ dir, "big.ts" }) });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "larger than --max-file-size") != null);
+}
+
+test "run: an import whose letter case differs from the file on disk is an error" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "util.ts", .source = "export const u = 1;\n" },
+        .{ .name = "main.ts", .source = "import { u } from \"./Util\";\nimport { u as v } from \"./util\";\n" },
+        .{ .name = "good.ts", .source = "import { u } from \"./util\";\n" },
+    });
+    // Only a case-insensitive file system resolves `./Util` at all.
+    _ = tmp.dir.statFile(io, "UTIL.TS", .{}) catch return error.SkipZigTest;
+    var r = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "main.ts" }) });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "import \"./Util\"") != null);
+    try testing.expect(std.mem.indexOf(u8, r.err, "import \"./util\"") == null);
+    var g = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "good.ts" }) });
+    defer g.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, g.code);
+}
+
+test "run: an import of an oversize or binary file is reported, exit 1" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 1024 * 1024 + 1);
+    @memset(big, '\n');
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "big.ts", .source = big },
+        .{ .name = "bin.ts", .source = "\x7fELF\x00\x00\x01" },
+        .{ .name = "a.ts", .source = "import { x } from \"./big\";\n" },
+        .{ .name = "b.ts", .source = "import { x } from \"./bin\";\n" },
+    });
+    var r1 = try runCli(&.{ "types", "--max-file-size", "1", try std.fs.path.join(a, &.{ dir, "a.ts" }) });
+    defer r1.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r1.code);
+    try testing.expect(std.mem.indexOf(u8, r1.err, "larger than --max-file-size") != null);
+    var r2 = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "b.ts" }) });
+    defer r2.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r2.code);
+    try testing.expect(std.mem.indexOf(u8, r2.err, "binary file") != null);
+}
+
+test "run: an import through a symlink with a differently-cased target is not a case error" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "d");
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "d/X.ts", .source = "export const u = 1;\n" },
+        .{ .name = "main.ts", .source = "import { u } from \"./x\";\n" },
+    });
+    tmp.dir.symLink(io, "d/X.ts", "x.ts", .{}) catch return error.SkipZigTest;
+    var r = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "main.ts" }) });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "letter case") == null);
+}
+
+test "run: size flags take plain digits only; an entry named twice is read once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 700 * 1024);
+    for (big, 0..) |*c, i| c.* = if (i % 64 == 63) '\n' else '/';
+    const dir = try tmpProject(&tmp, a, &.{.{ .name = "m.ts", .source = big }});
+    const m = try std.fs.path.join(a, &.{ dir, "m.ts" });
+    for ([_][]const u8{ "--max-file-size=+5", "--max-total-size=1_0", "--max-total-size=99999999999" }) |flag| {
+        var r = try runCli(&.{ "types", flag, m });
+        defer r.arena.deinit();
+        try testing.expectEqual(cli.ExitCode.usage, r.code);
+    }
+    var r = try runCli(&.{ "types", "--max-total-size=1", m, m });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, r.code);
+}
+
+test "run: an entry file that is not a regular file is refused" {
+    var r = try runCli(&.{ "types", "/dev/null" });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "not a regular file") != null);
+}
+
+test "output: C1 controls and bidi overrides are escaped in text" {
+    const files = [_]File{.{ .name = "/p/c.ts", .source = "const s = \"a\u{202e}b\u{0085}c\u{2066}\";\n" }};
+    var text = try render(&files, &.{0}, .baseline);
+    defer text.deinit();
+    try testing.expect(std.mem.indexOf(u8, text.out, "\u{202e}") == null);
+    try testing.expect(std.mem.indexOf(u8, text.out, "\u{0085}") == null);
+    try testing.expect(std.mem.indexOf(u8, text.out, "\\u{202e}") != null);
+    // An invalid lead byte must not swallow an ESC after it.
+    const bad = [_]File{.{ .name = "/p/d.ts", .source = "const s = \"\xe2\x1b[31m\x9b\";\n" }};
+    var t2 = try render(&bad, &.{0}, .baseline);
+    defer t2.deinit();
+    try testing.expect(std.mem.indexOfScalar(u8, t2.out, 0x1b) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, t2.out, 0x9b) == null);
+}
