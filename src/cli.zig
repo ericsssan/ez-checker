@@ -1,0 +1,953 @@
+//! `ez-checker` command-line tool: print the types ez-checker infers.
+//!
+//!   ez-checker types [options] <file>...           every expression, per file
+//!   ez-checker type  [options] <file>:<line>:<col> the expression at one spot
+//!
+//! Each file is checked as its own module.  A relative import between files
+//! (`import { x } from "./util"`) resolves to the other file's real exported
+//! type, whether that file was named on the command line or is found on disk
+//! next to the importer (`.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`, `/index.*`).
+//!
+//! Exit status: 0 on success, 1 when a file cannot be read or has syntax
+//! errors (types are still printed for what parsed), 2 on a usage error.
+
+const std = @import("std");
+const ez = @import("ez_checker");
+const parser = @import("es_parser");
+const build_options = @import("build_options");
+
+const Checker = ez.Checker;
+const ast = parser.ast;
+const Ast = ast.Ast;
+const NodeIndex = ast.NodeIndex;
+const Tag = ast.Node.Tag;
+const Language = parser.token.Language;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+pub const version = build_options.version;
+
+const usage =
+    \\Usage:
+    \\  ez-checker types [options] <file>...
+    \\      Print every expression with its position and inferred type.
+    \\  ez-checker type [options] <file>:<line>:<col>
+    \\      Print the type of the expression at one position (1-based).
+    \\
+    \\Options:
+    \\  --json             Machine-readable JSON output.
+    \\  --baseline         (types) tsc `.types` layout: each source line followed
+    \\                     by `>expr : type` for the expressions starting on it.
+    \\  --root <dir>       Also read imported files under <dir> (repeatable). By
+    \\                     default only the working directory and the
+    \\                     directories of the given files are read.
+    \\  --target <es>      es5, es2015 … es2023, esnext (default: esnext).
+    \\  --no-strict        Check as with `strict: false` (default: strict).
+    \\  -h, --help         Show this help.
+    \\  --version          Show the version.
+    \\
+    \\Exit status: 0 ok, 1 unreadable file or syntax errors, 2 usage error.
+    \\
+;
+
+// ── options ─────────────────────────────────────────────────────────────────
+
+pub const Format = enum { list, baseline, json };
+
+pub const Options = struct {
+    format: Format = .list,
+    strict: bool = true,
+    target: ez.CheckerOpts.Target = .esnext,
+
+    pub fn checkerOpts(self: Options) ez.CheckerOpts {
+        return .{
+            .strict_null_checks = self.strict,
+            .no_implicit_any = self.strict,
+            .strict_bind_call_apply = self.strict,
+            .strict_explicitly_false = !self.strict,
+            .strict_null_checks_explicit_off = !self.strict,
+            .use_define_for_class_fields = targetAtLeast(self.target, .es2022),
+            .jsx_react_mode = true,
+            .target = self.target,
+            .lib = self.target,
+            .module = .esnext,
+        };
+    }
+};
+
+fn targetAtLeast(t: ez.CheckerOpts.Target, min: ez.CheckerOpts.Target) bool {
+    return @intFromEnum(t) >= @intFromEnum(min);
+}
+
+fn parseTarget(s: []const u8) ?ez.CheckerOpts.Target {
+    var buf: [16]u8 = undefined;
+    if (s.len > buf.len) return null;
+    const lower = std.ascii.lowerString(&buf, s);
+    if (std.mem.eql(u8, lower, "es6")) return .es2015;
+    return std.meta.stringToEnum(ez.CheckerOpts.Target, lower);
+}
+
+// ── program: the files, their modules, and the cross-file resolver ─────────
+
+/// One source file.  `name` is the canonical path used for module resolution
+/// (absolute when loaded from disk); `display` is how the user wrote it.
+pub const SourceFile = struct {
+    display: []const u8,
+    name: []const u8,
+    source: []const u8,
+    lang: Language,
+};
+
+/// A parsed, analyzed, and (lazily) checked file.
+pub const Unit = struct {
+    file: *const SourceFile,
+    ast: Ast,
+    sem: parser.semantic.SemanticResult,
+    checker: Checker,
+    span: [1]ez.ModuleFile,
+};
+
+pub const Program = struct {
+    arena: Allocator,
+    /// For loading imported files that were not named on the command line.
+    /// Null disables the disk fallback (tests use in-memory files only).
+    io: ?std.Io,
+    opts: Options,
+    files: std.ArrayList(*SourceFile) = .empty,
+    /// Names only — the relative-specifier resolver's view of `files`.
+    module_files: std.ArrayList(ez.ModuleFile) = .empty,
+    /// Units checked on behalf of an importer, keyed by canonical name; null
+    /// caches a failure.  Kept apart from the units being reported on, as the
+    /// oracle does, so an importer's queries never run inside a half-built
+    /// report pass.
+    deps: std.StringHashMapUnmanaged(?*Unit) = .empty,
+    in_progress: std.StringHashMapUnmanaged(void) = .empty,
+    /// Nesting of cross-file type queries in progress (a → b → c …): each
+    /// level recurses through the checker, so a long import chain would
+    /// overflow the stack.  Past `max_import_depth` an import is unresolved.
+    query_depth: u32 = 0,
+    /// Directories (real paths) the disk fallback may read imported files
+    /// from.  An import resolving outside all of them stays unresolved, so a
+    /// `../../…` specifier can't read and print files elsewhere on disk.
+    roots: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(arena: Allocator, io: ?std.Io, opts: Options) Program {
+        return .{ .arena = arena, .io = io, .opts = opts };
+    }
+
+    /// Allow the disk fallback to read files under `dir` (resolved to its
+    /// real path, so symlinks can't widen it).
+    pub fn addRoot(self: *Program, dir: []const u8) !void {
+        const io = self.io orelse return;
+        const real = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, self.arena);
+        for (self.roots.items) |r| if (std.mem.eql(u8, r, real)) return;
+        try self.roots.append(self.arena, real);
+    }
+
+    fn underRoot(self: *const Program, real: []const u8) bool {
+        for (self.roots.items) |r| {
+            if (!std.mem.startsWith(u8, real, r)) continue;
+            if (real.len == r.len) return true;
+            if (r.len > 0 and r[r.len - 1] == std.fs.path.sep) return true;
+            if (real[r.len] == std.fs.path.sep) return true;
+        }
+        return false;
+    }
+
+    pub fn addFile(self: *Program, display: []const u8, name: []const u8, source: []const u8) !*SourceFile {
+        for (self.files.items) |f| if (std.mem.eql(u8, f.name, name)) return f;
+        const f = try self.arena.create(SourceFile);
+        f.* = .{
+            .display = display,
+            .name = name,
+            .source = source,
+            .lang = Language.fromExtension(name) orelse .ts,
+        };
+        try self.files.append(self.arena, f);
+        try self.module_files.append(self.arena, .{ .name = name, .start = 0, .end = 0 });
+        return f;
+    }
+
+    fn fileByName(self: *Program, name: []const u8) ?*SourceFile {
+        for (self.files.items) |f| if (std.mem.eql(u8, f.name, name)) return f;
+        return null;
+    }
+
+    /// Parse, analyze, and set up a checker for `file`.
+    pub fn analyze(self: *Program, file: *const SourceFile) !*Unit {
+        const u = try self.arena.create(Unit);
+        u.file = file;
+        var lex = try parser.Lexer.tokenizeWithLanguage(self.arena, file.source, file.lang);
+        u.ast = try parser.Parser.parseWithLanguage(self.arena, file.source, lex.tokens.slice(), file.lang, true);
+        u.sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(
+            self.arena,
+            &u.ast,
+            .{ .is_module = true, .build_parents = true },
+        );
+        u.span = .{.{ .name = file.name, .start = 0, .end = @intCast(file.source.len) }};
+        var opts = self.opts.checkerOpts();
+        opts.is_js_file = file.lang == .js or file.lang == .jsx;
+        opts.module_files = &u.span;
+        u.checker = try Checker.init(self.arena, &u.ast, &u.sem, opts);
+        u.checker.file_path = file.name;
+        u.checker.module_resolver = .{
+            .ctx = self,
+            .resolve_fn = resolveExportType,
+            .module_source_fn = resolveModuleSource,
+            .resolve_value_fn = resolveExportValueType,
+        };
+        return u;
+    }
+
+    /// The file a relative specifier written in directory `from_dir` names:
+    /// one already loaded, else (with disk access) one found next to it.
+    fn resolveSpec(self: *Program, from_dir: []const u8, spec: []const u8) ?*SourceFile {
+        if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../")) return null;
+        const from_path = std.fmt.allocPrint(self.arena, "{s}/_", .{from_dir}) catch return null;
+        if (ez.resolveRelativeSpec(from_path, spec, self.module_files.items)) |mf|
+            return self.fileByName(mf.name);
+        const io = self.io orelse return null;
+        const base = std.fs.path.join(self.arena, &.{ from_dir, spec }) catch return null;
+        // `./util.js` written in TypeScript names `./util.ts` (and friends).
+        const stem = for ([_][]const u8{ ".js", ".jsx", ".mjs", ".cjs" }) |e| {
+            if (std.mem.endsWith(u8, base, e)) break base[0 .. base.len - e.len];
+        } else base;
+        const exts = [_][]const u8{ ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs" };
+        var candidates: std.ArrayList([]const u8) = .empty;
+        if (Language.fromExtension(base) != null) candidates.append(self.arena, base) catch return null;
+        for (exts) |e| candidates.append(self.arena, std.mem.concat(self.arena, u8, &.{ stem, e }) catch return null) catch return null;
+        for (exts) |e| candidates.append(self.arena, std.mem.concat(self.arena, u8, &.{ base, "/index", e }) catch return null) catch return null;
+        const cwd = std.Io.Dir.cwd();
+        for (candidates.items) |path| {
+            // A regular file (not a FIFO or device that could block the read),
+            // whose real path — symlinks followed — lies under a root.
+            const st = cwd.statFile(io, path, .{}) catch continue;
+            if (st.kind != .file) continue;
+            const name = cwd.realPathFileAlloc(io, path, self.arena) catch continue;
+            if (!self.underRoot(name)) return null;
+            if (self.fileByName(name)) |f| return f;
+            const src = cwd.readFileAlloc(io, name, self.arena, .limited(max_file_size)) catch continue;
+            return self.addFile(path, name, src) catch null;
+        }
+        return null;
+    }
+
+    fn dependency(self: *Program, file: *const SourceFile) ?*Unit {
+        if (self.deps.get(file.name)) |u| return u;
+        if (self.in_progress.contains(file.name)) return null; // import cycle
+        self.in_progress.put(self.arena, file.name, {}) catch return null;
+        const u: ?*Unit = self.analyze(file) catch null;
+        _ = self.in_progress.remove(file.name);
+        self.deps.put(self.arena, file.name, u) catch {};
+        return u;
+    }
+};
+
+fn resolveModuleSource(ctx: *anyopaque, from_dir: []const u8, spec: []const u8) ?[]const u8 {
+    const self: *Program = @ptrCast(@alignCast(ctx));
+    const f = self.resolveSpec(from_dir, spec) orelse return null;
+    return f.source;
+}
+
+fn resolveExportType(
+    ctx: *anyopaque,
+    from_dir: []const u8,
+    spec: []const u8,
+    export_name: []const u8,
+    local_store: *ez.types.TypeStore,
+    gpa: Allocator,
+) ?ez.types.TypeId {
+    _ = gpa;
+    const self: *Program = @ptrCast(@alignCast(ctx));
+    if (self.query_depth >= max_import_depth) return null;
+    self.query_depth += 1;
+    defer self.query_depth -= 1;
+    const f = self.resolveSpec(from_dir, spec) orelse return null;
+    const u = self.dependency(f) orelse return null;
+    const ty = u.checker.exportedTypeOf(export_name) orelse return null;
+    return local_store.cloneTypeInto(&u.checker.store, ty, 0) catch null;
+}
+
+fn resolveExportValueType(
+    ctx: *anyopaque,
+    from_dir: []const u8,
+    spec: []const u8,
+    export_name: []const u8,
+    local_store: *ez.types.TypeStore,
+    gpa: Allocator,
+) ?ez.types.TypeId {
+    _ = gpa;
+    const self: *Program = @ptrCast(@alignCast(ctx));
+    if (self.query_depth >= max_import_depth) return null;
+    self.query_depth += 1;
+    defer self.query_depth -= 1;
+    const f = self.resolveSpec(from_dir, spec) orelse return null;
+    const u = self.dependency(f) orelse return null;
+    const ty = u.checker.exportedValueTypeOf(export_name) orelse return null;
+    return local_store.cloneTypeInto(&u.checker.store, ty, 0) catch null;
+}
+
+/// How many cross-file type queries may nest (see `Program.query_depth`).
+pub const max_import_depth = 64;
+
+pub const max_file_size = 64 * 1024 * 1024;
+
+// ── which nodes are expressions, and their source spans ─────────────────────
+
+/// Expression nodes, plus the declaration names tsc's `.types` baselines list
+/// (variables, parameters, functions, classes, members, enums).  Like tsc,
+/// `null` is not listed.
+fn isReportedTag(tag: Tag) bool {
+    return switch (tag) {
+        .identifier,
+        .number_literal, .string_literal, .boolean_literal,
+        .regex_literal, .bigint_literal, .template_literal, .tagged_template,
+        .this_expr, .super_expr,
+        .array_literal, .object_literal, .spread_element,
+        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
+        .class_expr, .arrow_fn, .async_arrow_fn,
+        .unary_plus, .unary_minus, .bitwise_not, .logical_not, .typeof_expr,
+        .void_expr, .delete_expr, .prefix_inc, .prefix_dec, .postfix_inc,
+        .postfix_dec, .await_expr, .yield_expr, .yield_delegate,
+        .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
+        .equal, .not_equal, .strict_equal, .strict_not_equal,
+        .less_than, .greater_than, .less_equal, .greater_equal,
+        .instanceof_expr, .in_expr,
+        .bitwise_and, .bitwise_or, .bitwise_xor,
+        .shift_left, .shift_right, .unsigned_shift_right,
+        .logical_and, .logical_or, .nullish_coalesce,
+        .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
+        .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
+        .shl_assign, .shr_assign, .ushr_assign,
+        .logical_and_assign, .logical_or_assign, .nullish_assign,
+        .conditional, .call_expr, .new_expr, .optional_call_expr,
+        .member_expr, .computed_member_expr,
+        .optional_member_expr, .optional_computed_member_expr,
+        .sequence_expr, .grouping_expr, .import_expr, .import_meta, .new_target,
+        .ts_as_expr, .ts_satisfies_expr, .ts_non_null_expr, .ts_type_assertion,
+        .ts_instantiation_expr,
+        .jsx_element, .jsx_self_closing, .jsx_fragment,
+        .ts_enum_decl,
+        => true,
+        else => false,
+    };
+}
+
+/// Type-level syntax: nothing beneath these is a value expression.
+fn isTypeContext(tag: Tag) bool {
+    return switch (tag) {
+        .ts_interface_decl, .ts_type_alias_decl, .ts_type_annotation,
+        .ts_type_reference, .ts_type_predicate, .ts_union_type,
+        .ts_intersection_type, .ts_tuple_type, .ts_array_type,
+        .ts_function_type, .ts_constructor_type, .ts_type_literal,
+        .ts_mapped_type, .ts_conditional_type, .ts_infer_type,
+        .ts_typeof_type, .ts_keyof_type, .ts_indexed_access_type,
+        .ts_template_literal_type, .ts_type_query, .ts_parenthesized_type,
+        .ts_call_signature, .ts_construct_signature, .ts_method_signature,
+        .ts_property_signature, .ts_index_signature, .ts_type_parameter,
+        .ts_import_type, .ts_named_tuple_member,
+        // Labels name statements, not values.
+        .break_label, .continue_label,
+        => true,
+        else => false,
+    };
+}
+
+/// `"./m"` in `import … from "./m"` / `export … from "./m"` — not an expression.
+fn isModuleSpecifier(parents: []const u32, a: *const Ast, node: NodeIndex) bool {
+    if (node.toInt() >= parents.len) return false;
+    const p = parents[node.toInt()];
+    if (p >= a.nodes.len) return false;
+    return switch (a.nodeTag(@enumFromInt(p))) {
+        .import_decl, .export_all, .export_named_from, .ts_module_decl => true,
+        else => false,
+    };
+}
+
+/// The `outer` in `outer: for (…)`.
+fn isLabel(parents: []const u32, a: *const Ast, node: NodeIndex) bool {
+    if (node.toInt() >= parents.len) return false;
+    const p = parents[node.toInt()];
+    if (p >= a.nodes.len) return false;
+    const pn: NodeIndex = @enumFromInt(p);
+    return a.nodeTag(pn) == .labeled_stmt and a.nodeData(pn).lhs == node;
+}
+
+/// The `constructor` keyword naming a class constructor.
+fn isConstructorKeyword(parents: []const u32, a: *const Ast, node: NodeIndex) bool {
+    if (node.toInt() >= parents.len) return false;
+    const p = parents[node.toInt()];
+    if (p >= a.nodes.len) return false;
+    return a.nodeTag(@enumFromInt(p)) == .constructor_def and
+        std.mem.eql(u8, a.tokenText(a.nodeMainToken(node)), "constructor");
+}
+
+const Span = struct { start: u32, end: u32 };
+
+fn tokenSpan(a: *const Ast, tok: u32) Span {
+    const s = a.tokenStart(tok);
+    return .{ .start = s, .end = s + a.tokens.items(.len)[tok] };
+}
+
+/// Leftmost source offset of `node` (binary/call/member nodes anchor on the
+/// operator token, so recurse into the left operand).  Same rules as the
+/// oracle's anchoring, so `types` output lines up with tsc's baselines.
+fn leftmostStart(a: *const Ast, node: NodeIndex) u32 {
+    if (node == .none) return std.math.maxInt(u32);
+    const mtok = a.nodeMainToken(node);
+    switch (a.nodeTag(node)) {
+        .jsx_element, .jsx_self_closing, .jsx_fragment => {
+            if (mtok > 0) return a.tokenStart(mtok - 1);
+        },
+        else => {},
+    }
+    const own = a.tokenStart(mtok);
+    const recurse = switch (a.nodeTag(node)) {
+        .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
+        .equal, .not_equal, .strict_equal, .strict_not_equal,
+        .less_than, .greater_than, .less_equal, .greater_equal,
+        .instanceof_expr, .in_expr,
+        .bitwise_and, .bitwise_or, .bitwise_xor,
+        .shift_left, .shift_right, .unsigned_shift_right,
+        .logical_and, .logical_or, .nullish_coalesce,
+        .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
+        .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
+        .shl_assign, .shr_assign, .ushr_assign,
+        .logical_and_assign, .logical_or_assign, .nullish_assign,
+        .call_expr, .optional_call_expr, .new_expr,
+        .member_expr, .computed_member_expr,
+        .optional_member_expr, .optional_computed_member_expr,
+        .conditional, .tagged_template,
+        .postfix_inc, .postfix_dec,
+        .ts_non_null_expr, .ts_as_expr, .ts_satisfies_expr,
+        .ts_instantiation_expr,
+        => true,
+        else => false,
+    };
+    var start = own;
+    if (recurse) {
+        const child = a.nodeData(node).lhs;
+        if (child != .none and child.toInt() < node.toInt()) {
+            start = @min(start, leftmostStart(a, child));
+        }
+    }
+    if (a.nodeTag(node) == .sequence_expr and a.tokens.items(.tag)[mtok] == .comma) {
+        const range_start = @intFromEnum(a.nodeData(node).lhs);
+        if (range_start < a.extra_data.len) {
+            const first: NodeIndex = @enumFromInt(a.extra_data[range_start]);
+            if (first != .none and first.toInt() < node.toInt()) {
+                start = @min(start, leftmostStart(a, first));
+            }
+        }
+    }
+    return start;
+}
+
+fn nodeSpanFull(a: *const Ast, node: NodeIndex) Span {
+    const start = leftmostStart(a, node);
+    const i = node.toInt();
+    var end: u32 = a.nodeSpan(node).end;
+    if (i < a.node_end_toks.len) {
+        const et = a.node_end_toks[i];
+        end = a.tokenStart(et) + a.tokens.items(.len)[et];
+    }
+    return .{ .start = @min(start, end), .end = end };
+}
+
+/// The span reported for `node`: a declaration name is just its name token
+/// (`x` in `let x: number = 1`, `E` in `enum E {}`).
+fn reportedSpan(a: *const Ast, node: NodeIndex) Span {
+    return switch (a.nodeTag(node)) {
+        .identifier => tokenSpan(a, a.nodeMainToken(node)),
+        .ts_enum_decl => blk: {
+            const d = a.nodeData(node);
+            if (d.lhs == .none) break :blk .{ .start = 0, .end = 0 };
+            const ed = a.extraData(ast.EnumData, @intFromEnum(d.lhs));
+            break :blk tokenSpan(a, ed.name);
+        },
+        else => nodeSpanFull(a, node),
+    };
+}
+
+fn inTypeContext(parents: []const u32, a: *const Ast, node: NodeIndex) bool {
+    var p: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else return false;
+    var guard: u32 = 0;
+    while (p < parents.len and guard < 4096) : (guard += 1) {
+        if (isTypeContext(a.nodeTag(@enumFromInt(p)))) return true;
+        if (p == 0) break;
+        p = parents[p];
+    }
+    return false;
+}
+
+// ── collecting typed expressions ────────────────────────────────────────────
+
+pub const Pos = struct { line: u32, col: u32 };
+
+pub const Entry = struct {
+    start: u32,
+    end: u32,
+    pos: Pos,
+    end_pos: Pos,
+    /// Source text, newlines removed (as tsc's baselines print it).
+    text: []const u8,
+    type: []const u8,
+};
+
+pub const LineIndex = struct {
+    source: []const u8,
+    starts: []const u32,
+
+    pub fn init(arena: Allocator, source: []const u8) !LineIndex {
+        var starts: std.ArrayList(u32) = .empty;
+        try starts.append(arena, 0);
+        for (source, 0..) |c, i| if (c == '\n') try starts.append(arena, @intCast(i + 1));
+        return .{ .source = source, .starts = try starts.toOwnedSlice(arena) };
+    }
+
+    /// 0-based line index containing byte `offset`.
+    fn lineIdx(self: LineIndex, off: u32) usize {
+        var lo: usize = 0;
+        var hi: usize = self.starts.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.starts[mid] <= off) lo = mid + 1 else hi = mid;
+        }
+        return lo - 1;
+    }
+
+    /// 1-based line and column; columns count code points, not bytes.
+    pub fn pos(self: LineIndex, off: u32) Pos {
+        const li = self.lineIdx(off);
+        var col: u32 = 1;
+        for (self.source[self.starts[li]..@min(off, self.source.len)]) |c| {
+            if (c & 0xC0 != 0x80) col += 1;
+        }
+        return .{ .line = @intCast(li + 1), .col = col };
+    }
+
+    /// Byte offset of a 1-based line/column, or null when out of range.
+    pub fn offset(self: LineIndex, p: Pos) ?u32 {
+        if (p.line == 0 or p.line > self.starts.len or p.col == 0) return null;
+        const ls = self.starts[p.line - 1];
+        const le: u32 = if (p.line < self.starts.len) self.starts[p.line] - 1 else @intCast(self.source.len);
+        var col: u32 = 1;
+        var i = ls;
+        while (i < le) : (i += 1) {
+            if (self.source[i] & 0xC0 == 0x80) continue;
+            if (col == p.col) return i;
+            col += 1;
+        }
+        // One past the last character (end of line) is a valid position.
+        return if (col == p.col) le else null;
+    }
+
+    /// Text of 0-based line `li`, without its line terminator.
+    fn lineText(self: LineIndex, li: usize) []const u8 {
+        const s = self.starts[li];
+        var e: usize = if (li + 1 < self.starts.len) self.starts[li + 1] - 1 else self.source.len;
+        if (e > s and self.source[e - 1] == '\r') e -= 1;
+        return self.source[s..e];
+    }
+};
+
+/// Every expression in `u`, in source order (outer before inner).
+pub fn collect(arena: Allocator, u: *Unit, lines: LineIndex) ![]Entry {
+    const a = &u.ast;
+    const source = u.file.source;
+    const parents = u.sem.parent_indices;
+    var out: std.ArrayList(Entry) = .empty;
+    const total: u32 = @intCast(a.nodes.len);
+    var n: u32 = 1;
+    while (n < total) : (n += 1) {
+        const ni: NodeIndex = @enumFromInt(n);
+        const tag = a.nodeTag(ni);
+        if (!isReportedTag(tag)) continue;
+        if (inTypeContext(parents, a, ni)) continue;
+        if (tag == .string_literal and isModuleSpecifier(parents, a, ni)) continue;
+        if (tag == .identifier and (isLabel(parents, a, ni) or isConstructorKeyword(parents, a, ni))) continue;
+        const span = reportedSpan(a, ni);
+        if (span.end <= span.start or span.end > source.len) continue;
+        const ty = u.checker.typeOf(ni);
+        // Render as seen from this node, so named types qualify relative to it.
+        const tystr = u.checker.typeToStringAt(ty, ni) catch continue;
+        try out.append(arena, .{
+            .start = span.start,
+            .end = span.end,
+            .pos = lines.pos(span.start),
+            .end_pos = lines.pos(span.end),
+            .text = try oneLine(arena, source[span.start..span.end]),
+            .type = tystr,
+        });
+    }
+    std.mem.sort(Entry, out.items, {}, entryLess);
+    // The same span can be reached through more than one node (e.g. a
+    // parenthesized-away wrapper); keep one row per distinct (span, type).
+    var w: usize = 0;
+    for (out.items) |e| {
+        if (w > 0) {
+            const prev = out.items[w - 1];
+            if (prev.start == e.start and prev.end == e.end and std.mem.eql(u8, prev.type, e.type)) continue;
+        }
+        out.items[w] = e;
+        w += 1;
+    }
+    out.shrinkRetainingCapacity(w);
+    return out.toOwnedSlice(arena);
+}
+
+fn entryLess(_: void, x: Entry, y: Entry) bool {
+    if (x.start != y.start) return x.start < y.start;
+    return x.end > y.end;
+}
+
+/// tsc's baselines print a multi-line expression on one line, newlines deleted.
+fn oneLine(arena: Allocator, s: []const u8) ![]const u8 {
+    if (std.mem.indexOfAny(u8, s, "\r\n") == null) return s;
+    const buf = try arena.alloc(u8, s.len);
+    var w: usize = 0;
+    for (s) |c| {
+        if (c == '\n' or c == '\r') continue;
+        buf[w] = c;
+        w += 1;
+    }
+    return buf[0..w];
+}
+
+/// The innermost expression covering `offset` (ties: the later-starting,
+/// i.e. narrower, one).
+pub fn entryAt(entries: []const Entry, offset: u32) ?Entry {
+    var best: ?Entry = null;
+    for (entries) |e| {
+        const covers = e.start <= offset and (offset < e.end or (offset == e.end and e.end == e.start));
+        if (!covers) continue;
+        if (best == null or e.end - e.start <= best.?.end - best.?.start) best = e;
+    }
+    return best;
+}
+
+// ── output ──────────────────────────────────────────────────────────────────
+
+fn writeJsonString(w: *Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            // Copy a valid UTF-8 sequence; an invalid byte becomes U+FFFD so
+            // the output stays valid JSON.
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+                try w.writeAll("\\ufffd");
+                i += 1;
+            } else {
+                try w.writeAll(s[i .. i + n]);
+                i += n;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0...8, 11, 12, 14...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
+            else => try w.writeByte(c),
+        }
+        i += 1;
+    }
+    try w.writeByte('"');
+}
+
+fn writeEntryText(w: *Writer, e: Entry) !void {
+    try writeText(w, e.text);
+    try w.writeAll(" : ");
+    try writeText(w, e.type);
+    try w.writeByte('\n');
+}
+
+/// Plain-text output of source-derived text: control bytes (other than tab)
+/// are written as `\xNN`, so a file can't send escape sequences to a terminal.
+fn writeText(w: *Writer, s: []const u8) !void {
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) {
+            try w.writeAll(s[start..i]);
+            try w.print("\\x{x:0>2}", .{c});
+            start = i + 1;
+        }
+    }
+    try w.writeAll(s[start..]);
+}
+
+fn writeEntryJson(w: *Writer, e: Entry) !void {
+    try w.print("{{\"line\":{d},\"column\":{d},\"endLine\":{d},\"endColumn\":{d},\"text\":", .{
+        e.pos.line, e.pos.col, e.end_pos.line, e.end_pos.col,
+    });
+    try writeJsonString(w, e.text);
+    try w.writeAll(",\"type\":");
+    try writeJsonString(w, e.type);
+    try w.writeByte('}');
+}
+
+pub const Diag = struct { pos: Pos, message: []const u8 };
+
+pub const FileReport = struct {
+    display: []const u8,
+    lines: LineIndex,
+    entries: []const Entry,
+    errors: []const Diag,
+};
+
+pub fn writeTypes(w: *Writer, format: Format, reports: []const FileReport) !void {
+    switch (format) {
+        .json => {
+            try w.writeAll("{\"files\":[");
+            for (reports, 0..) |r, ri| {
+                if (ri > 0) try w.writeByte(',');
+                try w.writeAll("{\"file\":");
+                try writeJsonString(w, r.display);
+                try w.writeAll(",\"errors\":[");
+                for (r.errors, 0..) |d, di| {
+                    if (di > 0) try w.writeByte(',');
+                    try w.print("{{\"line\":{d},\"column\":{d},\"message\":", .{ d.pos.line, d.pos.col });
+                    try writeJsonString(w, d.message);
+                    try w.writeByte('}');
+                }
+                try w.writeAll("],\"expressions\":[");
+                for (r.entries, 0..) |e, ei| {
+                    if (ei > 0) try w.writeByte(',');
+                    try w.writeAll("\n");
+                    try writeEntryJson(w, e);
+                }
+                try w.writeAll("]}");
+            }
+            try w.writeAll("]}\n");
+        },
+        .list => for (reports, 0..) |r, ri| {
+            if (ri > 0) try w.writeByte('\n');
+            try w.writeAll("=== ");
+            try writeText(w, r.display);
+            try w.writeAll(" ===\n");
+            var width: usize = 0;
+            for (r.entries) |e| width = @max(width, std.fmt.count("{d}:{d}", .{ e.pos.line, e.pos.col }));
+            for (r.entries) |e| {
+                const n = std.fmt.count("{d}:{d}", .{ e.pos.line, e.pos.col });
+                try w.print("{d}:{d}", .{ e.pos.line, e.pos.col });
+                try w.splatByteAll(' ', width - n + 2);
+                try writeEntryText(w, e);
+            }
+        },
+        .baseline => for (reports, 0..) |r, ri| {
+            if (ri > 0) try w.writeByte('\n');
+            try w.writeAll("=== ");
+            try writeText(w, r.display);
+            try w.writeAll(" ===\n");
+            var ei: usize = 0;
+            for (0..r.lines.starts.len) |li| {
+                // A trailing newline leaves an empty final "line"; tsc omits it.
+                if (li + 1 == r.lines.starts.len and r.lines.starts[li] == r.lines.source.len and li > 0) break;
+                try writeText(w, r.lines.lineText(li));
+                try w.writeByte('\n');
+                while (ei < r.entries.len and r.entries[ei].pos.line == li + 1) : (ei += 1) {
+                    try w.writeByte('>');
+                    try writeEntryText(w, r.entries[ei]);
+                }
+            }
+        },
+    }
+}
+
+pub fn writeTypeAt(w: *Writer, format: Format, display: []const u8, at: Pos, e: ?Entry) !void {
+    switch (format) {
+        .json => {
+            try w.writeAll("{\"file\":");
+            try writeJsonString(w, display);
+            try w.print(",\"line\":{d},\"column\":{d},\"expression\":", .{ at.line, at.col });
+            if (e) |x| try writeEntryJson(w, x) else try w.writeAll("null");
+            try w.writeAll("}\n");
+        },
+        .list, .baseline => if (e) |x| {
+            try writeText(w, display);
+            try w.print(":{d}:{d}  ", .{ x.pos.line, x.pos.col });
+            try writeEntryText(w, x);
+        } else {
+            try writeText(w, display);
+            try w.print(":{d}:{d}  (no expression)\n", .{ at.line, at.col });
+        },
+    }
+}
+
+// ── driver ──────────────────────────────────────────────────────────────────
+
+pub const ExitCode = enum(u8) { ok = 0, failure = 1, usage = 2 };
+
+const Command = enum { types, type };
+
+/// Check each of `program.files` and build its report.  Syntax errors are
+/// recorded (and set `had_errors`) but the file is still reported.
+pub fn reportFiles(arena: Allocator, program: *Program, roots: []const *SourceFile, had_errors: *bool) ![]FileReport {
+    var reports: std.ArrayList(FileReport) = .empty;
+    for (roots) |f| {
+        const u = try program.analyze(f);
+        const lines = try LineIndex.init(arena, f.source);
+        var errs: std.ArrayList(Diag) = .empty;
+        for (u.ast.errors) |d| {
+            if (d.severity != .@"error") continue;
+            try errs.append(arena, .{ .pos = lines.pos(@min(d.span.start, @as(u32, @intCast(f.source.len)))), .message = d.message });
+        }
+        if (errs.items.len > 0) had_errors.* = true;
+        try reports.append(arena, .{
+            .display = f.display,
+            .lines = lines,
+            .entries = try collect(arena, u, lines),
+            .errors = try errs.toOwnedSlice(arena),
+        });
+    }
+    return reports.toOwnedSlice(arena);
+}
+
+/// Split `file:line:col` from the right, so a path may itself contain `:`.
+pub fn parseLocation(arg: []const u8) ?struct { path: []const u8, pos: Pos } {
+    const c2 = std.mem.lastIndexOfScalar(u8, arg, ':') orelse return null;
+    const c1 = std.mem.lastIndexOfScalar(u8, arg[0..c2], ':') orelse return null;
+    if (c1 == 0) return null;
+    const line = std.fmt.parseInt(u32, arg[c1 + 1 .. c2], 10) catch return null;
+    const col = std.fmt.parseInt(u32, arg[c2 + 1 ..], 10) catch return null;
+    if (line == 0 or col == 0) return null;
+    return .{ .path = arg[0..c1], .pos = .{ .line = line, .col = col } };
+}
+
+/// Run the CLI over `args` (without argv[0]).  Output goes to `out`,
+/// diagnostics to `err`.
+pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer, err: *Writer) !ExitCode {
+    var opts: Options = .{};
+    var json = false;
+    var baseline = false;
+    var command: ?Command = null;
+    var positionals: std.ArrayList([]const u8) = .empty;
+    var root_dirs: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "help")) {
+            try out.writeAll(usage);
+            return .ok;
+        } else if (std.mem.eql(u8, a, "--version")) {
+            try out.print("ez-checker {s}\n", .{version});
+            return .ok;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, a, "--baseline")) {
+            baseline = true;
+        } else if (std.mem.eql(u8, a, "--no-strict")) {
+            opts.strict = false;
+        } else if (std.mem.eql(u8, a, "--strict")) {
+            opts.strict = true;
+        } else if (std.mem.eql(u8, a, "--root") or std.mem.startsWith(u8, a, "--root=")) {
+            const val = if (std.mem.indexOfScalar(u8, a, '=')) |eq| a[eq + 1 ..] else blk: {
+                i += 1;
+                if (i >= args.len) return usageError(err, "--root needs a directory", .{});
+                break :blk args[i];
+            };
+            try root_dirs.append(arena, val);
+        } else if (std.mem.eql(u8, a, "--target") or std.mem.startsWith(u8, a, "--target=")) {
+            const val = if (std.mem.indexOfScalar(u8, a, '=')) |eq| a[eq + 1 ..] else blk: {
+                i += 1;
+                if (i >= args.len) return usageError(err, "--target needs a value", .{});
+                break :blk args[i];
+            };
+            opts.target = parseTarget(val) orelse return usageError(err, "unknown --target '{s}'", .{val});
+        } else if (std.mem.eql(u8, a, "--")) {
+            for (args[i + 1 ..]) |rest| try positionals.append(arena, rest);
+            break;
+        } else if (a.len > 1 and a[0] == '-') {
+            return usageError(err, "unknown option '{s}'", .{a});
+        } else if (command == null) {
+            command = std.meta.stringToEnum(Command, a) orelse
+                return usageError(err, "unknown command '{s}'", .{a});
+        } else {
+            try positionals.append(arena, a);
+        }
+    }
+    const cmd = command orelse return usageError(err, "missing command", .{});
+    if (json and baseline) return usageError(err, "--json and --baseline are exclusive", .{});
+    opts.format = if (json) .json else if (baseline) .baseline else .list;
+
+    var program = Program.init(arena, io, opts);
+    // Imports may be read from the working directory, the directories of the
+    // given files (added as they load), and any --root.
+    program.addRoot(".") catch {};
+    for (root_dirs.items) |r| program.addRoot(r) catch
+        return usageError(err, "--root '{s}' is not an accessible directory", .{r});
+    var status: ExitCode = .ok;
+
+    switch (cmd) {
+        .types => {
+            if (positionals.items.len == 0) return usageError(err, "types: no input files", .{});
+            var roots: std.ArrayList(*SourceFile) = .empty;
+            for (positionals.items) |path| {
+                const f = loadFile(arena, io, &program, path, err) orelse {
+                    status = .failure;
+                    continue;
+                };
+                try roots.append(arena, f);
+            }
+            var had_errors = false;
+            const reports = try reportFiles(arena, &program, roots.items, &had_errors);
+            for (reports) |r| for (r.errors) |d| {
+                try err.print("{s}:{d}:{d}: error: {s}\n", .{ r.display, d.pos.line, d.pos.col, d.message });
+            };
+            if (had_errors) status = .failure;
+            try writeTypes(out, opts.format, reports);
+        },
+        .type => {
+            if (positionals.items.len != 1) return usageError(err, "type: expected exactly one <file>:<line>:<col>", .{});
+            const loc = parseLocation(positionals.items[0]) orelse
+                return usageError(err, "type: expected <file>:<line>:<col>, got '{s}'", .{positionals.items[0]});
+            const f = loadFile(arena, io, &program, loc.path, err) orelse return .failure;
+            var had_errors = false;
+            const reports = try reportFiles(arena, &program, &.{f}, &had_errors);
+            const r = reports[0];
+            for (r.errors) |d| try err.print("{s}:{d}:{d}: error: {s}\n", .{ r.display, d.pos.line, d.pos.col, d.message });
+            if (had_errors) status = .failure;
+            const off = r.lines.offset(loc.pos) orelse
+                return usageError(err, "type: {s}:{d}:{d} is outside the file", .{ loc.path, loc.pos.line, loc.pos.col });
+            try writeTypeAt(out, opts.format, f.display, loc.pos, entryAt(r.entries, off));
+        },
+    }
+    return status;
+}
+
+fn usageError(err: *Writer, comptime fmt: []const u8, args: anytype) !ExitCode {
+    try err.print("ez-checker: " ++ fmt ++ "\n\n", args);
+    try err.writeAll(usage);
+    return .usage;
+}
+
+fn loadFile(arena: Allocator, io: std.Io, program: *Program, path: []const u8, err: *Writer) ?*SourceFile {
+    const src = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file_size)) catch |e| {
+        err.print("ez-checker: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+        return null;
+    };
+    const name = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+    program.addRoot(std.fs.path.dirname(name) orelse ".") catch {};
+    return program.addFile(path, name, src) catch null;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const vec = init.minimal.args.vector;
+    const argv = try arena.alloc([]const u8, vec.len);
+    for (vec, argv) |a, *dst| dst.* = std.mem.span(a);
+    var out_buf: [64 * 1024]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var out_w = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
+    var err_w = std.Io.File.stderr().writerStreaming(init.io, &err_buf);
+    const code = try run(arena, init.io, if (argv.len > 0) argv[1..] else argv, &out_w.interface, &err_w.interface);
+    out_w.interface.flush() catch {};
+    err_w.interface.flush() catch {};
+    if (code != .ok) std.process.exit(@intFromEnum(code));
+}

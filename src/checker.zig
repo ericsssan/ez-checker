@@ -167,6 +167,19 @@ pub const ModuleResolver = struct {
         module_spec: []const u8,
     ) ?[]const u8,
 
+    /// Optional: the type of an imported VALUE (function, variable) — what the
+    /// exporting module shows at the export's declaration (see
+    /// `Checker.exportedValueTypeOf`).  Null leaves value imports unresolved
+    /// (`any`), the behavior the conformance oracle is measured with.
+    resolve_value_fn: ?*const fn (
+        ctx: *anyopaque,
+        from_dir: []const u8,
+        module_spec: []const u8,
+        export_name: []const u8,
+        local_store: *TypeStore,
+        gpa: std.mem.Allocator,
+    ) ?TypeId = null,
+
     pub fn resolveExportedType(
         self: ModuleResolver,
         from_dir: []const u8,
@@ -180,6 +193,18 @@ pub const ModuleResolver = struct {
 
     pub fn moduleSource(self: ModuleResolver, from_dir: []const u8, module_spec: []const u8) ?[]const u8 {
         return self.module_source_fn(self.ctx, from_dir, module_spec);
+    }
+
+    pub fn resolveExportedValueType(
+        self: ModuleResolver,
+        from_dir: []const u8,
+        module_spec: []const u8,
+        export_name: []const u8,
+        local_store: *TypeStore,
+        gpa: std.mem.Allocator,
+    ) ?TypeId {
+        const f = self.resolve_value_fn orelse return null;
+        return f(self.ctx, from_dir, module_spec, export_name, local_store, gpa);
     }
 };
 
@@ -1576,6 +1601,48 @@ pub const Checker = struct {
             }
         }
         return null;
+    }
+
+    /// The type of the exported VALUE `name` (`default` included), as this
+    /// module shows it at the declaration: `export var a = 10` → `number`,
+    /// `export const b = 10` → `10`, `export function f` → its signature.
+    /// For a `ModuleResolver.resolve_value_fn` implementation.
+    pub fn exportedValueTypeOf(self: *Checker, name: []const u8) ?TypeId {
+        const real = if (std.mem.eql(u8, name, "default"))
+            (self.defaultExportTypeName() orelse name)
+        else
+            name;
+        // A top-level `var`/`let`/`const` binding: the type at its name node,
+        // which applies the declaration's widening (mutable → base type).
+        if (self.decl_index.valueDecls(real)) |list| {
+            const parents = self.semantic.parent_indices;
+            for (list.items) |decl| {
+                if (self.ast_ref.nodeTag(decl) != .declarator) continue;
+                const id = self.ast_ref.nodeData(decl).lhs;
+                if (id == .none or self.ast_ref.nodeTag(id) != .identifier) continue;
+                if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(id)), real)) continue;
+                // declarator → var/let/const statement → [export] → root.
+                const di = decl.toInt();
+                if (di >= parents.len) continue;
+                var stmt = parents[di];
+                if (stmt >= parents.len) continue;
+                var up = parents[stmt];
+                if (up < self.ast_ref.nodes.len and self.ast_ref.nodeTag(@enumFromInt(up)) == .export_named) {
+                    stmt = up;
+                    up = parents[stmt];
+                }
+                if (up != 0) continue;
+                const t = self.typeOf(id);
+                if (t.eq(tymod.ID_UNKNOWN) or t.eq(tymod.ID_ERROR)) return null;
+                return t;
+            }
+        }
+        // An interface/class/enum/alias name is not a plain value here (class
+        // and enum imports are answered as `typeof X` by the importer itself).
+        if (self.decl_index.primaryDecl(real) != null) return null;
+        const t = self.typeOfNameByAstSearch(real, .none) orelse return null;
+        if (t.eq(tymod.ID_UNKNOWN) or t.eq(tymod.ID_ERROR) or tymod.isAny(&self.store, t)) return null;
+        return t;
     }
 
     pub fn exportedTypeOf(self: *Checker, name: []const u8) ?TypeId {
@@ -3807,10 +3874,14 @@ pub const Checker = struct {
         // The BINDING NAME inside an import declaration: tsc types it as the
         // imported symbol (`import { SomeClass } from './aux'` shows
         // `SomeClass : typeof SomeClass`).  A declaration site, so it precedes
-        // every use-site rule below.  Only type entities are answered — a value
-        // import would need the other module's inferred type and stays a gap.
+        // every use-site rule below.  Type entities are answered here; a value
+        // import needs the other module's inferred type, which only a resolver
+        // with `resolve_value_fn` supplies (otherwise it stays a gap).
         if (self.importBindingRef(node)) |ib| {
             if (self.importBindingDisplayType(node, ib.local, ib.kind)) |t| return t;
+            if (ib.kind == .entity and !self.importDeclIsTypeOnly(node)) {
+                if (self.importedValueType(ib.local)) |t| return t;
+            }
         }
         // A CommonJS file's bare `exports` is its module object; so are
         // `module` (as `{ exports: … }`) and the class's own name in a
@@ -4111,6 +4182,10 @@ pub const Checker = struct {
                     // `import <local> = <A.B.C>;` (internal alias, non-`require`):
                     // neither map above owns this form.
                     if (self.internalAliasValueType(sym, node)) |t| return t;
+                    // A named/default import of a plain VALUE (function,
+                    // variable): with a cross-file resolver wired, the
+                    // exporting module's own inferred type.
+                    if (self.importedValueType(ns_name)) |t| return t;
                 }
             }
             if ((bkind == .namespace_decl or bkind == .class_decl or bkind == .enum_decl) and
@@ -18762,6 +18837,20 @@ pub const Checker = struct {
             return false;
         }
         return false;
+    }
+
+    /// The type of an imported VALUE binding (`import { f } from "./m"` →
+    /// `f`'s inferred type in `./m`), through the resolver's optional
+    /// `resolve_value_fn`.  Null when none is wired, the specifier is not
+    /// relative, or the module doesn't export the name.
+    fn importedValueType(self: *Checker, name: []const u8) ?TypeId {
+        const resolver = self.module_resolver orelse return null;
+        if (self.file_path.len == 0) return null;
+        const entry = self.import_map.get(name) orelse return null;
+        const spec = entry.module_specifier;
+        if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../")) return null;
+        const from_dir = std.fs.path.dirname(self.file_path) orelse ".";
+        return resolver.resolveExportedValueType(from_dir, spec, entry.exported_name, &self.store, self.gpa);
     }
 
     /// Resolve a name that was imported from another file.

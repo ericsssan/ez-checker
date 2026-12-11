@@ -28,6 +28,69 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
+    // CLI: `ez-checker types <file>...` / `ez-checker type <file>:<line>:<col>`.
+    // `zig build` installs it to zig-out/bin/ez-checker.
+    const cli_options = b.addOptions();
+    cli_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = b.option(bool, "strip", "Strip debug info from the CLI binary"),
+    });
+    cli_mod.addImport("es_parser", es_parser_mod);
+    cli_mod.addImport("ez_checker", mod);
+    cli_mod.addOptions("build_options", cli_options);
+    const cli_exe = b.addExecutable(.{ .name = "ez-checker", .root_module = cli_mod });
+    const install_cli = b.addInstallArtifact(cli_exe, .{});
+    b.getInstallStep().dependOn(&install_cli.step);
+    // Just the CLI (no oracle/fuzz/zbc) — what the release workflow builds.
+    b.step("cli", "Build and install only the ez-checker CLI").dependOn(&install_cli.step);
+    const run_cli = b.addRunArtifact(cli_exe);
+    run_cli.step.dependOn(b.getInstallStep());
+    run_cli.addPassthruArgs();
+    b.step("run", "Run the CLI (zig build run -- types file.ts)").dependOn(&run_cli.step);
+
+    // CLI tests: in-process golden tests over tests/cli/ fixtures, plus an
+    // end-to-end run of the installed binary (exit codes, stdout).
+    const cli_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/cli_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_test_mod.addImport("cli", cli_mod);
+    const cli_tests = b.addTest(.{ .root_module = cli_test_mod });
+    const test_cli_step = b.step("test-cli", "Run the CLI tests");
+    test_cli_step.dependOn(&b.addRunArtifact(cli_tests).step);
+    {
+        const e2e_types = b.addRunArtifact(cli_exe);
+        e2e_types.setCwd(b.path("tests/cli/fixtures"));
+        e2e_types.addArgs(&.{ "types", "main.ts" });
+        e2e_types.addCheck(.{ .expect_stdout_match = "greet(\"world\") : string" });
+        e2e_types.expectExitCode(0);
+        test_cli_step.dependOn(&e2e_types.step);
+
+        const e2e_type = b.addRunArtifact(cli_exe);
+        e2e_type.setCwd(b.path("tests/cli/fixtures"));
+        e2e_type.addArgs(&.{ "type", "--json", "main.ts:4:7" });
+        e2e_type.addCheck(.{ .expect_stdout_match = "\"type\":\"User\"" });
+        e2e_type.expectExitCode(0);
+        test_cli_step.dependOn(&e2e_type.step);
+
+        const e2e_usage = b.addRunArtifact(cli_exe);
+        e2e_usage.addArgs(&.{"frobnicate"});
+        e2e_usage.addCheck(.{ .expect_stderr_match = "unknown command 'frobnicate'" });
+        e2e_usage.expectExitCode(2);
+        test_cli_step.dependOn(&e2e_usage.step);
+
+        const e2e_missing = b.addRunArtifact(cli_exe);
+        e2e_missing.addArgs(&.{ "types", "does-not-exist.ts" });
+        e2e_missing.addCheck(.{ .expect_stderr_match = "cannot read does-not-exist.ts" });
+        e2e_missing.expectExitCode(1);
+        test_cli_step.dependOn(&e2e_missing.step);
+    }
+    test_step.dependOn(test_cli_step);
+
     const debug_mod = b.createModule(.{
         .root_source_file = b.path("src/debug_test.zig"),
         .target = target,
