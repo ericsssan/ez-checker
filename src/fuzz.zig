@@ -59,6 +59,35 @@ pub const seeds: []const []const u8 = &.{
     "class {}",
     "=> =>",
     "<></>",
+    // Long left-leaning chains, which used to overflow the checker's stack.
+    binder_binary_expression_stress,
+};
+
+/// The body shared by the TypeScript corpus's
+/// `binderBinaryExpressionStress.ts` and `binderBinaryExpressionStressJs.ts`:
+/// a 1,500-term numeric `+` chain and a 4,954-term string concatenation.
+const binder_binary_expression_stress: []const u8 = blk: {
+    @setEvalBranchQuota(10_000_000);
+    const caps_head = ";\n\nvar caps = \n";
+    const caps_term = "'' +\n";
+    const caps_tail = "'';\n";
+    const caps_terms = 4953;
+    var len: usize = 1; // "0"
+    for (1..1500) |i| len += std.fmt.count(" + {d}", .{i});
+    len += caps_head.len + caps_terms * caps_term.len + caps_tail.len;
+    var buf: [len]u8 = undefined;
+    buf[0] = '0';
+    var w: usize = 1;
+    for (1..1500) |i| w += (std.fmt.bufPrint(buf[w..], " + {d}", .{i}) catch unreachable).len;
+    @memcpy(buf[w..][0..caps_head.len], caps_head);
+    w += caps_head.len;
+    for (0..caps_terms) |_| {
+        @memcpy(buf[w..][0..caps_term.len], caps_term);
+        w += caps_term.len;
+    }
+    @memcpy(buf[w..][0..caps_tail.len], caps_tail);
+    const final = buf;
+    break :blk &final;
 };
 
 // ── Core ───────────────────────────────────────────────────────────────
@@ -78,13 +107,28 @@ pub fn checkBytes(gpa: std.mem.Allocator, src: []const u8) !void {
     });
     defer sem.deinit(gpa);
 
-    var checker = try Checker.init(gpa, &ast_result, &sem, .{});
-    defer checker.deinit();
-
     // Drive type inference over every node so all code paths are exercised.
-    var i: u32 = 1;
-    while (i < ast_result.nodes.len) : (i += 1) {
-        _ = checker.typeOf(@enumFromInt(i));
+    // Twice, on fresh checkers: in node order, then in reverse.  A node's
+    // operands usually have lower indices than the node, so the forward sweep
+    // mostly types bottom-up; the reverse sweep queries outer expressions
+    // first and makes them recurse into uncached operands, the way a lint
+    // rule asking about one expression does.
+    {
+        var checker = try Checker.init(gpa, &ast_result, &sem, .{});
+        defer checker.deinit();
+        var i: u32 = 1;
+        while (i < ast_result.nodes.len) : (i += 1) {
+            _ = checker.typeOf(@enumFromInt(i));
+        }
+    }
+    {
+        var checker = try Checker.init(gpa, &ast_result, &sem, .{});
+        defer checker.deinit();
+        var i: u32 = @intCast(ast_result.nodes.len);
+        while (i > 1) {
+            i -= 1;
+            _ = checker.typeOf(@enumFromInt(i));
+        }
     }
 }
 
