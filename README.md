@@ -38,9 +38,9 @@ Optional. Implement `ModuleResolver` and set `Checker.module_resolver` to resolv
 
 Measured against the TypeScript compiler itself: for every expression in the [microsoft/TypeScript](https://github.com/microsoft/TypeScript) test corpus, ez-checker infers a type and compares it against the `.types` baseline the compiler emits for that same expression.
 
-The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744d6`), pinned with its sha256 in `oracle/baseline.lock`. The metric is a **normalised exact match (unions sorted)**: type strings must be equal after sorting union members on both sides, because ez-checker does not reproduce the compiler's union order. Every baseline expression stays in the denominator, including those ez-checker has no node or no type for.
+The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744d6`), pinned with its sha256 in `oracle/baseline.lock`. The metric is a **normalised exact match (unions and intersections sorted)**: type strings must be equal after sorting union and intersection members on both sides (top-level, `(A | B)[]` and `Name<A | B>`; nested ones are compared as printed), because ez-checker does not reproduce the compiler's member order. Every baseline expression stays in the denominator, including those ez-checker has no node or no type for.
 
-| Metric (normalised: unions sorted) | Reference | Correct | Total | Rate |
+| Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
 | All expression types | **tsgo v7.0.2** | 508,067 | 593,681 | **85.6%** |
 | Primitive types (sub-metric) | **tsgo v7.0.2** | 306,414 | 334,917 | **91.5%** |

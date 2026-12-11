@@ -6,6 +6,9 @@ on:
   pull_request:
 
 # Newer pushes to the same ref supersede in-flight runs.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -18,7 +21,7 @@ jobs:
       # The oracle's reference is TypeScript 7 (tsgo), fetched below; the tsc 6
       # corpus submodule is not needed by any gated step.
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 1
 
@@ -33,7 +36,7 @@ jobs:
       # under a dev pin, and CI that lags cannot see the breakage (the `zbc`
       # step below stopped compiling for exactly that reason).
       - name: Install Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0-dev.1970+67f39b551
 

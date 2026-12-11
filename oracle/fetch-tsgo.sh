@@ -11,8 +11,7 @@
 #                           {compiler,conformance}/*.types are the reference
 #   reference_cases_commit  the tsc/_submodules/TypeScript gitlink at that commit:
 #                           the tests/cases sources (read for // @option lines)
-#   reference_sha256        sha256 over the sorted `<sha256>  <suite>/<file>`
-#                           lines of the reference .types files
+#   reference_sha256        see "reference_sha256 recipe" in oracle/README.md
 #
 # Only the needed paths are downloaded (sparse, blobless, depth 1): ~120 MB.
 set -eu
@@ -39,14 +38,16 @@ base=tsc/testdata/baselines/reference/submodule
 sparse_fetch() {
   dir=$1 rev=$2
   shift 2
-  if [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$rev" ]; then
+  # Reuse an existing checkout only at the right commit with no local edits.
+  if [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$rev" ] &&
+    git -C "$dir" diff --quiet 2>/dev/null; then
     return 0
   fi
   rm -rf "$dir"
   git init -q "$dir"
   git -C "$dir" remote add origin "$url"
   git -C "$dir" sparse-checkout set --no-cone "$@"
-  git -C "$dir" fetch -q --depth 1 --filter=blob:none origin "$rev"
+  git -C "$dir" fetch -q --depth 1 --filter=blob:none origin -- "$rev"
   git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
 }
 
@@ -63,7 +64,7 @@ fi
 sparse_fetch tsgo/cases "$cases" /tests/cases/compiler/ /tests/cases/conformance/
 
 got=$(cd "tsgo/baselines/$base" &&
-  find compiler conformance -name '*.types' | LC_ALL=C sort | tr '\n' '\0' |
+  find compiler conformance -maxdepth 1 -type f -name '*.types' | LC_ALL=C sort | tr '\n' '\0' |
   xargs -0 shasum -a 256 | shasum -a 256 | cut -d' ' -f1)
 
 [ "$print" = 1 ] && echo "$got"
@@ -71,4 +72,4 @@ if [ "$verify" = 1 ] && [ "$got" != "$want" ]; then
   echo "error: tsgo reference hashes to $got, oracle/baseline.lock pins $want" >&2
   exit 1
 fi
-echo "tsgo reference ready: $commit ($(cd "tsgo/baselines/$base" && find compiler conformance -name '*.types' | wc -l | tr -d ' ') .types)"
+echo "tsgo reference ready: $commit ($(cd "tsgo/baselines/$base" && find compiler conformance -maxdepth 1 -type f -name '*.types' | wc -l | tr -d ' ') .types)"
