@@ -498,4 +498,10 @@ test "output: C1 controls and bidi overrides are escaped in text" {
     try testing.expect(std.mem.indexOf(u8, text.out, "\u{202e}") == null);
     try testing.expect(std.mem.indexOf(u8, text.out, "\u{0085}") == null);
     try testing.expect(std.mem.indexOf(u8, text.out, "\\u{202e}") != null);
+    // An invalid lead byte must not swallow an ESC after it.
+    const bad = [_]File{.{ .name = "/p/d.ts", .source = "const s = \"\xe2\x1b[31m\x9b\";\n" }};
+    var t2 = try render(&bad, &.{0}, .baseline);
+    defer t2.deinit();
+    try testing.expect(std.mem.indexOfScalar(u8, t2.out, 0x1b) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, t2.out, 0x9b) == null);
 }
