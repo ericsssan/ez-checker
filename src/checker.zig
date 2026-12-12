@@ -33150,7 +33150,7 @@ fn deepInterfaceChainSource(a: std.mem.Allocator, n: usize, via_alias: bool) ![]
         }
     }
     try src.print(a, "declare const v: I{d}; var r = v.x;\nr;\n", .{n});
-    return src.items;
+    return src.toOwnedSlice(a);
 }
 
 test "deep chains: a 10k-deep interface extends chain does not overflow" {
