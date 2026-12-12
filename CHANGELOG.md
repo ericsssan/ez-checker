@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/) (0.x: minor versions may break).
+
+## [0.2.0] - 2026-12-13
+
+### Added
+
+- `ez-checker` command-line tool: `ez-checker types <file>...` prints every expression's type (`--baseline` for tsc's `.types` layout), `ez-checker type <file>:<line>:<col>` prints the innermost expression at a position (`--json` too); `--target` and `--no-strict` options; release binaries. ([#54](https://github.com/ericsssan/ez-checker/pull/54))
+- CLI input limits: `--max-file-size` and `--max-total-size` budgets, refusal of binary files, and a report for imports whose letter case differs from the file on disk. Release archives are checksummed in the build job and verified before publishing. ([#61](https://github.com/ericsssan/ez-checker/pull/61))
+
+### Changed
+
+- Module objects render as `typeof import("<spec>")` instead of `any` (CommonJS `exports`, `module.exports = class …`, `require("./m")` in JS, `export * as ns from "./m"`). ([#42](https://github.com/ericsssan/ez-checker/pull/42))
+- The conformance oracle uses TypeScript 7 (tsgo, pinned at v7.0.2) as its reference; ratchet floors are set from the tsgo run. ([#55](https://github.com/ericsssan/ez-checker/pull/55))
+- Long left-leaning expression chains are typed bottom-up, and other recursion is bounded by a stack budget (`CheckerOpts.max_stack_bytes`, default 4 MiB), so files with thousands of chained links no longer crash with SIGSEGV. ([#44](https://github.com/ericsssan/ez-checker/pull/44))
+- Default `--max-total-size` lowered to 8 MiB; documented memory use is up to about 200x the input size. ([#69](https://github.com/ericsssan/ez-checker/pull/69))
+
+### Fixed
+
+- `narrowLogicalSpine` memoizes only when the whole query had no stack-budget trip. ([#59](https://github.com/ericsssan/ez-checker/pull/59))
+- Exponential memory on `class Cn extends Cn-1` chains, and a `type_pos_depth` overflow. ([#64](https://github.com/ericsssan/ez-checker/pull/64))
+- Use-after-free of `typeof X` names for value-position uses of classes, namespaces and imports. ([#66](https://github.com/ericsssan/ez-checker/pull/66))
+- Quadratic time on member-path guard chains (`o.a && o.a && …`) and on very long source lines in `ez-checker types`. ([#68](https://github.com/ericsssan/ez-checker/pull/68))
+- CLI imports of a FIFO, device or unreadable file are reported and exit 1 instead of becoming `any`; the source is opened once (no stat-then-open race) with `O_NONBLOCK`/`O_NOCTTY`; a directory matching an import candidate is skipped. ([#69](https://github.com/ericsssan/ez-checker/pull/69))
+
+### Security
+
+- Use-after-free on crafted input: cached `typeof X` types could point at freed names (see Fixed). ([#66](https://github.com/ericsssan/ez-checker/pull/66))
+- Denial of service on crafted input: stack overflow on long expression chains, exponential memory on `extends` chains, quadratic time on member-path guard chains (see Changed and Fixed). ([#44](https://github.com/ericsssan/ez-checker/pull/44), [#64](https://github.com/ericsssan/ez-checker/pull/64), [#68](https://github.com/ericsssan/ez-checker/pull/68))
+- CLI input is bounded by per-file and total size budgets, binary files are refused, and release checksums are verified before publishing (see Added). ([#61](https://github.com/ericsssan/ez-checker/pull/61))
+- CLI imports of a FIFO or device are reported instead of read, and the stat-then-open race is gone (see Fixed). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
+- CLI output escapes more invisible and bidirectional format characters (U+200B–U+200F, U+2028/U+2029, U+FEFF and others). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
+
+[0.2.0]: https://github.com/ericsssan/ez-checker/compare/v0.1.1...v0.2.0
