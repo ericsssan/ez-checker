@@ -954,7 +954,7 @@ const DeclIndex = struct {
 
 pub const Checker = struct {
     const NarrowSpineKey = struct { node: u32, sym: u32, ty: u32 };
-    const MemberSpineKey = struct { node: u32, ty: u32 };
+    const MemberSpineKey = struct { node: u32, ty: u32, path: u64 };
     const MemberSpineEntry = struct { target: NodeIndex, pair: [2]TypeId };
     gpa: std.mem.Allocator,
     ast_ref: *const Ast,
@@ -6634,6 +6634,49 @@ pub const Checker = struct {
         }
     }
 
+    /// Like `accessPathsEqual`, but also requires every link to have the same
+    /// node tag (`o.x?.y` ≢ `o.x.y`).  applyMemberNarrowing branches on the
+    /// target's tag, so memoized results are only reusable for an exact match.
+    fn accessPathsIdentical(self: *Checker, a: NodeIndex, b: NodeIndex) bool {
+        if (!self.accessPathsEqual(a, b)) return false;
+        var na = a;
+        var nb = b;
+        while (true) {
+            while (self.ast_ref.nodeTag(na) == .grouping_expr) na = self.ast_ref.nodeData(na).lhs;
+            while (self.ast_ref.nodeTag(nb) == .grouping_expr) nb = self.ast_ref.nodeData(nb).lhs;
+            const ta = self.ast_ref.nodeTag(na);
+            if (ta != self.ast_ref.nodeTag(nb)) return false;
+            if (ta != .member_expr and ta != .optional_member_expr) return true;
+            na = self.ast_ref.nodeData(na).lhs;
+            nb = self.ast_ref.nodeData(nb).lhs;
+        }
+    }
+
+    /// Hash of an access path consistent with `accessPathsIdentical`: link
+    /// tags, property names and the root symbol.  Keys `member_spine_memo`
+    /// so different paths at the same guard node get separate slots.
+    fn accessPathHash(self: *Checker, path: NodeIndex) u64 {
+        var h = std.hash.Wyhash.init(0);
+        var n = path;
+        while (true) {
+            while (self.ast_ref.nodeTag(n) == .grouping_expr) n = self.ast_ref.nodeData(n).lhs;
+            const t = self.ast_ref.nodeTag(n);
+            h.update(std.mem.asBytes(&@intFromEnum(t)));
+            if (t == .identifier) {
+                if (self.symbolForIdentRef(n)) |sym| h.update(std.mem.asBytes(&sym.toInt()));
+                break;
+            }
+            if (t != .member_expr and t != .optional_member_expr) break;
+            const d = self.ast_ref.nodeData(n);
+            if (d.rhs == .none) break;
+            const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.rhs));
+            h.update(name);
+            h.update(".");
+            n = d.lhs;
+        }
+        return h.final();
+    }
+
     /// Flow-narrow a member-access use (`foo.a`) by walking enclosing
     /// guards (`if (foo.a)`, `foo.a && …`, `foo.a !== undefined`) and
     /// matching the guarded path structurally.  Mirrors `narrowAtUse` but
@@ -6827,11 +6870,12 @@ pub const Checker = struct {
         defer spine.deinit(self.gpa);
         var cur = top;
         var below: ?[2]TypeId = null;
+        const path_hash = self.accessPathHash(target);
         while (true) {
             const tag = self.ast_ref.nodeTag(cur);
             if (tag != .logical_and and tag != .logical_or) break;
-            if (self.member_spine_memo.get(.{ .node = cur.toInt(), .ty = ty.toInt() })) |e| {
-                if (self.accessPathsEqual(e.target, target)) {
+            if (self.member_spine_memo.get(.{ .node = cur.toInt(), .ty = ty.toInt(), .path = path_hash })) |e| {
+                if (self.accessPathsIdentical(e.target, target)) {
                     below = e.pair;
                     break;
                 }
@@ -6860,7 +6904,7 @@ pub const Checker = struct {
                 pair[1] = self.applyMemberNarrowing(rhs, target, pair[1], true);
             }
             if (memoizable and !self.queryTripped()) {
-                self.member_spine_memo.put(self.gpa, .{ .node = link.toInt(), .ty = ty.toInt() }, .{ .target = target, .pair = pair }) catch {};
+                self.member_spine_memo.put(self.gpa, .{ .node = link.toInt(), .ty = ty.toInt(), .path = path_hash }, .{ .target = target, .pair = pair }) catch {};
             }
         }
         return if (neg) pair[1] else pair[0];
@@ -33002,6 +33046,34 @@ test "deep chains: a 20k-link member-path guard chain checks in linear time (#53
     try expectDeepChainTypesLikeShortN(20_000, head, " && o.a", "", "", "; x;");
     try expectDeepChainTypesLikeShortN(20_000, "declare var o: { a?: string | undefined }; if (o.a", " && o.a", ") { var r = o.a; r; }", "", "");
     try expectDeepChainTypesLikeShortN(20_000, "declare var o: { a?: string | undefined }; if (!o.a", " || !o.a", ") {} else { var r = o.a; r; }", "", "");
+    const elapsed = start.untilNow(io, .awake);
+    if (@import("builtin").mode != .debug) try std.testing.expect(elapsed.nanoseconds < 30 * std.time.ns_per_s);
+}
+
+test "deep chains: member-path guard memo keeps optional and plain reads apart (#53)" {
+    // A falsy `o.x?.y` guard must not narrow the plain re-read `o.x.y`, even
+    // when the optional read filled `member_spine_memo` first (or second).
+    const gpa = std.testing.allocator;
+    const head = "declare var o: { x?: { y: boolean | undefined } }; if (o.x?.y";
+    const tails = [_][]const u8{
+        ") {} else { var r2 = o.x?.y; var r1 = o.x.y; r1; }",
+        ") {} else { var r1 = o.x.y; var r2 = o.x?.y; r2; r1; }",
+    };
+    for (tails) |tail| {
+        const src = try deepSource(gpa, head, " || o.x?.y", 80, tail, "", "");
+        defer gpa.free(src);
+        const deep = try deepCheck(gpa, src, .{});
+        defer gpa.free(deep.display);
+        try std.testing.expectEqualStrings("boolean | undefined", deep.display);
+    }
+}
+
+test "deep chains: an alternating member-path guard chain checks in linear time (#53)" {
+    // `o.a && o.b && o.a && …`: two paths share every guard node, so the
+    // memo key includes the path or they evict each other (O(n²)).
+    const io = std.testing.io;
+    const start = std.Io.Timestamp.now(io, .awake);
+    try expectDeepChainTypesLikeShortN(10_000, "declare var o: { a?: string; b?: number }; if (o.a", " && o.b && o.a", ") { var r = o.a; var s = o.b; s; r; }", "", "");
     const elapsed = start.untilNow(io, .awake);
     if (@import("builtin").mode != .debug) try std.testing.expect(elapsed.nanoseconds < 30 * std.time.ns_per_s);
 }
