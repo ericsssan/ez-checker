@@ -33105,9 +33105,19 @@ test "value-position class/namespace names do not leak their `typeof X` display 
     try std.testing.expectEqual(@as(u32, 5), seen);
 }
 
-test "Checker: namedTupleDisplay frees or pools its name under every OOM point (#51)" {
+fn allBytes55(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c != 0x55) return false;
+    return true;
+}
+
+/// Drives namedTupleDisplay / templateLiteralTypeDisplay through every OOM
+/// point. string_pool is shrunk to its length and resize failures are induced
+/// so the pool append really fails; store.gpa fails too. DebugAllocator
+/// poisons freed memory with 0x55, so a stored name that is all 0x55 is a
+/// use-after-free of a freed display name.
+fn expectDisplayOomClean(comptime src: []const u8, comptime tag: ast.Node.Tag, comptime expected: []const u8) !void {
     const allocator = std.testing.allocator;
-    const src = "type T = [a: number, b?: string];";
     var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
     defer lex_result.deinit(allocator);
     var tokens = lex_result.tokens;
@@ -33116,26 +33126,43 @@ test "Checker: namedTupleDisplay frees or pools its name under every OOM point (
     var sem = try parser.semantic.SemanticAnalyzer.analyze(allocator, &ast_result);
     defer sem.deinit(allocator);
 
-    // Checker.init itself is not OOM-clean; fail only inside namedTupleDisplay.
+    // Checker.init itself is not OOM-clean; fail only inside the display fn.
     var checker = try Checker.init(allocator, &ast_result, &sem, .{});
     defer checker.deinit();
 
-    const tup = firstNodeOfTag(&ast_result, .ts_tuple_type) orelse return error.NoTuple;
-    const data = ast_result.nodeData(tup);
-    const elems = checker.directRange(data.lhs, data.rhs) orelse return error.NoElems;
+    const node = firstNodeOfTag(&ast_result, tag) orelse return error.NoNode;
 
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        checker.string_pool.shrinkAndFree(allocator, checker.string_pool.items.len);
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
         checker.gpa = failing.allocator();
-        const r = checker.namedTupleDisplay(elems);
+        checker.store.gpa = failing.allocator();
+        const r = switch (tag) {
+            .ts_tuple_type => blk: {
+                const data = ast_result.nodeData(node);
+                const elems = checker.directRange(data.lhs, data.rhs) orelse return error.NoElems;
+                break :blk checker.namedTupleDisplay(elems);
+            },
+            .ts_template_literal_type => checker.templateLiteralTypeDisplay(node),
+            else => @compileError("unsupported tag"),
+        };
         checker.gpa = allocator;
+        checker.store.gpa = allocator;
+        if (r) |id| try std.testing.expect(!allBytes55(checker.store.get(id).name));
+        for (checker.store.types.items) |t| try std.testing.expect(!allBytes55(t.name));
         if (!failing.has_induced_failure) {
             const id = r orelse return error.NoResult;
-            try std.testing.expectEqualStrings("[a: number, b?: string]", checker.store.get(id).name);
+            try std.testing.expectEqualStrings(expected, checker.store.get(id).name);
             break;
         }
     }
-    // Every pooled name must still be readable (no use-after-free).
-    for (checker.string_pool.items) |s| try std.testing.expect(s.len == 0 or s[0] != 0xaa);
+}
+
+test "Checker: namedTupleDisplay frees or pools its name under every OOM point (#51)" {
+    try expectDisplayOomClean("type T = [a: number, b?: string];", .ts_tuple_type, "[a: number, b?: string]");
+}
+
+test "Checker: templateLiteralTypeDisplay frees or pools its name under every OOM point (#51)" {
+    try expectDisplayOomClean("type T = `x${string}y`;", .ts_template_literal_type, "`x${string}y`");
 }
