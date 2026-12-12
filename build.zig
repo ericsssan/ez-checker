@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addImport("es_parser", es_parser_mod);
     // `zig build test -Dtest-filter=<substr>` runs only matching unit tests.
-    const test_filters = b.option([]const []const u8, "test-filter", "Run only unit tests whose names contain this") orelse &.{};
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only unit tests whose names contain this (filters only the unit-test binary; other test steps run unfiltered)") orelse &.{};
     const unit_tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");
