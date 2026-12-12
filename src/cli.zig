@@ -495,53 +495,54 @@ fn tokenSpan(a: *const Ast, tok: u32) Span {
 /// Leftmost source offset of `node` (binary/call/member nodes anchor on the
 /// operator token, so recurse into the left operand).  Same rules as the
 /// oracle's anchoring, so `types` output lines up with tsc's baselines.
-fn leftmostStart(a: *const Ast, node: NodeIndex) u32 {
-    if (node == .none) return std.math.maxInt(u32);
-    const mtok = a.nodeMainToken(node);
-    switch (a.nodeTag(node)) {
-        .jsx_element, .jsx_self_closing, .jsx_fragment => {
-            if (mtok > 0) return a.tokenStart(mtok - 1);
-        },
-        else => {},
-    }
-    const own = a.tokenStart(mtok);
-    const recurse = switch (a.nodeTag(node)) {
-        .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-        .equal, .not_equal, .strict_equal, .strict_not_equal,
-        .less_than, .greater_than, .less_equal, .greater_equal,
-        .instanceof_expr, .in_expr,
-        .bitwise_and, .bitwise_or, .bitwise_xor,
-        .shift_left, .shift_right, .unsigned_shift_right,
-        .logical_and, .logical_or, .nullish_coalesce,
-        .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
-        .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
-        .shl_assign, .shr_assign, .ushr_assign,
-        .logical_and_assign, .logical_or_assign, .nullish_assign,
-        .call_expr, .optional_call_expr, .new_expr,
-        .member_expr, .computed_member_expr,
-        .optional_member_expr, .optional_computed_member_expr,
-        .conditional, .tagged_template,
-        .postfix_inc, .postfix_dec,
-        .ts_non_null_expr, .ts_as_expr, .ts_satisfies_expr,
-        .ts_instantiation_expr,
-        => true,
-        else => false,
-    };
-    var start = own;
-    if (recurse) {
-        const child = a.nodeData(node).lhs;
-        if (child != .none and child.toInt() < node.toInt()) {
-            start = @min(start, leftmostStart(a, child));
+fn leftmostStart(a: *const Ast, start_node: NodeIndex) u32 {
+    // A loop down the leftmost operand, not recursion: a left-leaning chain
+    // (`o.a && o.a && …`, #53) can be arbitrarily deep.
+    var node = start_node;
+    var start: u32 = std.math.maxInt(u32);
+    while (node != .none) {
+        const mtok = a.nodeMainToken(node);
+        switch (a.nodeTag(node)) {
+            .jsx_element, .jsx_self_closing, .jsx_fragment => {
+                if (mtok > 0) return @min(start, a.tokenStart(mtok - 1));
+            },
+            else => {},
         }
-    }
-    if (a.nodeTag(node) == .sequence_expr and a.tokens.items(.tag)[mtok] == .comma) {
-        const range_start = @intFromEnum(a.nodeData(node).lhs);
-        if (range_start < a.extra_data.len) {
-            const first: NodeIndex = @enumFromInt(a.extra_data[range_start]);
-            if (first != .none and first.toInt() < node.toInt()) {
-                start = @min(start, leftmostStart(a, first));
+        start = @min(start, a.tokenStart(mtok));
+        const recurse = switch (a.nodeTag(node)) {
+            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
+            .equal, .not_equal, .strict_equal, .strict_not_equal,
+            .less_than, .greater_than, .less_equal, .greater_equal,
+            .instanceof_expr, .in_expr,
+            .bitwise_and, .bitwise_or, .bitwise_xor,
+            .shift_left, .shift_right, .unsigned_shift_right,
+            .logical_and, .logical_or, .nullish_coalesce,
+            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
+            .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
+            .shl_assign, .shr_assign, .ushr_assign,
+            .logical_and_assign, .logical_or_assign, .nullish_assign,
+            .call_expr, .optional_call_expr, .new_expr,
+            .member_expr, .computed_member_expr,
+            .optional_member_expr, .optional_computed_member_expr,
+            .conditional, .tagged_template,
+            .postfix_inc, .postfix_dec,
+            .ts_non_null_expr, .ts_as_expr, .ts_satisfies_expr,
+            .ts_instantiation_expr,
+            => true,
+            else => false,
+        };
+        var next: NodeIndex = .none;
+        if (recurse) {
+            const child = a.nodeData(node).lhs;
+            if (child != .none and child.toInt() < node.toInt()) next = child;
+        } else if (a.nodeTag(node) == .sequence_expr and a.tokens.items(.tag)[mtok] == .comma) {
+            const range_start = @intFromEnum(a.nodeData(node).lhs);
+            if (range_start < a.extra_data.len) {
+                const first: NodeIndex = @enumFromInt(a.extra_data[range_start]);
+                if (first != .none and first.toInt() < node.toInt()) next = first;
             }
         }
+        node = next;
     }
     return start;
 }
@@ -600,12 +601,26 @@ pub const Entry = struct {
 pub const LineIndex = struct {
     source: []const u8,
     starts: []const u32,
+    /// Per line: no multi-byte UTF-8 in it, so a column is a byte offset.
+    /// Lets `pos` skip its per-call scan, which is O(line length) and made
+    /// a long one-line expression quadratic to report (#53).
+    ascii: []const bool,
 
     pub fn init(arena: Allocator, source: []const u8) !LineIndex {
         var starts: std.ArrayList(u32) = .empty;
+        var ascii: std.ArrayList(bool) = .empty;
         try starts.append(arena, 0);
-        for (source, 0..) |c, i| if (c == '\n') try starts.append(arena, @intCast(i + 1));
-        return .{ .source = source, .starts = try starts.toOwnedSlice(arena) };
+        var line_ascii = true;
+        for (source, 0..) |c, i| {
+            if (c >= 0x80) line_ascii = false;
+            if (c == '\n') {
+                try starts.append(arena, @intCast(i + 1));
+                try ascii.append(arena, line_ascii);
+                line_ascii = true;
+            }
+        }
+        try ascii.append(arena, line_ascii);
+        return .{ .source = source, .starts = try starts.toOwnedSlice(arena), .ascii = try ascii.toOwnedSlice(arena) };
     }
 
     /// 0-based line index containing byte `offset`.
@@ -622,6 +637,10 @@ pub const LineIndex = struct {
     /// 1-based line and column; columns count code points, not bytes.
     pub fn pos(self: LineIndex, off: u32) Pos {
         const li = self.lineIdx(off);
+        if (self.ascii[li]) {
+            const end: u32 = @intCast(@min(off, self.source.len));
+            return .{ .line = @intCast(li + 1), .col = end - self.starts[li] + 1 };
+        }
         var col: u32 = 1;
         for (self.source[self.starts[li]..@min(off, self.source.len)]) |c| {
             if (c & 0xC0 != 0x80) col += 1;
