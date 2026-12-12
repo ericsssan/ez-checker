@@ -1340,7 +1340,7 @@ pub const Checker = struct {
     /// When > 0, resolveTypeRef returns type_param TypeIds for in-scope type parameters
     /// instead of resolving to their constraints.  Set during resolveFunctionType so
     /// ts_function_type params and return types display as `T` rather than `any`.
-    type_pos_depth: u8 = 0,
+    type_pos_depth: u32 = 0,
 
     /// Compiler options that affect type inference.
     checker_opts: CheckerOpts = .{},
@@ -19576,9 +19576,9 @@ pub const Checker = struct {
         }
     }
 
-    /// Recursively flatten all inherited props from a named type's
-    /// extends/super chain into `props`.  Caps at depth 6 and deduplicates
-    /// parent names (diamond inheritance safe).
+    /// Append the props of a named parent type (already flattened through its
+    /// own extends/super chain when it was built) into `props`.  Skips parent
+    /// names already visited in `seen`.
     fn flattenInheritedProps(
         self: *Checker,
         parent_name: []const u8,
@@ -19611,42 +19611,11 @@ pub const Checker = struct {
         for (self.store.propsOf(pt.object_props)) |p| {
             props.append(self.gpa, p) catch {};
         }
-        // Recurse into the parent's own extends/super chain.
-        const decl = self.decl_index.primaryDecl(parent_name) orelse return;
-        switch (self.ast_ref.nodeTag(decl)) {
-            .ts_interface_decl => {
-                const d = self.ast_ref.nodeData(decl);
-                const id2 = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(d.lhs));
-                if (id2.extends_end <= id2.extends_start) return;
-                for (self.ast_ref.extra_data[id2.extends_start..id2.extends_end]) |raw| {
-                    var en: NodeIndex = @enumFromInt(raw);
-                    while (true) {
-                        const tt = self.ast_ref.nodeTag(en);
-                        if (tt == .grouping_expr or tt == .ts_instantiation_expr) {
-                            en = self.ast_ref.nodeData(en).lhs; continue;
-                        }
-                        break;
-                    }
-                    if (self.ast_ref.nodeTag(en) != .ts_type_reference and
-                        self.ast_ref.nodeTag(en) != .identifier) continue;
-                    const gname = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(en));
-                    self.flattenInheritedProps(gname, depth + 1, seen, seen_n, props);
-                }
-            },
-            .class_decl => {
-                const d = self.ast_ref.nodeData(decl);
-                const cd2 = self.ast_ref.extraData(ast.ClassData, @intFromEnum(d.lhs));
-                if (cd2.super_class == .none) return;
-                var sc = cd2.super_class;
-                while (self.ast_ref.nodeTag(sc) == .grouping_expr or
-                       self.ast_ref.nodeTag(sc) == .ts_instantiation_expr)
-                    sc = self.ast_ref.nodeData(sc).lhs;
-                if (self.ast_ref.nodeTag(sc) != .identifier) return;
-                const gname = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(sc));
-                self.flattenInheritedProps(gname, depth + 1, seen, seen_n, props);
-            },
-            else => {},
-        }
+        // No recursion into the parent's own extends/super chain: the parent's
+        // built object type (buildClassInstanceType / buildInterfaceType) already
+        // flattened it.  Recursing appended every ancestor's props again on top,
+        // so a class chain C1 <- C2 <- ... <- Cn doubled its prop list per level
+        // (#56: 2^n props, 4 GB at 28 classes).
     }
 
     /// Build an object_t from an interface declaration's body.  Each
@@ -33108,4 +33077,53 @@ test "deep chains: a member-path guard narrows past the budget" {
     const deep = try deepCheck(gpa, src, .{});
     defer gpa.free(deep.display);
     try std.testing.expectEqualStrings("string", deep.display);
+}
+
+test "class chain: a 40-class extends chain builds linear-size instance types (#56)" {
+    // `class C1 {…} class C2 extends C1 {…} … class C40 extends C39 {…}`: each
+    // class's instance type inherits its parent's already-flattened props
+    // once.  Re-flattening the ancestors on top doubled the prop list per
+    // level (2^40 props here).
+    const n = 40;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    try src.appendSlice(a, "class C1 { x = 1; m() { return this; } }\n");
+    for (2..n + 1) |i| {
+        try src.print(a, "class C{d} extends C{d} {{ y{d} = {d}; m{d}() {{ return this.x; }} }}\n", .{ i, i - 1, i, i, i });
+    }
+    try src.print(a, "var v = new C{d}(); var r = v.y2;\nr;\n", .{n});
+    var lex_result = try parser.Lexer.tokenize(a, src.items);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(a, src.items, tokens.slice(), .ts, true);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(a, &ast_result, .{ .is_module = true, .build_parents = true });
+    _ = &lex_result;
+    var checker = try Checker.init(a, &ast_result, &sem, .{});
+    defer checker.deinit();
+    // Source order: querying C40 first nests one class build per level, and
+    // past `building_classes`' 32 slots the deepest bases degrade to a bare
+    // ref (a separate, pre-existing limit).
+    for (1..ast_result.nodes.len) |i| _ = checker.typeOf(@enumFromInt(@as(u32, @intCast(i))));
+    // C1 has 2 props and every subclass adds 2: exactly 80, never 2^n.
+    const c40 = checker.resolveDeclaredType("C40") orelse return error.TestUnexpectedResult;
+    const t = checker.store.get(c40);
+    try std.testing.expectEqual(tymod.TypeKind.object_t, t.kind);
+    try std.testing.expectEqual(@as(usize, 2 * n), checker.store.propsOf(t.object_props).len);
+    // The whole store stays small: linear in the number of classes.
+    try std.testing.expect(checker.store.object_prop_pool.items.len < 100 * n);
+}
+
+test "nested arrows: 300 nested arrow functions do not overflow the type-position depth (#52)" {
+    const gpa = std.testing.allocator;
+    const val_src = try deepSource(gpa, "var x = ", "() => ", 300, "1", "", "; x;");
+    defer gpa.free(val_src);
+    const val = try deepCheck(gpa, val_src, .{});
+    defer gpa.free(val.display);
+    try std.testing.expect(std.mem.startsWith(u8, val.display, "() => () => "));
+    const ty_src = try deepSource(gpa, "type T = ", "() => ", 300, "number", "", "; declare var x: T; x;");
+    defer gpa.free(ty_src);
+    const ty = try deepCheck(gpa, ty_src, .{});
+    defer gpa.free(ty.display);
+    try std.testing.expect(ty.display.len > 0);
 }
