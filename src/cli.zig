@@ -11,6 +11,7 @@
 //! Exit status: 0 on success, 1 when a file cannot be read or has syntax
 //! errors (types are still printed for what parsed), 2 on a usage error.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const ez = @import("ez_checker");
 const parser = @import("es_parser");
@@ -45,7 +46,8 @@ const usage =
     \\                     Largest file read, given or imported (default: 8).
     \\  --max-total-size <MiB>
     \\                     Most bytes read across all files in a run (default:
-    \\                     16).  Peak memory is roughly 75x the input size.
+    \\                     8).  Peak memory is up to about 200x the input
+    \\                     size, depending on the input.
     \\  --target <es>      es5, es2015 … es2023, esnext (default: esnext).
     \\  --no-strict        Check as with `strict: false` (default: strict).
     \\  -h, --help         Show this help.
@@ -87,7 +89,7 @@ pub const Options = struct {
 };
 
 fn targetAtLeast(t: ez.CheckerOpts.Target, min: ez.CheckerOpts.Target) bool {
-    return @intFromEnum(t) >= @intFromEnum(min);
+    return @backingInt(t) >= @backingInt(min);
 }
 
 fn parseTarget(s: []const u8) ?ez.CheckerOpts.Target {
@@ -237,10 +239,10 @@ pub const Program = struct {
         for (exts) |e| candidates.append(self.arena, std.mem.concat(self.arena, u8, &.{ base, "/index", e }) catch return null) catch return null;
         const cwd = std.Io.Dir.cwd();
         for (candidates.items) |path| {
-            // A regular file (not a FIFO or device that could block the read),
-            // whose real path — symlinks followed — lies under a root.
-            const st = cwd.statFile(io, path, .{}) catch continue;
-            if (st.kind != .file) continue;
+            // An existing file whose real path — symlinks followed — lies
+            // under a root.  readSource checks it is a regular file (not a
+            // FIFO or device that could block the read) on the open handle.
+            _ = cwd.statFile(io, path, .{}) catch continue;
             const name = cwd.realPathFileAlloc(io, path, self.arena) catch continue;
             if (!self.underRoot(name)) return null;
             self.checkCase(io, spec, path, name);
@@ -252,7 +254,8 @@ pub const Program = struct {
                     error.StreamTooLong => "larger than --max-file-size",
                     error.BinaryFile => "binary file",
                     error.TotalSizeExceeded => return null, // reported once at exit
-                    else => return null,
+                    error.NotRegularFile => "not a regular file",
+                    else => @errorName(e),
                 };
                 self.addDiag("import \"{s}\" names {s}, which was not read: {s}", .{ spec, path, why });
                 return null;
@@ -262,20 +265,28 @@ pub const Program = struct {
         return null;
     }
 
-    pub const ReadError = error{ TotalSizeExceeded, BinaryFile } || Allocator.Error || std.Io.Dir.ReadFileAllocError;
+    pub const ReadError = error{ TotalSizeExceeded, BinaryFile, NotRegularFile } ||
+        Allocator.Error || std.Io.Dir.ReadFileAllocError || std.Io.File.StatError || std.posix.OpenError;
 
     /// Read a source file within the per-file and total size limits.  A file
-    /// with a NUL byte in its first 8 KiB is refused as binary.
+    /// with a NUL byte in its first 8 KiB is refused as binary.  The path is
+    /// opened once (non-blocking, so a FIFO can't stall the open) and the
+    /// handle itself is checked to be a regular file before it is read, so
+    /// swapping a FIFO or device in after a stat can't block the read.
     pub fn readSource(self: *Program, io: std.Io, path: []const u8) ReadError![]const u8 {
         const left = self.opts.max_total_size -| self.bytes_read;
         const limit = @min(self.opts.max_file_size, left);
-        const src = std.Io.Dir.cwd().readFileAlloc(io, path, self.arena, .limited(limit)) catch |e| {
+        const file = try openRegular(io, path);
+        defer file.close(io);
+        var reader = file.reader(io, &.{});
+        const src = reader.interface.allocRemaining(self.arena, .limited(limit)) catch |e| switch (e) {
+            error.ReadFailed => return reader.err.?,
+            error.OutOfMemory => return error.OutOfMemory,
             // Within the per-file cap but over what's left of the budget.
-            if (e == error.StreamTooLong and limit < self.opts.max_file_size) {
+            error.StreamTooLong => if (limit < self.opts.max_file_size) {
                 self.budget_exceeded = true;
                 return error.TotalSizeExceeded;
-            }
-            return e;
+            } else return error.StreamTooLong,
         };
         if (std.mem.indexOfScalar(u8, src[0..@min(src.len, 8192)], 0) != null) return error.BinaryFile;
         self.bytes_read += src.len;
@@ -390,10 +401,31 @@ fn resolveExportValueType(
 /// How many cross-file type queries may nest (see `Program.query_depth`).
 pub const max_import_depth = 64;
 
+/// Open `path` for reading and check, on the open handle, that it is a
+/// regular file.  On POSIX the open is O_NONBLOCK so a FIFO with no writer
+/// doesn't block it; O_NONBLOCK has no effect on reads of a regular file.
+fn openRegular(io: std.Io, path: []const u8) Program.ReadError!std.Io.File {
+    const file: std.Io.File = if (builtin.os.tag == .windows or builtin.os.tag == .wasi)
+        try std.Io.Dir.cwd().openFile(io, path, .{})
+    else
+        .{
+            .handle = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |e| return switch (e) {
+                error.WouldBlock => error.NotRegularFile,
+                else => |x| x,
+            },
+            .flags = .{ .nonblocking = false },
+        };
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.NotRegularFile;
+    return file;
+}
+
 /// Defaults for `--max-file-size` and `--max-total-size`.  Peak memory is
-/// roughly 75x the bytes read, so 16 MiB of input is ~1.2 GB.
+/// up to about 200x the bytes read, depending on the input (6.6 MiB of
+/// `let v=[1,2,3].map(x=>x+1);` peaked at 1.27 GB), so 8 MiB is ~1.6 GB.
 pub const default_max_file_size = 8 * 1024 * 1024;
-pub const default_max_total_size = 16 * 1024 * 1024;
+pub const default_max_total_size = 8 * 1024 * 1024;
 
 // ── which nodes are expressions, and their source spans ─────────────────────
 
@@ -403,33 +435,101 @@ pub const default_max_total_size = 16 * 1024 * 1024;
 fn isReportedTag(tag: Tag) bool {
     return switch (tag) {
         .identifier,
-        .number_literal, .string_literal, .boolean_literal,
-        .regex_literal, .bigint_literal, .template_literal, .tagged_template,
-        .this_expr, .super_expr,
-        .array_literal, .object_literal, .spread_element,
-        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-        .class_expr, .arrow_fn, .async_arrow_fn,
-        .unary_plus, .unary_minus, .bitwise_not, .logical_not, .typeof_expr,
-        .void_expr, .delete_expr, .prefix_inc, .prefix_dec, .postfix_inc,
-        .postfix_dec, .await_expr, .yield_expr, .yield_delegate,
-        .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-        .equal, .not_equal, .strict_equal, .strict_not_equal,
-        .less_than, .greater_than, .less_equal, .greater_equal,
-        .instanceof_expr, .in_expr,
-        .bitwise_and, .bitwise_or, .bitwise_xor,
-        .shift_left, .shift_right, .unsigned_shift_right,
-        .logical_and, .logical_or, .nullish_coalesce,
-        .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
-        .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
-        .shl_assign, .shr_assign, .ushr_assign,
-        .logical_and_assign, .logical_or_assign, .nullish_assign,
-        .conditional, .call_expr, .new_expr, .optional_call_expr,
-        .member_expr, .computed_member_expr,
-        .optional_member_expr, .optional_computed_member_expr,
-        .sequence_expr, .grouping_expr, .import_expr, .import_meta, .new_target,
-        .ts_as_expr, .ts_satisfies_expr, .ts_non_null_expr, .ts_type_assertion,
+        .number_literal,
+        .string_literal,
+        .boolean_literal,
+        .regex_literal,
+        .bigint_literal,
+        .template_literal,
+        .tagged_template,
+        .this_expr,
+        .super_expr,
+        .array_literal,
+        .object_literal,
+        .spread_element,
+        .fn_expr,
+        .async_fn_expr,
+        .generator_fn_expr,
+        .async_generator_fn_expr,
+        .class_expr,
+        .arrow_fn,
+        .async_arrow_fn,
+        .unary_plus,
+        .unary_minus,
+        .bitwise_not,
+        .logical_not,
+        .typeof_expr,
+        .void_expr,
+        .delete_expr,
+        .prefix_inc,
+        .prefix_dec,
+        .postfix_inc,
+        .postfix_dec,
+        .await_expr,
+        .yield_expr,
+        .yield_delegate,
+        .add,
+        .subtract,
+        .multiply,
+        .divide,
+        .modulo,
+        .exponentiate,
+        .equal,
+        .not_equal,
+        .strict_equal,
+        .strict_not_equal,
+        .less_than,
+        .greater_than,
+        .less_equal,
+        .greater_equal,
+        .instanceof_expr,
+        .in_expr,
+        .bitwise_and,
+        .bitwise_or,
+        .bitwise_xor,
+        .shift_left,
+        .shift_right,
+        .unsigned_shift_right,
+        .logical_and,
+        .logical_or,
+        .nullish_coalesce,
+        .assign,
+        .add_assign,
+        .sub_assign,
+        .mul_assign,
+        .div_assign,
+        .mod_assign,
+        .exp_assign,
+        .and_assign,
+        .or_assign,
+        .xor_assign,
+        .shl_assign,
+        .shr_assign,
+        .ushr_assign,
+        .logical_and_assign,
+        .logical_or_assign,
+        .nullish_assign,
+        .conditional,
+        .call_expr,
+        .new_expr,
+        .optional_call_expr,
+        .member_expr,
+        .computed_member_expr,
+        .optional_member_expr,
+        .optional_computed_member_expr,
+        .sequence_expr,
+        .grouping_expr,
+        .import_expr,
+        .import_meta,
+        .new_target,
+        .ts_as_expr,
+        .ts_satisfies_expr,
+        .ts_non_null_expr,
+        .ts_type_assertion,
         .ts_instantiation_expr,
-        .jsx_element, .jsx_self_closing, .jsx_fragment,
+        .jsx_element,
+        .jsx_self_closing,
+        .jsx_fragment,
         .ts_enum_decl,
         => true,
         else => false,
@@ -439,18 +539,38 @@ fn isReportedTag(tag: Tag) bool {
 /// Type-level syntax: nothing beneath these is a value expression.
 fn isTypeContext(tag: Tag) bool {
     return switch (tag) {
-        .ts_interface_decl, .ts_type_alias_decl, .ts_type_annotation,
-        .ts_type_reference, .ts_type_predicate, .ts_union_type,
-        .ts_intersection_type, .ts_tuple_type, .ts_array_type,
-        .ts_function_type, .ts_constructor_type, .ts_type_literal,
-        .ts_mapped_type, .ts_conditional_type, .ts_infer_type,
-        .ts_typeof_type, .ts_keyof_type, .ts_indexed_access_type,
-        .ts_template_literal_type, .ts_type_query, .ts_parenthesized_type,
-        .ts_call_signature, .ts_construct_signature, .ts_method_signature,
-        .ts_property_signature, .ts_index_signature, .ts_type_parameter,
-        .ts_import_type, .ts_named_tuple_member,
+        .ts_interface_decl,
+        .ts_type_alias_decl,
+        .ts_type_annotation,
+        .ts_type_reference,
+        .ts_type_predicate,
+        .ts_union_type,
+        .ts_intersection_type,
+        .ts_tuple_type,
+        .ts_array_type,
+        .ts_function_type,
+        .ts_constructor_type,
+        .ts_type_literal,
+        .ts_mapped_type,
+        .ts_conditional_type,
+        .ts_infer_type,
+        .ts_typeof_type,
+        .ts_keyof_type,
+        .ts_indexed_access_type,
+        .ts_template_literal_type,
+        .ts_type_query,
+        .ts_parenthesized_type,
+        .ts_call_signature,
+        .ts_construct_signature,
+        .ts_method_signature,
+        .ts_property_signature,
+        .ts_index_signature,
+        .ts_type_parameter,
+        .ts_import_type,
+        .ts_named_tuple_member,
         // Labels name statements, not values.
-        .break_label, .continue_label,
+        .break_label,
+        .continue_label,
         => true,
         else => false,
     };
@@ -461,7 +581,7 @@ fn isModuleSpecifier(parents: []const u32, a: *const Ast, node: NodeIndex) bool 
     if (node.toInt() >= parents.len) return false;
     const p = parents[node.toInt()];
     if (p >= a.nodes.len) return false;
-    return switch (a.nodeTag(@enumFromInt(p))) {
+    return switch (a.nodeTag(@fromBackingInt(@intCast(p)))) {
         .import_decl, .export_all, .export_named_from, .ts_module_decl => true,
         else => false,
     };
@@ -472,7 +592,7 @@ fn isLabel(parents: []const u32, a: *const Ast, node: NodeIndex) bool {
     if (node.toInt() >= parents.len) return false;
     const p = parents[node.toInt()];
     if (p >= a.nodes.len) return false;
-    const pn: NodeIndex = @enumFromInt(p);
+    const pn: NodeIndex = @fromBackingInt(@intCast(p));
     return a.nodeTag(pn) == .labeled_stmt and a.nodeData(pn).lhs == node;
 }
 
@@ -481,7 +601,7 @@ fn isConstructorKeyword(parents: []const u32, a: *const Ast, node: NodeIndex) bo
     if (node.toInt() >= parents.len) return false;
     const p = parents[node.toInt()];
     if (p >= a.nodes.len) return false;
-    return a.nodeTag(@enumFromInt(p)) == .constructor_def and
+    return a.nodeTag(@fromBackingInt(@intCast(p))) == .constructor_def and
         std.mem.eql(u8, a.tokenText(a.nodeMainToken(node)), "constructor");
 }
 
@@ -510,23 +630,61 @@ fn leftmostStart(a: *const Ast, start_node: NodeIndex) u32 {
         }
         start = @min(start, a.tokenStart(mtok));
         const recurse = switch (a.nodeTag(node)) {
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-            .equal, .not_equal, .strict_equal, .strict_not_equal,
-            .less_than, .greater_than, .less_equal, .greater_equal,
-            .instanceof_expr, .in_expr,
-            .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right,
-            .logical_and, .logical_or, .nullish_coalesce,
-            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
-            .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
-            .shl_assign, .shr_assign, .ushr_assign,
-            .logical_and_assign, .logical_or_assign, .nullish_assign,
-            .call_expr, .optional_call_expr, .new_expr,
-            .member_expr, .computed_member_expr,
-            .optional_member_expr, .optional_computed_member_expr,
-            .conditional, .tagged_template,
-            .postfix_inc, .postfix_dec,
-            .ts_non_null_expr, .ts_as_expr, .ts_satisfies_expr,
+            .add,
+            .subtract,
+            .multiply,
+            .divide,
+            .modulo,
+            .exponentiate,
+            .equal,
+            .not_equal,
+            .strict_equal,
+            .strict_not_equal,
+            .less_than,
+            .greater_than,
+            .less_equal,
+            .greater_equal,
+            .instanceof_expr,
+            .in_expr,
+            .bitwise_and,
+            .bitwise_or,
+            .bitwise_xor,
+            .shift_left,
+            .shift_right,
+            .unsigned_shift_right,
+            .logical_and,
+            .logical_or,
+            .nullish_coalesce,
+            .assign,
+            .add_assign,
+            .sub_assign,
+            .mul_assign,
+            .div_assign,
+            .mod_assign,
+            .exp_assign,
+            .and_assign,
+            .or_assign,
+            .xor_assign,
+            .shl_assign,
+            .shr_assign,
+            .ushr_assign,
+            .logical_and_assign,
+            .logical_or_assign,
+            .nullish_assign,
+            .call_expr,
+            .optional_call_expr,
+            .new_expr,
+            .member_expr,
+            .computed_member_expr,
+            .optional_member_expr,
+            .optional_computed_member_expr,
+            .conditional,
+            .tagged_template,
+            .postfix_inc,
+            .postfix_dec,
+            .ts_non_null_expr,
+            .ts_as_expr,
+            .ts_satisfies_expr,
             .ts_instantiation_expr,
             => true,
             else => false,
@@ -536,9 +694,9 @@ fn leftmostStart(a: *const Ast, start_node: NodeIndex) u32 {
             const child = a.nodeData(node).lhs;
             if (child != .none and child.toInt() < node.toInt()) next = child;
         } else if (a.nodeTag(node) == .sequence_expr and a.tokens.items(.tag)[mtok] == .comma) {
-            const range_start = @intFromEnum(a.nodeData(node).lhs);
+            const range_start = @backingInt(a.nodeData(node).lhs);
             if (range_start < a.extra_data.len) {
-                const first: NodeIndex = @enumFromInt(a.extra_data[range_start]);
+                const first: NodeIndex = @fromBackingInt(@intCast(a.extra_data[range_start]));
                 if (first != .none and first.toInt() < node.toInt()) next = first;
             }
         }
@@ -566,7 +724,7 @@ fn reportedSpan(a: *const Ast, node: NodeIndex) Span {
         .ts_enum_decl => blk: {
             const d = a.nodeData(node);
             if (d.lhs == .none) break :blk .{ .start = 0, .end = 0 };
-            const ed = a.extraData(ast.EnumData, @intFromEnum(d.lhs));
+            const ed = a.extraData(ast.EnumData, @backingInt(d.lhs));
             break :blk tokenSpan(a, ed.name);
         },
         else => nodeSpanFull(a, node),
@@ -577,7 +735,7 @@ fn inTypeContext(parents: []const u32, a: *const Ast, node: NodeIndex) bool {
     var p: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else return false;
     var guard: u32 = 0;
     while (p < parents.len and guard < 4096) : (guard += 1) {
-        if (isTypeContext(a.nodeTag(@enumFromInt(p)))) return true;
+        if (isTypeContext(a.nodeTag(@fromBackingInt(@intCast(p))))) return true;
         if (p == 0) break;
         p = parents[p];
     }
@@ -682,7 +840,7 @@ pub fn collect(arena: Allocator, u: *Unit, lines: LineIndex) ![]Entry {
     const total: u32 = @intCast(a.nodes.len);
     var n: u32 = 1;
     while (n < total) : (n += 1) {
-        const ni: NodeIndex = @enumFromInt(n);
+        const ni: NodeIndex = @fromBackingInt(@intCast(n));
         const tag = a.nodeTag(ni);
         if (!isReportedTag(tag)) continue;
         if (inTypeContext(parents, a, ni)) continue;
@@ -790,9 +948,17 @@ fn writeEntryText(w: *Writer, e: Entry) !void {
 }
 
 /// Plain-text output of source-derived text: C0 controls (other than tab),
-/// DEL, C1 controls and bidi overrides/isolates (U+202A-U+202E,
-/// U+2066-U+2069) are escaped as `\xNN` / `\u{NNNN}`, so a file can't send
+/// DEL, C1 controls, bidi overrides/isolates/marks (U+202A-U+202E,
+/// U+2066-U+2069, U+200E/U+200F, U+061C), zero-width characters
+/// (U+200B-U+200D, U+FEFF) and line/paragraph separators (U+2028/U+2029)
+/// are escaped as `\xNN` / `\u{NNNN}`, so a file can't send
 /// escape sequences to a terminal or reorder what it shows.
+fn escapedCodePoint(v: u21) bool {
+    return (v >= 0x80 and v <= 0x9f) or v == 0x061c or (v >= 0x200b and v <= 0x200f) or
+        v == 0x2028 or v == 0x2029 or (v >= 0x202a and v <= 0x202e) or
+        (v >= 0x2066 and v <= 0x2069) or v == 0xfeff;
+}
+
 fn writeText(w: *Writer, s: []const u8) !void {
     var start: usize = 0;
     var i: usize = 0;
@@ -812,7 +978,7 @@ fn writeText(w: *Writer, s: []const u8) !void {
             const len = std.unicode.utf8ByteSequenceLength(c) catch 0;
             const cp: ?u21 = if (len > 1 and i + len <= s.len) std.unicode.utf8Decode(s[i .. i + len]) catch null else null;
             if (cp) |v| {
-                if ((v >= 0x80 and v <= 0x9f) or (v >= 0x202a and v <= 0x202e) or (v >= 0x2066 and v <= 0x2069)) {
+                if (escapedCodePoint(v)) {
                     try w.writeAll(s[start..i]);
                     try w.print("\\u{{{x:0>4}}}", .{v});
                     start = i + len;
@@ -1111,15 +1277,6 @@ fn usageError(err: *Writer, comptime fmt: []const u8, args: anytype) !ExitCode {
 }
 
 fn loadFile(arena: Allocator, io: std.Io, program: *Program, path: []const u8, err: *Writer) ?*SourceFile {
-    // A FIFO or device would block the read: regular files only.
-    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| {
-        err.print("ez-checker: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
-        return null;
-    };
-    if (st.kind != .file) {
-        err.print("ez-checker: cannot read {s}: not a regular file\n", .{path}) catch {};
-        return null;
-    }
     // Named twice (`types m.ts m.ts`): read and charge it once.
     if (std.Io.Dir.cwd().realPathFileAlloc(io, path, arena)) |real| {
         if (program.fileByName(real)) |f| return f;
@@ -1129,6 +1286,7 @@ fn loadFile(arena: Allocator, io: std.Io, program: *Program, path: []const u8, e
             error.StreamTooLong => "larger than --max-file-size",
             error.TotalSizeExceeded => "total input exceeds --max-total-size",
             error.BinaryFile => "binary file",
+            error.NotRegularFile => "not a regular file",
             else => @errorName(e),
         };
         err.print("ez-checker: cannot read {s}: {s}\n", .{ path, why }) catch {};
@@ -1151,5 +1309,5 @@ pub fn main(init: std.process.Init) !void {
     const code = try run(arena, init.io, if (argv.len > 0) argv[1..] else argv, &out_w.interface, &err_w.interface);
     out_w.interface.flush() catch {};
     err_w.interface.flush() catch {};
-    if (code != .ok) std.process.exit(@intFromEnum(code));
+    if (code != .ok) std.process.exit(@backingInt(code));
 }

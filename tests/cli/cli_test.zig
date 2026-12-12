@@ -2,6 +2,7 @@
 //! fixtures in tests/cli/fixtures, run in-process on in-memory copies.
 //! `zig build test-cli` also runs the installed binary end to end.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const cli = @import("cli");
 const testing = std.testing;
@@ -288,7 +289,7 @@ test "types: the disk fallback only reads files under a root" {
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/near.ts", .data = "export const n = \"near\";\n" });
     // A symlink inside the project pointing outside it doesn't count.
     try tmp.dir.symLink(io, "../outside/secret.ts", "proj/link.ts", .{});
-    try tmp.dir.writeFile(io, .{ .sub_path = "proj/main.ts", .data = 
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/main.ts", .data =
         \\import { s } from "../outside/secret";
         \\import { s as t } from "./link";
         \\import { n } from "./near";
@@ -489,6 +490,78 @@ test "run: an entry file that is not a regular file is refused" {
     defer r.arena.deinit();
     try testing.expectEqual(cli.ExitCode.failure, r.code);
     try testing.expect(std.mem.indexOf(u8, r.err, "not a regular file") != null);
+}
+
+fn makeFifo(a: std.mem.Allocator, path: []const u8) !void {
+    const z = try a.dupeSentinel(u8, path, 0);
+    switch (builtin.os.tag) {
+        .linux => {
+            const rc = std.os.linux.mknodat(std.os.linux.AT.FDCWD, z, std.os.linux.S.IFIFO | 0o600, 0);
+            if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+        },
+        .macos => if (darwin_mkfifo(z, 0o600) != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+}
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+const darwin_mkfifo = if (builtin.os.tag == .macos) mkfifo else undefined;
+
+test "run: an import of a FIFO is reported without blocking, exit 1 (#62)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmpProject(&tmp, a, &.{.{ .name = "a.ts", .source = "import { x } from \"./p\";\n" }});
+    try makeFifo(a, try std.fs.path.join(a, &.{ dir, "p.ts" }));
+    var r = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "a.ts" }) });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "not a regular file") != null);
+    // An entry FIFO with no writer: the open must not block either.
+    var r2 = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "p.ts" }) });
+    defer r2.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r2.code);
+    try testing.expect(std.mem.indexOf(u8, r2.err, "not a regular file") != null);
+}
+
+test "run: an import of an unreadable file is reported with its error, exit 1 (#62)" {
+    const root = switch (builtin.os.tag) {
+        .linux => std.os.linux.geteuid() == 0,
+        .macos => std.c.geteuid() == 0,
+        else => return error.SkipZigTest,
+    };
+    if (root) return error.SkipZigTest; // root reads a mode-000 file
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "u.ts", .source = "export const a = 1;\n" },
+        .{ .name = "m.ts", .source = "import { a } from \"./u\";\nconst b = a;\n" },
+    });
+    try tmp.dir.setFilePermissions(testing.io, "u.ts", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(testing.io, "u.ts", .fromMode(0o644), .{}) catch {};
+    var r = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "m.ts" }) });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.failure, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "u.ts, which was not read: AccessDenied") != null);
+}
+
+test "output: bidi marks, zero-width characters and line separators are escaped in text (#62)" {
+    const files = [_]File{.{ .name = "/p/z.ts", .source = "const s = \"a\u{200e}\u{200f}\u{061c}\u{200b}\u{200c}\u{200d}\u{2028}\u{2029}\u{feff}b\";\n" }};
+    var text = try render(&files, &.{0}, .baseline);
+    defer text.deinit();
+    for ([_][]const u8{ "200e", "200f", "061c", "200b", "200c", "200d", "2028", "2029", "feff" }) |hex| {
+        var buf: [16]u8 = undefined;
+        const esc = try std.fmt.bufPrint(&buf, "\\u{{{s}}}", .{hex});
+        try testing.expect(std.mem.indexOf(u8, text.out, esc) != null);
+        const cp = try std.fmt.parseInt(u21, hex, 16);
+        var raw: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &raw);
+        try testing.expect(std.mem.indexOf(u8, text.out, raw[0..n]) == null);
+    }
 }
 
 test "output: C1 controls and bidi overrides are escaped in text" {
