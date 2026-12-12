@@ -242,7 +242,10 @@ pub const Program = struct {
             // An existing file whose real path — symlinks followed — lies
             // under a root.  readSource checks it is a regular file (not a
             // FIFO or device that could block the read) on the open handle.
-            _ = cwd.statFile(io, path, .{}) catch continue;
+            // A directory (`./x.js/` holding index.ts) is not this candidate;
+            // later ones (`<base>/index.ts`) still get their turn.
+            const st = cwd.statFile(io, path, .{}) catch continue;
+            if (st.kind == .directory) continue;
             const name = cwd.realPathFileAlloc(io, path, self.arena) catch continue;
             if (!self.underRoot(name)) return null;
             self.checkCase(io, spec, path, name);
@@ -409,7 +412,7 @@ fn openRegular(io: std.Io, path: []const u8) Program.ReadError!std.Io.File {
         try std.Io.Dir.cwd().openFile(io, path, .{})
     else
         .{
-            .handle = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |e| return switch (e) {
+            .handle = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true }, 0) catch |e| return switch (e) {
                 error.WouldBlock => error.NotRegularFile,
                 else => |x| x,
             },
@@ -951,12 +954,19 @@ fn writeEntryText(w: *Writer, e: Entry) !void {
 /// DEL, C1 controls, bidi overrides/isolates/marks (U+202A-U+202E,
 /// U+2066-U+2069, U+200E/U+200F, U+061C), zero-width characters
 /// (U+200B-U+200D, U+FEFF) and line/paragraph separators (U+2028/U+2029)
+/// plus other invisible format characters (soft hyphen, fillers, variation
+/// selectors, U+2060-U+2064, U+FFF9-U+FFFB, tags U+E0000-U+E007F)
 /// are escaped as `\xNN` / `\u{NNNN}`, so a file can't send
 /// escape sequences to a terminal or reorder what it shows.
 fn escapedCodePoint(v: u21) bool {
     return (v >= 0x80 and v <= 0x9f) or v == 0x061c or (v >= 0x200b and v <= 0x200f) or
         v == 0x2028 or v == 0x2029 or (v >= 0x202a and v <= 0x202e) or
-        (v >= 0x2066 and v <= 0x2069) or v == 0xfeff;
+        (v >= 0x2066 and v <= 0x2069) or v == 0xfeff or
+        // Other format (Cf) / invisible fillers, variation selectors, the
+        // interlinear annotation marks and the tag block.
+        v == 0x00ad or v == 0x034f or v == 0x115f or v == 0x1160 or v == 0x180e or
+        (v >= 0x2060 and v <= 0x2064) or v == 0x3164 or (v >= 0xfe00 and v <= 0xfe0f) or
+        (v >= 0xfff9 and v <= 0xfffb) or (v >= 0xe0000 and v <= 0xe007f);
 }
 
 fn writeText(w: *Writer, s: []const u8) !void {
@@ -1311,3 +1321,4 @@ pub fn main(init: std.process.Init) !void {
     err_w.interface.flush() catch {};
     if (code != .ok) std.process.exit(@backingInt(code));
 }
+pub const escapedCodePointForTest = escapedCodePoint;

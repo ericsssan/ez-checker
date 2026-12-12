@@ -564,6 +564,46 @@ test "output: bidi marks, zero-width characters and line separators are escaped 
     }
 }
 
+test "run: an import naming a directory falls through to its index file (#69)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, "x.js");
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "x.js/index.ts", .source = "export const n = 1;\n" },
+        .{ .name = "m.ts", .source = "import { n } from \"./x.js\";\nconst k = n;\n" },
+    });
+    var r = try runCli(&.{ "types", try std.fs.path.join(a, &.{ dir, "m.ts" }) });
+    defer r.arena.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, r.code);
+    try testing.expect(std.mem.indexOf(u8, r.err, "not a regular file") == null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "k : 1") != null);
+}
+
+test "output: other invisible format characters and tags are escaped in text (#69)" {
+    const cps = [_]u21{ 0x00ad, 0x034f, 0x115f, 0x1160, 0x180e, 0x2060, 0x2064, 0x3164, 0xfe00, 0xfe0f, 0xfff9, 0xfffb, 0xe0000, 0xe0041, 0xe007f };
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    try src.appendSlice(testing.allocator, "const s = \"a");
+    for (cps) |cp| {
+        var raw: [4]u8 = undefined;
+        try src.appendSlice(testing.allocator, raw[0..try std.unicode.utf8Encode(cp, &raw)]);
+    }
+    try src.appendSlice(testing.allocator, "b\";\n");
+    const files = [_]File{.{ .name = "/p/f.ts", .source = src.items }};
+    var text = try render(&files, &.{0}, .baseline);
+    defer text.deinit();
+    for (cps) |cp| {
+        var buf: [16]u8 = undefined;
+        const esc = try std.fmt.bufPrint(&buf, "\\u{{{x:0>4}}}", .{cp});
+        try testing.expect(std.mem.indexOf(u8, text.out, esc) != null);
+    }
+    // A plain non-ASCII letter is left alone.
+    try testing.expect(!cli.escapedCodePointForTest(0x00e9));
+}
+
 test "output: C1 controls and bidi overrides are escaped in text" {
     const files = [_]File{.{ .name = "/p/c.ts", .source = "const s = \"a\u{202e}b\u{0085}c\u{2066}\";\n" }};
     var text = try render(&files, &.{0}, .baseline);
