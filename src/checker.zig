@@ -18937,6 +18937,8 @@ pub const Checker = struct {
     /// One cache, one recursion sentinel, one build dispatch.
     fn resolveDeclaredTypeIn(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
         if (self.typeCacheGet(name, scope)) |cached| return cached; // resolved or recursion sentinel
+        // `interface Ik extends Ik-1` / alias links nest one build per level.
+        if (self.stackExhausted()) return null;
 
         if (scope) |s| {
             // SCOPED build: the chosen scope's first interface/class declaration,
@@ -19582,12 +19584,11 @@ pub const Checker = struct {
     fn flattenInheritedProps(
         self: *Checker,
         parent_name: []const u8,
-        depth: u8,
         seen: *[8][]const u8,
         seen_n: *u8,
         props: *std.ArrayList(tymod.ObjectProp),
     ) void {
-        if (depth > 6 or seen_n.* >= seen.len) return;
+        if (seen_n.* >= seen.len or self.stackExhausted()) return;
         // Dedup: skip if already visited.
         for (seen[0..seen_n.*]) |s| {
             if (std.mem.eql(u8, s, parent_name)) return;
@@ -19729,7 +19730,7 @@ pub const Checker = struct {
                         base_n += 1;
                     } else |_| {}
                 }
-                self.flattenInheritedProps(ext_name, 0, &seen, &seen_n, &props);
+                self.flattenInheritedProps(ext_name, &seen, &seen_n, &props);
             }
         }
         // Count of inherited (extends-clause) props: own body props override ONLY
@@ -20293,7 +20294,7 @@ pub const Checker = struct {
                 } else |_| {}
                 var seen: [8][]const u8 = undefined;
                 var seen_n: u8 = 0;
-                self.flattenInheritedProps(parent_name, 0, &seen, &seen_n, &props);
+                self.flattenInheritedProps(parent_name, &seen, &seen_n, &props);
                 inherited = props.items.len > 0;
             }
             // Couldn't resolve the parent's structural shape (e.g. extends a
@@ -33112,6 +33113,55 @@ test "class chain: a 40-class extends chain builds linear-size instance types (#
     try std.testing.expectEqual(@as(usize, 2 * n), checker.store.propsOf(t.object_props).len);
     // The whole store stays small: linear in the number of classes.
     try std.testing.expect(checker.store.object_prop_pool.items.len < 100 * n);
+}
+
+test "class chain: an override two levels down wins over the middle one (#56)" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\class A { x: number = 1; m(): number { return 1; } }
+        \\class B extends A { x: string = ""; m(): string { return ""; } }
+        \\class C extends B { m(): boolean { return true; } }
+        \\declare const c: C; var r = c.m(); var q = c.x;
+        \\r;
+    ;
+    const res = try deepCheck(gpa, src, .{});
+    defer gpa.free(res.display);
+    try std.testing.expectEqualStrings("boolean", res.display);
+    const src2 =
+        \\class A { x: number = 1; m(): number { return 1; } }
+        \\class B extends A { x: string = ""; m(): string { return ""; } }
+        \\class C extends B { m(): boolean { return true; } }
+        \\declare const c: C; var q = c.x;
+        \\q;
+    ;
+    const res2 = try deepCheck(gpa, src2, .{});
+    defer gpa.free(res2.display);
+    try std.testing.expectEqualStrings("string", res2.display);
+}
+
+fn deepInterfaceChainSource(a: std.mem.Allocator, n: usize, via_alias: bool) ![]u8 {
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    try src.appendSlice(a, "interface I1 { x: number }\n");
+    for (2..n + 1) |k| {
+        if (via_alias) {
+            try src.print(a, "type T{d} = I{d};\ninterface I{d} extends T{d} {{}}\n", .{ k - 1, k - 1, k, k - 1 });
+        } else {
+            try src.print(a, "interface I{d} extends I{d} {{}}\n", .{ k, k - 1 });
+        }
+    }
+    try src.print(a, "declare const v: I{d}; var r = v.x;\nr;\n", .{n});
+    return src.items;
+}
+
+test "deep chains: a 10k-deep interface extends chain does not overflow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |via_alias| {
+        const src = try deepInterfaceChainSource(arena.allocator(), 10_000, via_alias);
+        const res = try deepCheck(std.testing.allocator, src, .{});
+        defer std.testing.allocator.free(res.display);
+        try std.testing.expect(res.display.len > 0);
+    }
 }
 
 test "nested arrows: 300 nested arrow functions do not overflow the type-position depth (#52)" {
