@@ -1318,7 +1318,9 @@ pub const Checker = struct {
     /// Recursion counter for resolveConditionalTypeWithSubst / distributeConditional.
     /// Prevents stack overflow on deeply nested generic conditional types.
     /// Pool of dynamically-allocated strings (e.g. qualified type names like
-    /// "lavali.xanthognathus").  Freed all at once in deinit.
+    /// "lavali.xanthognathus").  Freed all at once in deinit.  Append-only for
+    /// the Checker's lifetime and NOT deduplicated: one Checker per file is the
+    /// expected use; a long-lived Checker would grow this without bound.
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
 
     subst_depth: u8 = 0,
@@ -1474,11 +1476,18 @@ pub const Checker = struct {
     /// handed to the store — never freed while a cached type points at it.
     fn pooledTypeRef(self: *Checker, comptime fmt: []const u8, args: anytype) ?TypeId {
         const s = std.fmt.allocPrint(self.gpa, fmt, args) catch return null;
-        self.string_pool.append(self.gpa, s) catch {
-            self.gpa.free(s);
+        return self.pooledTypeRefOwned(s);
+    }
+
+    /// `typeRef` over a name the caller already owns (allocated with `gpa`).
+    /// Takes ownership: the name is pooled before `typeRef` sees it, and freed
+    /// (with null returned) if pooling fails.
+    fn pooledTypeRefOwned(self: *Checker, owned: []u8) ?TypeId {
+        self.string_pool.append(self.gpa, owned) catch {
+            self.gpa.free(owned);
             return null;
         };
-        return self.store.typeRef(s, &.{}) catch null;
+        return self.store.typeRef(owned, &.{}) catch null;
     }
 
     pub fn deinit(self: *Checker) void {
@@ -14398,12 +14407,7 @@ pub const Checker = struct {
         }
         buf.append(self.gpa, '`') catch return null;
         const owned = buf.toOwnedSlice(self.gpa) catch return null;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return null;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned);
     }
 
     fn resolveTemplateLiteralType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -15814,12 +15818,7 @@ pub const Checker = struct {
         buf.appendSlice(self.gpa, v) catch return null;
         buf.appendSlice(self.gpa, "; }") catch return null;
         const owned = buf.toOwnedSlice(self.gpa) catch return null;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return null;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned);
     }
 
     fn resolveMappedType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -16383,8 +16382,7 @@ pub const Checker = struct {
             "ReferenceError", "URIError", "EvalError", "AggregateError",
         }) |ename| {
             const ctor_name = try std.fmt.allocPrint(self.gpa, "{s}Constructor", .{ename});
-            self.string_pool.append(self.gpa, ctor_name) catch {};
-            const ctor_ty = try self.store.typeRef(ctor_name, &.{});
+            const ctor_ty = self.pooledTypeRefOwned(ctor_name) orelse return error.OutOfMemory;
             try self.global_value_types.put(self.gpa, ename, ctor_ty);
         }
 
@@ -18140,12 +18138,7 @@ pub const Checker = struct {
         }
         buf.append(self.gpa, ']') catch return tymod.ID_UNKNOWN;
         const owned = buf.toOwnedSlice(self.gpa) catch return tymod.ID_UNKNOWN;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return tymod.ID_UNKNOWN;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned) orelse tymod.ID_UNKNOWN;
     }
 
     fn removeNullUndefined(self: *Checker, id: TypeId) TypeId {
@@ -20865,12 +20858,7 @@ pub const Checker = struct {
         }
         buf.append(self.gpa, ']') catch return null;
         const owned = buf.toOwnedSlice(self.gpa) catch return null;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return null;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned);
     }
 
     fn resolveTupleType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -23296,8 +23284,7 @@ pub const Checker = struct {
             {
                 const inst = mt.name[0 .. mt.name.len - "Constructor".len];
                 const owned = self.gpa.dupe(u8, inst) catch return null;
-                self.string_pool.append(self.gpa, owned) catch {};
-                return self.store.typeRef(owned, &.{}) catch null;
+                return self.pooledTypeRefOwned(owned);
             }
             // `new Intl.X(...)` / `new Temporal.X(...)` by SYNTAX: root is the
             // lib namespace global → the instance is `Intl.X` / `Temporal.X`,
@@ -27473,11 +27460,7 @@ pub const Checker = struct {
                 std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ ns_name, nm_disp }) catch continue
             else
                 self.gpa.dupe(u8, nm_disp) catch continue; // an alias already fully names the entity
-            const leaf = self.store.typeRef(qn, &.{}) catch {
-                self.gpa.free(qn);
-                continue;
-            };
-            self.string_pool.append(self.gpa, qn) catch self.gpa.free(qn);
+            const leaf = self.pooledTypeRefOwned(qn) orelse continue;
             keys[k] = nm;
             vals[k] = leaf;
             k += 1;
@@ -29452,8 +29435,7 @@ pub const Checker = struct {
             var buf: [64]u8 = undefined;
             const ctor = std.fmt.bufPrint(&buf, "Intl.{s}Constructor", .{name}) catch return null;
             const owned = self.gpa.dupe(u8, ctor) catch return null;
-            self.string_pool.append(self.gpa, owned) catch {};
-            return self.store.typeRef(owned, &.{}) catch null;
+            return self.pooledTypeRefOwned(owned);
         }
         return null;
     }
@@ -29524,8 +29506,7 @@ pub const Checker = struct {
                 var buf: [64]u8 = undefined;
                 const ctor = std.fmt.bufPrint(&buf, "Temporal.{s}Constructor", .{name}) catch return null;
                 const owned = self.gpa.dupe(u8, ctor) catch return null;
-                self.string_pool.append(self.gpa, owned) catch {};
-                return self.store.typeRef(owned, &.{}) catch null;
+                return self.pooledTypeRefOwned(owned);
             }
             if (std.mem.eql(u8, name, "Now")) return self.tempRef("typeof Temporal.Now");
             return null;
@@ -33122,4 +33103,39 @@ test "value-position class/namespace names do not leak their `typeof X` display 
         seen += 1;
     }
     try std.testing.expectEqual(@as(u32, 5), seen);
+}
+
+test "Checker: namedTupleDisplay frees or pools its name under every OOM point (#51)" {
+    const allocator = std.testing.allocator;
+    const src = "type T = [a: number, b?: string];";
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyze(allocator, &ast_result);
+    defer sem.deinit(allocator);
+
+    // Checker.init itself is not OOM-clean; fail only inside namedTupleDisplay.
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{});
+    defer checker.deinit();
+
+    const tup = firstNodeOfTag(&ast_result, .ts_tuple_type) orelse return error.NoTuple;
+    const data = ast_result.nodeData(tup);
+    const elems = checker.directRange(data.lhs, data.rhs) orelse return error.NoElems;
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        checker.gpa = failing.allocator();
+        const r = checker.namedTupleDisplay(elems);
+        checker.gpa = allocator;
+        if (!failing.has_induced_failure) {
+            const id = r orelse return error.NoResult;
+            try std.testing.expectEqualStrings("[a: number, b?: string]", checker.store.get(id).name);
+            break;
+        }
+    }
+    // Every pooled name must still be readable (no use-after-free).
+    for (checker.string_pool.items) |s| try std.testing.expect(s.len == 0 or s[0] != 0xaa);
 }
