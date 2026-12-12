@@ -1318,7 +1318,9 @@ pub const Checker = struct {
     /// Recursion counter for resolveConditionalTypeWithSubst / distributeConditional.
     /// Prevents stack overflow on deeply nested generic conditional types.
     /// Pool of dynamically-allocated strings (e.g. qualified type names like
-    /// "lavali.xanthognathus").  Freed all at once in deinit.
+    /// "lavali.xanthognathus").  Freed all at once in deinit.  Append-only for
+    /// the Checker's lifetime and NOT deduplicated: one Checker per file is the
+    /// expected use; a long-lived Checker would grow this without bound.
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
 
     subst_depth: u8 = 0,
@@ -1467,6 +1469,25 @@ pub const Checker = struct {
         try self.buildKnownTypeNames();
         try self.buildGlobalValueTypes();
         return self;
+    }
+
+    /// `typeRef` over a freshly formatted name.  The store borrows names, so
+    /// the string is parked in `string_pool` (freed in `deinit`) BEFORE it is
+    /// handed to the store — never freed while a cached type points at it.
+    fn pooledTypeRef(self: *Checker, comptime fmt: []const u8, args: anytype) ?TypeId {
+        const s = std.fmt.allocPrint(self.gpa, fmt, args) catch return null;
+        return self.pooledTypeRefOwned(s);
+    }
+
+    /// `typeRef` over a name the caller already owns (allocated with `gpa`).
+    /// Takes ownership: the name is pooled before `typeRef` sees it, and freed
+    /// (with null returned) if pooling fails.
+    fn pooledTypeRefOwned(self: *Checker, owned: []u8) ?TypeId {
+        self.string_pool.append(self.gpa, owned) catch {
+            self.gpa.free(owned);
+            return null;
+        };
+        return self.store.typeRef(owned, &.{}) catch null;
     }
 
     pub fn deinit(self: *Checker) void {
@@ -3617,13 +3638,7 @@ pub const Checker = struct {
 
     fn typeForNamespaceDeclarationName(self: *Checker, node: NodeIndex, name: []const u8) ?TypeId {
         if (!self.isNamespaceHeaderName(node)) return null;
-        const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return null;
-        const r = self.store.typeRef(typeof_name, &.{}) catch {
-            self.gpa.free(typeof_name);
-            return null;
-        };
-        self.string_pool.append(self.gpa, typeof_name) catch self.gpa.free(typeof_name);
-        return r;
+        return self.pooledTypeRef("typeof {s}", .{name}) orelse null;
     }
 
     /// Is `node` one of the identifier segments naming a namespace/module
@@ -4060,8 +4075,7 @@ pub const Checker = struct {
                 }
                 // Assigning to the class binding is an error; tsc returns `any`.
                 if (self.identifierIsAssignLhs(node)) return tymod.ID_ANY;
-                const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return tymod.ID_ANY;
-                return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                return self.pooledTypeRef("typeof {s}", .{name}) orelse tymod.ID_ANY;
             }
         }
         if (self.symbolForIdentRef(node)) |sym| {
@@ -4167,8 +4181,7 @@ pub const Checker = struct {
                         self.bareNamespaceImportDisplayName(ns_name, mod_spec, node, self.importResolvesAsRequire(node)) orelse ns_name
                     else
                         ns_name;
-                    const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp}) catch return tymod.ID_ANY;
-                    return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                    return self.pooledTypeRef("typeof {s}", .{disp}) orelse tymod.ID_ANY;
                 }
                 // A named/default import of a type-entity (enum / class / namespace)
                 // used as a plain value → `typeof <name>`.  Skip heritage / export
@@ -4176,8 +4189,7 @@ pub const Checker = struct {
                 // gap (members aren't resolved cross-file), never a wrong concrete.
                 if (!self.identifierInBareNamePosition(node)) {
                     if (self.importedTypeEntityDisplayName(ns_name)) |disp| {
-                        const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp}) catch return tymod.ID_ANY;
-                        return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                        return self.pooledTypeRef("typeof {s}", .{disp}) orelse tymod.ID_ANY;
                     }
                     // `import <local> = <A.B.C>;` (internal alias, non-`require`):
                     // neither map above owns this form.
@@ -4213,8 +4225,7 @@ pub const Checker = struct {
                             const d = self.declAt(ns_name, node) orelse break :blk ns_name;
                             break :blk self.accessibleNameAt(d, ns_name, node) orelse ns_name;
                         };
-                        const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp}) catch return tymod.ID_ANY;
-                        return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                        return self.pooledTypeRef("typeof {s}", .{disp}) orelse tymod.ID_ANY;
                     }
                     return tymod.ID_ANY;
                 }
@@ -4279,9 +4290,7 @@ pub const Checker = struct {
                 const base_c = self.declaredTypeForSymbol(sym);
                 const stored_c = self.store.get(base_c);
                 if (stored_c.kind == .type_ref) {
-                    const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{stored_c.name}) catch
-                        return self.narrowAtUse(node, sym, base_c);
-                    return self.store.typeRef(typeof_name, &.{}) catch self.narrowAtUse(node, sym, base_c);
+                    return self.pooledTypeRef("typeof {s}", .{stored_c.name}) orelse self.narrowAtUse(node, sym, base_c);
                 }
                 return self.narrowAtUse(node, sym, base_c);
             }
@@ -4297,8 +4306,7 @@ pub const Checker = struct {
                 const tok_c2 = self.ast_ref.nodeMainToken(node);
                 const cls_n2 = self.ast_ref.tokenText(tok_c2);
                 if (cls_n2.len > 0) {
-                    const typeof_name2 = std.fmt.allocPrint(self.gpa, "typeof {s}", .{cls_n2}) catch return tymod.ID_ANY;
-                    return self.store.typeRef(typeof_name2, &.{}) catch tymod.ID_ANY;
+                    return self.pooledTypeRef("typeof {s}", .{cls_n2}) orelse tymod.ID_ANY;
                 }
                 return tymod.ID_ANY;
             }
@@ -4313,14 +4321,12 @@ pub const Checker = struct {
                     if (self.declAt(fn_name, node)) |ns_node| {
                         const ns_tag = self.ast_ref.nodeTag(ns_node);
                         if (ns_tag == .ts_namespace_decl or ns_tag == .ts_module_decl) {
-                            const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{fn_name}) catch return tymod.ID_ANY;
-                            return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                            return self.pooledTypeRef("typeof {s}", .{fn_name}) orelse tymod.ID_ANY;
                         }
                     }
                     // Expando function: `function foo() {} foo.x = 1` → typeof foo.
                     if (self.expando_fns.contains(fn_name)) {
-                        const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{fn_name}) catch return tymod.ID_ANY;
-                        return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                        return self.pooledTypeRef("typeof {s}", .{fn_name}) orelse tymod.ID_ANY;
                     }
                 }
             }
@@ -4331,8 +4337,7 @@ pub const Checker = struct {
                 const tok_v = self.ast_ref.nodeMainToken(node);
                 const v_name = self.ast_ref.tokenText(tok_v);
                 if (v_name.len > 0 and self.expando_objs.contains(v_name)) {
-                    const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{v_name}) catch return tymod.ID_ANY;
-                    return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+                    return self.pooledTypeRef("typeof {s}", .{v_name}) orelse tymod.ID_ANY;
                 }
             }
             const base = self.declaredTypeForSymbol(sym);
@@ -4635,14 +4640,12 @@ pub const Checker = struct {
             if (self.declAt(name, node)) |ns_node| {
                 const ns_tag = self.ast_ref.nodeTag(ns_node);
                 if (ns_tag == .ts_namespace_decl or ns_tag == .ts_module_decl) {
-                    const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return t;
-                    return self.store.typeRef(typeof_name, &.{}) catch t;
+                    return self.pooledTypeRef("typeof {s}", .{name}) orelse t;
                 }
             }
             // Expando function: `function foo() {} foo.x = 1` → typeof foo.
             if (self.expando_fns.contains(name)) {
-                const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return t;
-                return self.store.typeRef(typeof_name, &.{}) catch t;
+                return self.pooledTypeRef("typeof {s}", .{name}) orelse t;
             }
             return t;
         }
@@ -4654,8 +4657,7 @@ pub const Checker = struct {
         // When an enum identifier appears, it should be typed as the union of its members
         // (the type-side), not the object type (which is for member access like `Foo.Bar`).
         if (self.decl_index.enumKind(name) != null) {
-            const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return tymod.ID_ANY;
-            return self.store.typeRef(typeof_name, &.{}) catch tymod.ID_ANY;
+            return self.pooledTypeRef("typeof {s}", .{name}) orelse tymod.ID_ANY;
         }
         // Built-in global values (`console`, `Math`, `JSON`, ...) — fall
         // back to the curated lib shapes so member access / calls type
@@ -5030,13 +5032,7 @@ pub const Checker = struct {
         // receiver token, or a second alias's member access would print the
         // wrong prefix once the identifier lever starts doing so too.
         const recv_disp = self.requireAliasDisplayNameAt(recv_nm, pd0.lhs) orelse recv_nm;
-        const disp = std.fmt.allocPrint(self.gpa, "typeof {s}.{s}", .{ recv_disp, prop_nm }) catch return base;
-        const r = self.store.typeRef(disp, &.{}) catch {
-            self.gpa.free(disp);
-            return base;
-        };
-        self.string_pool.append(self.gpa, disp) catch self.gpa.free(disp);
-        return r;
+        return self.pooledTypeRef("typeof {s}.{s}", .{ recv_disp, prop_nm }) orelse base;
     }
 
     fn inferPropertyIdentInner(self: *Checker, node: NodeIndex) TypeId {
@@ -11852,8 +11848,7 @@ pub const Checker = struct {
     /// A display-only `keyof <name>` type for an unresolved type-parameter
     /// operand (rendered verbatim via the type_ref name).
     fn symbolicKeyof(self: *Checker, name: []const u8) TypeId {
-        const kn = std.fmt.allocPrint(self.gpa, "keyof {s}", .{name}) catch return tymod.ID_STRING;
-        return self.store.typeRef(kn, &.{}) catch tymod.ID_STRING;
+        return self.pooledTypeRef("keyof {s}", .{name}) orelse tymod.ID_STRING;
     }
 
     /// `typeof x` in type position — resolve to the value-side type of
@@ -11923,13 +11918,7 @@ pub const Checker = struct {
                     const s = self.ast_ref.tokenStart(root_tok);
                     const e = self.ast_ref.tokenStart(rhs_tok) + self.ast_ref.tokens.items(.len)[rhs_tok];
                     if (s < e and e <= self.ast_ref.source.len) {
-                        const disp = std.fmt.allocPrint(self.gpa, "typeof {s}", .{self.ast_ref.source[s..e]}) catch return tymod.ID_ANY;
-                        const r = self.store.typeRef(disp, &.{}) catch {
-                            self.gpa.free(disp);
-                            return tymod.ID_ANY;
-                        };
-                        self.string_pool.append(self.gpa, disp) catch self.gpa.free(disp);
-                        return r;
+                        return self.pooledTypeRef("typeof {s}", .{self.ast_ref.source[s..e]}) orelse tymod.ID_ANY;
                     }
                 }
             }
@@ -11948,13 +11937,7 @@ pub const Checker = struct {
         // that would arise from re-entering the function type builder.
         // tsc renders self-referential function return types as `typeof fn`.
         if (self.typeof_building.contains(name)) {
-            const disp = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return tymod.ID_UNKNOWN;
-            const r = self.store.typeRef(disp, &.{}) catch {
-                self.gpa.free(disp);
-                return tymod.ID_UNKNOWN;
-            };
-            self.string_pool.append(self.gpa, disp) catch self.gpa.free(disp);
-            return r;
+            return self.pooledTypeRef("typeof {s}", .{name}) orelse tymod.ID_UNKNOWN;
         }
         // Cycle break: a `typeof name` that re-enters while already resolving the
         // same name (self/mutually-recursive function types) resolves to unknown.
@@ -12023,13 +12006,7 @@ pub const Checker = struct {
         // parameter's type isn't `any` (`(a: any): typeof a` is just `any`).
         if (self.typeofParamInScope(ty_node, name)) |pty| {
             if (tymod.isAny(&self.store, pty) or pty.eq(tymod.ID_UNKNOWN)) return tymod.ID_ANY;
-            const disp = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return tymod.ID_ANY;
-            const r = self.store.typeRef(disp, &.{}) catch {
-                self.gpa.free(disp);
-                return tymod.ID_ANY;
-            };
-            self.string_pool.append(self.gpa, disp) catch self.gpa.free(disp);
-            return r;
+            return self.pooledTypeRef("typeof {s}", .{name}) orelse tymod.ID_ANY;
         }
         // Unresolved typeof reference → `any` (safe default for unmodeled types).
         return tymod.ID_ANY;
@@ -14430,12 +14407,7 @@ pub const Checker = struct {
         }
         buf.append(self.gpa, '`') catch return null;
         const owned = buf.toOwnedSlice(self.gpa) catch return null;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return null;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned);
     }
 
     fn resolveTemplateLiteralType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -14568,13 +14540,7 @@ pub const Checker = struct {
         defer self.gpa.free(tr);
         const fa = self.typeToString(fal) catch return null;
         defer self.gpa.free(fa);
-        const s = std.fmt.allocPrint(self.gpa, "{s} extends {s} ? {s} : {s}", .{ ch, ex, tr, fa }) catch return null;
-        const r = self.store.typeRef(s, &.{}) catch {
-            self.gpa.free(s);
-            return null;
-        };
-        self.string_pool.append(self.gpa, s) catch self.gpa.free(s);
-        return r;
+        return self.pooledTypeRef("{s} extends {s} ? {s} : {s}", .{ ch, ex, tr, fa }) orelse null;
     }
 
     fn resolveConditionalType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -15665,13 +15631,7 @@ pub const Checker = struct {
         }
         if (ix_owned) ix = self.typeToString(idx_ty) catch return tymod.ID_UNKNOWN;
         defer if (ix_owned) self.gpa.free(ix);
-        const s = std.fmt.allocPrint(self.gpa, "{s}[{s}]", .{ o, ix }) catch return tymod.ID_UNKNOWN;
-        const r = self.store.typeRef(s, &.{}) catch {
-            self.gpa.free(s);
-            return tymod.ID_UNKNOWN;
-        };
-        self.string_pool.append(self.gpa, s) catch self.gpa.free(s);
-        return r;
+        return self.pooledTypeRef("{s}[{s}]", .{ o, ix }) orelse tymod.ID_UNKNOWN;
     }
 
     fn resolveIndexedAccess(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -15858,12 +15818,7 @@ pub const Checker = struct {
         buf.appendSlice(self.gpa, v) catch return null;
         buf.appendSlice(self.gpa, "; }") catch return null;
         const owned = buf.toOwnedSlice(self.gpa) catch return null;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return null;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned);
     }
 
     fn resolveMappedType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -16427,8 +16382,7 @@ pub const Checker = struct {
             "ReferenceError", "URIError", "EvalError", "AggregateError",
         }) |ename| {
             const ctor_name = try std.fmt.allocPrint(self.gpa, "{s}Constructor", .{ename});
-            self.string_pool.append(self.gpa, ctor_name) catch {};
-            const ctor_ty = try self.store.typeRef(ctor_name, &.{});
+            const ctor_ty = self.pooledTypeRefOwned(ctor_name) orelse return error.OutOfMemory;
             try self.global_value_types.put(self.gpa, ename, ctor_ty);
         }
 
@@ -18184,12 +18138,7 @@ pub const Checker = struct {
         }
         buf.append(self.gpa, ']') catch return tymod.ID_UNKNOWN;
         const owned = buf.toOwnedSlice(self.gpa) catch return tymod.ID_UNKNOWN;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return tymod.ID_UNKNOWN;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned) orelse tymod.ID_UNKNOWN;
     }
 
     fn removeNullUndefined(self: *Checker, id: TypeId) TypeId {
@@ -20909,12 +20858,7 @@ pub const Checker = struct {
         }
         buf.append(self.gpa, ']') catch return null;
         const owned = buf.toOwnedSlice(self.gpa) catch return null;
-        const r = self.store.typeRef(owned, &.{}) catch {
-            self.gpa.free(owned);
-            return null;
-        };
-        self.string_pool.append(self.gpa, owned) catch self.gpa.free(owned);
-        return r;
+        return self.pooledTypeRefOwned(owned);
     }
 
     fn resolveTupleType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -23340,8 +23284,7 @@ pub const Checker = struct {
             {
                 const inst = mt.name[0 .. mt.name.len - "Constructor".len];
                 const owned = self.gpa.dupe(u8, inst) catch return null;
-                self.string_pool.append(self.gpa, owned) catch {};
-                return self.store.typeRef(owned, &.{}) catch null;
+                return self.pooledTypeRefOwned(owned);
             }
             // `new Intl.X(...)` / `new Temporal.X(...)` by SYNTAX: root is the
             // lib namespace global → the instance is `Intl.X` / `Temporal.X`,
@@ -24734,13 +24677,7 @@ pub const Checker = struct {
         const s = self.ast_ref.tokenStart(root_tok);
         const e = self.ast_ref.tokenStart(rhs_tok) + self.ast_ref.tokens.items(.len)[rhs_tok];
         if (s >= e or e > self.ast_ref.source.len) return null;
-        const disp = std.fmt.allocPrint(self.gpa, "typeof {s}", .{self.ast_ref.source[s..e]}) catch return null;
-        const r = self.store.typeRef(disp, &.{}) catch {
-            self.gpa.free(disp);
-            return null;
-        };
-        self.string_pool.append(self.gpa, disp) catch self.gpa.free(disp);
-        return r;
+        return self.pooledTypeRef("typeof {s}", .{self.ast_ref.source[s..e]}) orelse null;
     }
 
     fn inferMember(self: *Checker, node: NodeIndex) TypeId {
@@ -26100,13 +26037,7 @@ pub const Checker = struct {
         // so `import(…).then(…)` stays a gap rather than diverging from tsc's lib
         // Promise signature.  `await import(…)` is special-cased in inferAwait.
         const t = self.store.get(inner);
-        const pn = std.fmt.allocPrint(self.gpa, "Promise<{s}>", .{t.name}) catch return tymod.ID_ANY;
-        const r = self.store.typeRef(pn, &.{}) catch {
-            self.gpa.free(pn);
-            return tymod.ID_ANY;
-        };
-        self.string_pool.append(self.gpa, pn) catch self.gpa.free(pn);
-        return r;
+        return self.pooledTypeRef("Promise<{s}>", .{t.name}) orelse tymod.ID_ANY;
     }
 
     /// `Promise<any>` for a dynamic import whose result type can't be a concrete
@@ -26158,13 +26089,7 @@ pub const Checker = struct {
         const sec_src = self.resolvedModuleSpecSource(spec) orelse return null;
         if (std.mem.indexOf(u8, sec_src, "export =") != null or
             std.mem.indexOf(u8, sec_src, "export=") != null) return null;
-        const inner_name = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{spec}) catch return null;
-        const inner = self.store.typeRef(inner_name, &.{}) catch {
-            self.gpa.free(inner_name);
-            return null;
-        };
-        self.string_pool.append(self.gpa, inner_name) catch self.gpa.free(inner_name);
-        return inner;
+        return self.pooledTypeRef("typeof import(\"{s}\")", .{spec});
     }
 
     /// The display type of the local binding of `import * as X from "<spec>"` —
@@ -26604,13 +26529,7 @@ pub const Checker = struct {
                 break :blk self.firstBoundLocal(local) orelse return null;
             },
         };
-        const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{shown}) catch return null;
-        const r = self.store.typeRef(tn, &.{}) catch {
-            self.gpa.free(tn);
-            return null;
-        };
-        self.string_pool.append(self.gpa, tn) catch self.gpa.free(tn);
-        return r;
+        return self.pooledTypeRef("typeof {s}", .{shown}) orelse null;
     }
 
     /// The specifier NODE itself (`{ SomeClass }`) carries the same text as its
@@ -26769,13 +26688,7 @@ pub const Checker = struct {
 
     fn namespaceImportBindingType(self: *Checker, ns_name: []const u8, spec: []const u8, use_site: NodeIndex) ?TypeId {
         const disp = self.namespaceImportDisplayName(ns_name, spec, use_site) orelse return null;
-        const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp}) catch return null;
-        const r = self.store.typeRef(tn, &.{}) catch {
-            self.gpa.free(tn);
-            return null;
-        };
-        self.string_pool.append(self.gpa, tn) catch self.gpa.free(tn);
-        return r;
+        return self.pooledTypeRef("typeof {s}", .{disp}) orelse null;
     }
 
     /// Does an ES `import` written in `use_site`'s section resolve like
@@ -27547,11 +27460,7 @@ pub const Checker = struct {
                 std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ ns_name, nm_disp }) catch continue
             else
                 self.gpa.dupe(u8, nm_disp) catch continue; // an alias already fully names the entity
-            const leaf = self.store.typeRef(qn, &.{}) catch {
-                self.gpa.free(qn);
-                continue;
-            };
-            self.string_pool.append(self.gpa, qn) catch self.gpa.free(qn);
+            const leaf = self.pooledTypeRefOwned(qn) orelse continue;
             keys[k] = nm;
             vals[k] = leaf;
             k += 1;
@@ -27894,13 +27803,7 @@ pub const Checker = struct {
         {
             const on = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(obj_node));
             if (self.importedEnumDisplayName(on)) |ename| {
-                const qn = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ ename, prop_name }) catch return tymod.ID_ANY;
-                const r = self.store.typeRef(qn, &.{}) catch {
-                    self.gpa.free(qn);
-                    return tymod.ID_ANY;
-                };
-                self.string_pool.append(self.gpa, qn) catch self.gpa.free(qn);
-                return r;
+                return self.pooledTypeRef("{s}.{s}", .{ ename, prop_name }) orelse tymod.ID_ANY;
             }
         }
         const obj = self.store.get(obj_ty);
@@ -28067,13 +27970,11 @@ pub const Checker = struct {
                         switch (self.ast_ref.nodeTag(ep.value)) {
                             .fn_expr, .async_fn_expr, .generator_fn_expr,
                             .async_generator_fn_expr, .class_expr => {
-                                const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{prop_name}) catch break;
-                                return self.store.typeRef(tn, &.{}) catch tymod.ID_ANY;
+                                return self.pooledTypeRef("typeof {s}", .{prop_name}) orelse tymod.ID_ANY;
                             },
                             .object_literal => {
                                 if (self.isEmptyObjectLiteral(ep.value)) {
-                                    const tn = std.fmt.allocPrint(self.gpa, "typeof {s}.{s}", .{ inner_name, prop_name }) catch break;
-                                    return self.store.typeRef(tn, &.{}) catch tymod.ID_ANY;
+                                    return self.pooledTypeRef("typeof {s}.{s}", .{ inner_name, prop_name }) orelse tymod.ID_ANY;
                                 }
                             },
                             else => {},
@@ -29534,8 +29435,7 @@ pub const Checker = struct {
             var buf: [64]u8 = undefined;
             const ctor = std.fmt.bufPrint(&buf, "Intl.{s}Constructor", .{name}) catch return null;
             const owned = self.gpa.dupe(u8, ctor) catch return null;
-            self.string_pool.append(self.gpa, owned) catch {};
-            return self.store.typeRef(owned, &.{}) catch null;
+            return self.pooledTypeRefOwned(owned);
         }
         return null;
     }
@@ -29606,8 +29506,7 @@ pub const Checker = struct {
                 var buf: [64]u8 = undefined;
                 const ctor = std.fmt.bufPrint(&buf, "Temporal.{s}Constructor", .{name}) catch return null;
                 const owned = self.gpa.dupe(u8, ctor) catch return null;
-                self.string_pool.append(self.gpa, owned) catch {};
-                return self.store.typeRef(owned, &.{}) catch null;
+                return self.pooledTypeRefOwned(owned);
             }
             if (std.mem.eql(u8, name, "Now")) return self.tempRef("typeof Temporal.Now");
             return null;
@@ -30619,13 +30518,7 @@ pub const Checker = struct {
                 if (cd.name == .none) return null;
                 const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 if (name.len == 0) return null;
-                const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return null;
-                const r = self.store.typeRef(tn, &.{}) catch {
-                    self.gpa.free(tn);
-                    return null;
-                };
-                self.string_pool.append(self.gpa, tn) catch self.gpa.free(tn);
-                return r;
+                return self.pooledTypeRef("typeof {s}", .{name}) orelse null;
             }
             const qp = parents[q];
             if (qp == NONE) return null;
@@ -30913,8 +30806,7 @@ pub const Checker = struct {
                             const base = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(sc));
                             if (base.len == 0) return tymod.ID_ANY;
                             if (is_static) {
-                                const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{base}) catch return tymod.ID_ANY;
-                                return self.store.typeRef(tn, &.{}) catch tymod.ID_ANY;
+                                return self.pooledTypeRef("typeof {s}", .{base}) orelse tymod.ID_ANY;
                             }
                             return self.store.typeRef(base, &.{}) catch tymod.ID_ANY;
                         }
@@ -32093,8 +31985,7 @@ pub const Checker = struct {
                                     if (cd.name != .none) {
                                         const cls_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                                         if (cls_name.len > 0) {
-                                            const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{cls_name}) catch return tymod.ID_ANY;
-                                            return self.store.typeRef(tn, &.{}) catch tymod.ID_ANY;
+                                            return self.pooledTypeRef("typeof {s}", .{cls_name}) orelse tymod.ID_ANY;
                                         }
                                     }
                                 }
@@ -33176,4 +33067,102 @@ test "nested arrows: 300 nested arrow functions do not overflow the type-positio
     const ty = try deepCheck(gpa, ty_src, .{});
     defer gpa.free(ty.display);
     try std.testing.expect(ty.display.len > 0);
+}
+
+test "value-position class/namespace names do not leak their `typeof X` display (#51)" {
+    const allocator = std.testing.allocator;
+    const src =
+        \\class C {}
+        \\namespace N { export function f() {} }
+        \\var a = C; var b = C; var c = N; var d = N; var e = C;
+    ;
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &ast_result, .{
+        .is_module = false,
+        .build_parents = true,
+    });
+    defer sem.deinit(allocator);
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{});
+    defer checker.deinit();
+
+    var seen: u32 = 0;
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @enumFromInt(i);
+        if (ast_result.nodeTag(ni) != .declarator) continue;
+        const rhs = ast_result.nodeData(ni).rhs;
+        // Type twice: the second (cached) read must still see a live name.
+        _ = checker.typeOf(rhs);
+        const t = checker.store.get(checker.typeOf(rhs));
+        try std.testing.expect(std.mem.startsWith(u8, t.name, "typeof "));
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 5), seen);
+}
+
+fn allBytes55(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c != 0x55) return false;
+    return true;
+}
+
+/// Drives namedTupleDisplay / templateLiteralTypeDisplay through every OOM
+/// point. string_pool is shrunk to its length and resize failures are induced
+/// so the pool append really fails; store.gpa fails too. DebugAllocator
+/// poisons freed memory with 0x55, so a stored name that is all 0x55 is a
+/// use-after-free of a freed display name.
+fn expectDisplayOomClean(comptime src: []const u8, comptime tag: ast.Node.Tag, comptime expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyze(allocator, &ast_result);
+    defer sem.deinit(allocator);
+
+    // Checker.init itself is not OOM-clean; fail only inside the display fn.
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{});
+    defer checker.deinit();
+
+    const node = firstNodeOfTag(&ast_result, tag) orelse return error.NoNode;
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        checker.string_pool.shrinkAndFree(allocator, checker.string_pool.items.len);
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        checker.gpa = failing.allocator();
+        checker.store.gpa = failing.allocator();
+        const r = switch (tag) {
+            .ts_tuple_type => blk: {
+                const data = ast_result.nodeData(node);
+                const elems = checker.directRange(data.lhs, data.rhs) orelse return error.NoElems;
+                break :blk checker.namedTupleDisplay(elems);
+            },
+            .ts_template_literal_type => checker.templateLiteralTypeDisplay(node),
+            else => @compileError("unsupported tag"),
+        };
+        checker.gpa = allocator;
+        checker.store.gpa = allocator;
+        if (r) |id| try std.testing.expect(!allBytes55(checker.store.get(id).name));
+        for (checker.store.types.items) |t| try std.testing.expect(!allBytes55(t.name));
+        if (!failing.has_induced_failure) {
+            const id = r orelse return error.NoResult;
+            try std.testing.expectEqualStrings(expected, checker.store.get(id).name);
+            break;
+        }
+    }
+}
+
+test "Checker: namedTupleDisplay frees or pools its name under every OOM point (#51)" {
+    try expectDisplayOomClean("type T = [a: number, b?: string];", .ts_tuple_type, "[a: number, b?: string]");
+}
+
+test "Checker: templateLiteralTypeDisplay frees or pools its name under every OOM point (#51)" {
+    try expectDisplayOomClean("type T = `x${string}y`;", .ts_template_literal_type, "`x${string}y`");
 }
