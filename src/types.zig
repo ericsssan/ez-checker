@@ -509,6 +509,7 @@ pub const TypeStore = struct {
 
     pub fn init(gpa: std.mem.Allocator) !TypeStore {
         var self: TypeStore = .{ .gpa = gpa };
+        errdefer self.deinit();
         try self.types.ensureTotalCapacity(gpa, SINGLETON_COUNT);
         // Order MUST match the ID_* constants above.
         try self.types.append(gpa, .{ .kind = .any });

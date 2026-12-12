@@ -128,13 +128,31 @@ pub const CheckerOpts = struct {
     pub const fallback_stack_bytes: usize = 4 * 1024 * 1024;
 
     pub const Target = enum {
-        es5, es2015, es2016, es2017, es2018, es2019,
-        es2020, es2021, es2022, es2023, esnext,
+        es5,
+        es2015,
+        es2016,
+        es2017,
+        es2018,
+        es2019,
+        es2020,
+        es2021,
+        es2022,
+        es2023,
+        esnext,
     };
     pub const Module = enum {
-        commonjs, amd, system, umd,
-        es2015, es2020, es2022, esnext,
-        node16, node18, node20, nodenext,
+        commonjs,
+        amd,
+        system,
+        umd,
+        es2015,
+        es2020,
+        es2022,
+        esnext,
+        node16,
+        node18,
+        node20,
+        nodenext,
         none,
     };
 
@@ -610,12 +628,11 @@ const ScopeTree = struct {
         // Pass 1: a scope per introducer node (parent filled in pass 2).
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const kind: Kind = switch (self.ast.nodeTag(ni)) {
                 .ts_namespace_decl => .namespace,
                 .ts_module_decl => .module,
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .method_def, .getter_def, .setter_def => .function,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .method_def, .getter_def, .setter_def => .function,
                 .block_stmt, .for_stmt, .for_in_stmt, .for_of_stmt => .block,
                 else => continue,
             };
@@ -657,14 +674,14 @@ const ScopeTree = struct {
         // Pass 2: link each scope to its enclosing scope.
         var it = self.intro.iterator();
         while (it.next()) |e| {
-            self.scopes.items[e.value_ptr.*].parent = self.enclosingScopeIdx(@enumFromInt(e.key_ptr.*));
+            self.scopes.items[e.value_ptr.*].parent = self.enclosingScopeIdx(@fromBackingInt(@intCast(e.key_ptr.*)));
         }
     }
 
     /// The scope index CONTAINING `node` — the scope of its nearest
     /// scope-introducing ancestor (global = 0 when there is none).
     fn enclosingScopeIdx(self: *const ScopeTree, node: NodeIndex) u32 {
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (node.toInt() < self.parents.len) self.parents[node.toInt()] else NONE;
         while (p != NONE) : (p = self.parents[p]) {
             if (self.intro.get(p)) |idx| return idx;
@@ -1436,16 +1453,22 @@ pub const Checker = struct {
         opts: CheckerOpts,
     ) !Checker {
         const node_count = ast_ref.nodes.len;
+        // Field-level errdefers free each piece until `self` takes ownership;
+        // after that `self.deinit` frees everything.
+        var owned = false;
         const node_types = try gpa.alloc(TypeId, node_count);
+        errdefer if (!owned) gpa.free(node_types);
         @memset(node_types, TypeId.none);
         const sym_count = semantic.symbols.list.len;
         const sym_types = try gpa.alloc(TypeId, sym_count);
+        errdefer if (!owned) gpa.free(sym_types);
         @memset(sym_types, TypeId.none);
         // Reverse index: identifier node → resolved SymbolId, built once from
         // the reference table.  Replaces `symbolForIdentRef`'s O(refs) linear
         // scan (run per identifier inference) with an O(1) lookup.  Sentinel
         // 0xFFFFFFFF = no resolved symbol for that node.
         const node_to_sym = try gpa.alloc(u32, node_count);
+        errdefer if (!owned) gpa.free(node_to_sym);
         @memset(node_to_sym, 0xFFFFFFFF);
         {
             const refs = &semantic.references;
@@ -1458,11 +1481,13 @@ pub const Checker = struct {
                 if (ni < node_count) node_to_sym[ni] = refs.getSymbol(rid).toInt();
             }
         }
+        var store = try TypeStore.init(gpa);
+        errdefer if (!owned) store.deinit();
         var self: Checker = .{
             .gpa = gpa,
             .ast_ref = ast_ref,
             .semantic = semantic,
-            .store = try TypeStore.init(gpa),
+            .store = store,
             .node_types = node_types,
             .sym_types = sym_types,
             .node_to_sym = node_to_sym,
@@ -1474,6 +1499,8 @@ pub const Checker = struct {
             .scope_tree = .{ .gpa = gpa, .ast = ast_ref, .parents = semantic.parent_indices },
             .symbol_table = .{ .gpa = gpa },
         };
+        owned = true;
+        errdefer self.deinit();
         try self.buildKnownTypeNames();
         try self.buildGlobalValueTypes();
         return self;
@@ -1582,8 +1609,8 @@ pub const Checker = struct {
             self.require_aliases.deinit(self.gpa);
             self.require_alias_decls.deinit(self.gpa);
             self.circular_init_cache.deinit(self.gpa);
-        self.tp_owner_map.deinit(self.gpa);
-        self.sig_type_params.deinit(self.gpa);
+            self.tp_owner_map.deinit(self.gpa);
+            self.sig_type_params.deinit(self.gpa);
         }
         {
             var it = self.sig_tp_info.valueIterator();
@@ -1609,22 +1636,22 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const tag = self.ast_ref.nodeTag(ni);
             if (tag != .export_default_class and tag != .export_default_expr) continue;
             const inner = self.ast_ref.nodeData(ni).lhs;
             if (inner == .none) continue;
             switch (self.ast_ref.nodeTag(inner)) {
                 .class_decl => {
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(self.ast_ref.nodeData(inner).lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(self.ast_ref.nodeData(inner).lhs));
                     if (cd.name != .none) return self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 },
                 .ts_interface_decl => {
-                    const id = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(self.ast_ref.nodeData(inner).lhs));
+                    const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(inner).lhs));
                     return self.ast_ref.tokenText(id.name);
                 },
                 .ts_enum_decl => {
-                    const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(self.ast_ref.nodeData(inner).lhs));
+                    const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(self.ast_ref.nodeData(inner).lhs));
                     return self.ast_ref.tokenText(ed.name);
                 },
                 else => {},
@@ -1657,7 +1684,7 @@ pub const Checker = struct {
                 var stmt = parents[di];
                 if (stmt >= parents.len) continue;
                 var up = parents[stmt];
-                if (up < self.ast_ref.nodes.len and self.ast_ref.nodeTag(@enumFromInt(up)) == .export_named) {
+                if (up < self.ast_ref.nodes.len and self.ast_ref.nodeTag(@fromBackingInt(@intCast(up))) == .export_named) {
                     stmt = up;
                     up = parents[stmt];
                 }
@@ -1880,28 +1907,66 @@ pub const Checker = struct {
     fn spineChild(self: *Checker, node: NodeIndex) NodeIndex {
         const d = self.ast_ref.nodeData(node);
         return switch (self.ast_ref.nodeTag(node)) {
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-            .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right,
-            .logical_and, .logical_or, .nullish_coalesce,
-            .member_expr, .computed_member_expr,
-            .optional_member_expr, .optional_computed_member_expr,
-            .call_expr, .optional_call_expr, .new_expr, .tagged_template,
-            .ts_as_expr, .ts_satisfies_expr, .ts_non_null_expr,
-            .grouping_expr, .await_expr, .spread_element,
-            .logical_not, .unary_minus, .unary_plus, .bitwise_not,
-            .prefix_inc, .prefix_dec, .postfix_inc, .postfix_dec,
+            .add,
+            .subtract,
+            .multiply,
+            .divide,
+            .modulo,
+            .exponentiate,
+            .bitwise_and,
+            .bitwise_or,
+            .bitwise_xor,
+            .shift_left,
+            .shift_right,
+            .unsigned_shift_right,
+            .logical_and,
+            .logical_or,
+            .nullish_coalesce,
+            .member_expr,
+            .computed_member_expr,
+            .optional_member_expr,
+            .optional_computed_member_expr,
+            .call_expr,
+            .optional_call_expr,
+            .new_expr,
+            .tagged_template,
+            .ts_as_expr,
+            .ts_satisfies_expr,
+            .ts_non_null_expr,
+            .grouping_expr,
+            .await_expr,
+            .spread_element,
+            .logical_not,
+            .unary_minus,
+            .unary_plus,
+            .bitwise_not,
+            .prefix_inc,
+            .prefix_dec,
+            .postfix_inc,
+            .postfix_dec,
             => d.lhs,
             .ts_type_assertion => d.rhs,
-            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign,
-            .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign,
-            .shl_assign, .shr_assign, .ushr_assign,
-            .logical_or_assign, .logical_and_assign, .nullish_assign,
+            .assign,
+            .add_assign,
+            .sub_assign,
+            .mul_assign,
+            .div_assign,
+            .mod_assign,
+            .exp_assign,
+            .and_assign,
+            .or_assign,
+            .xor_assign,
+            .shl_assign,
+            .shr_assign,
+            .ushr_assign,
+            .logical_or_assign,
+            .logical_and_assign,
+            .nullish_assign,
             => d.rhs,
             // `c ? x : c ? y : …` nests in the alternate, `c ? c ? x : y : …`
             // in the consequent.
             .conditional => blk: {
-                const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(d.rhs));
+                const cd = self.ast_ref.extraData(ast.Conditional, @backingInt(d.rhs));
                 if (cd.consequent != .none and cd.alternate != .none and
                     self.ast_ref.nodeTag(cd.consequent) == .conditional and
                     self.ast_ref.nodeTag(cd.alternate) != .conditional)
@@ -1975,11 +2040,11 @@ pub const Checker = struct {
     /// binding) — NOT an assignment target (`[a] = x`, whose type is the RHS).
     fn arrayPatternIsBinding(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var guard: u8 = 0;
         while (p != NONE and p < parents.len and p < self.ast_ref.nodes.len and guard < 10) : (guard += 1) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(p))) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)))) {
                 .array_pattern, .object_pattern, .assignment_pattern => {}, // pattern wrapper — keep walking
                 .declarator, .var_decl, .let_decl, .const_decl, .for_of_stmt, .for_in_stmt => return true,
                 else => return false, // assignment target (`.assign`) / param / other → not a binding decl
@@ -2050,14 +2115,14 @@ pub const Checker = struct {
                     (if (self.store.get(e).kind == .tuple_t) self.tupleOrArrayElement(e, i) else null)
                 else
                     null;
-                elems[i] = self.bindingElementValueType(@enumFromInt(raw), slot_ctx, depth) orelse return null;
+                elems[i] = self.bindingElementValueType(@fromBackingInt(@intCast(raw)), slot_ctx, depth) orelse return null;
             }
             return self.store.tupleOf(elems[0..slice.len]) catch null;
         }
         if (tag == .object_pattern) {
             var props: [24]tymod.ObjectProp = undefined;
             for (slice, 0..) |raw, i| {
-                const prop: NodeIndex = @enumFromInt(raw);
+                const prop: NodeIndex = @fromBackingInt(@intCast(raw));
                 const pd = self.ast_ref.nodeData(prop);
                 const valnode: NodeIndex = switch (self.ast_ref.nodeTag(prop)) {
                     .property => pd.rhs, // key: value
@@ -2137,8 +2202,7 @@ pub const Checker = struct {
             // on the receiver type.  property_ident has no symbol reference, so
             // skip straight to the parent-based dispatch.
             .property_ident => self.inferPropertyIdent(node),
-            .import_specifier, .import_default_specifier, .import_namespace_specifier =>
-                self.importSpecifierType(node),
+            .import_specifier, .import_default_specifier, .import_namespace_specifier => self.importSpecifierType(node),
             .export_specifier => blk: {
                 const sd = self.ast_ref.nodeData(node);
                 if (sd.lhs == .none) break :blk tymod.ID_ANY;
@@ -2181,9 +2245,7 @@ pub const Checker = struct {
                     // named `typeof X` entity, the assignment displays it too.
                     if (ad.rhs != .none) {
                         switch (self.ast_ref.nodeTag(ad.rhs)) {
-                            .fn_expr, .async_fn_expr, .generator_fn_expr,
-                            .async_generator_fn_expr, .arrow_fn, .async_arrow_fn,
-                            .class_expr, .object_literal => {
+                            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .class_expr, .object_literal => {
                                 const lt = self.typeOf(ad.lhs);
                                 const ltt = self.store.get(lt);
                                 if (ltt.kind == .type_ref and
@@ -2221,9 +2283,7 @@ pub const Checker = struct {
                 break :blk lhs_ty;
             },
             // All other compound arithmetic/bitwise assignments: bigint-aware.
-            .sub_assign, .mul_assign, .div_assign, .mod_assign,
-            .exp_assign, .and_assign, .or_assign, .xor_assign, .shl_assign,
-            .shr_assign, .ushr_assign => blk: {
+            .sub_assign, .mul_assign, .div_assign, .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign, .shl_assign, .shr_assign, .ushr_assign => blk: {
                 const data = self.ast_ref.nodeData(node);
                 if (data.lhs == .none or data.rhs == .none) break :blk tymod.ID_ANY;
                 const lhs_big = isBigintish(&self.store, self.typeOf(data.lhs));
@@ -2266,9 +2326,7 @@ pub const Checker = struct {
 
             .add, .subtract, .multiply, .divide, .modulo, .exponentiate => self.inferArith(node, t),
 
-            .equal, .not_equal, .strict_equal, .strict_not_equal,
-            .less_than, .greater_than, .less_equal, .greater_equal,
-            .instanceof_expr, .in_expr => blk: {
+            .equal, .not_equal, .strict_equal, .strict_not_equal, .less_than, .greater_than, .less_equal, .greater_equal, .instanceof_expr, .in_expr => blk: {
                 const data = self.ast_ref.nodeData(node);
                 if (data.lhs == .none or data.rhs == .none) break :blk tymod.ID_ANY;
                 break :blk tymod.ID_BOOLEAN;
@@ -2369,8 +2427,7 @@ pub const Checker = struct {
             // we don't infer return types from bodies yet.
             .call_expr, .optional_call_expr, .new_expr => self.inferCallReturn(node),
 
-            .member_expr, .computed_member_expr,
-            .optional_member_expr, .optional_computed_member_expr => self.inferMember(node),
+            .member_expr, .computed_member_expr, .optional_member_expr, .optional_computed_member_expr => self.inferMember(node),
 
             .await_expr => self.inferAwait(node),
             // `new.target` — the constructor of the nearest enclosing non-arrow
@@ -2386,20 +2443,29 @@ pub const Checker = struct {
             // Function/arrow expressions build a function_t carrying
             // their signature (param types + return type).  Class
             // expressions still fall back to unknown for now.
-            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                => self.expandoFunctionType(node, self.functionTypeFromFnDecl(node)),
+            .fn_expr,
+            .async_fn_expr,
+            .generator_fn_expr,
+            .async_generator_fn_expr,
+            => self.expandoFunctionType(node, self.functionTypeFromFnDecl(node)),
             .arrow_fn, .async_arrow_fn => self.expandoFunctionType(node, self.functionTypeFromArrow(node)),
             // Object-literal method shorthands (`{ async f() {} }`).
             // The facade calls typeOf(method_def) when the synthetic FunctionExpression
             // has no _i; this gives returnsThenable the correct function_t.
             .method_def, .computed_method_def => blk: {
                 const d = self.ast_ref.nodeData(node);
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(d.rhs));
-                const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(d.rhs));
+                const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                 const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                 const mresult = self.buildFunctionTypeG(
-                    md.params_start, md.params_end, md.return_type, md.body, is_async, is_generator,
-                    md.type_params, md.type_params_end,
+                    md.params_start,
+                    md.params_end,
+                    md.return_type,
+                    md.body,
+                    is_async,
+                    is_generator,
+                    md.type_params,
+                    md.type_params_end,
                 );
                 break :blk mresult;
             },
@@ -2444,7 +2510,7 @@ pub const Checker = struct {
             .ts_enum_decl => blk: {
                 const ed_data = self.ast_ref.nodeData(node);
                 if (ed_data.lhs == .none) break :blk tymod.ID_ANY;
-                const ged = self.ast_ref.extraData(ast.EnumData, @intFromEnum(ed_data.lhs));
+                const ged = self.ast_ref.extraData(ast.EnumData, @backingInt(ed_data.lhs));
                 const enum_name = self.ast_ref.tokenText(ged.name);
                 break :blk self.store.typeRef(enum_name, &.{}) catch tymod.ID_ANY;
             },
@@ -2469,18 +2535,57 @@ pub const Checker = struct {
         var i: usize = 0;
         outer: while (i < inner.len) {
             if (inner[i] != '\\' or i + 1 >= inner.len) {
-                buf.append(self.gpa, inner[i]) catch { i = inner.len; break :outer; };
+                buf.append(self.gpa, inner[i]) catch {
+                    i = inner.len;
+                    break :outer;
+                };
                 i += 1;
                 continue;
             }
             const esc = inner[i + 1];
             switch (esc) {
-                'n' => { buf.append(self.gpa, '\n') catch { i = inner.len; break :outer; }; i += 2; },
-                'r' => { buf.append(self.gpa, '\r') catch { i = inner.len; break :outer; }; i += 2; },
-                't' => { buf.append(self.gpa, '\t') catch { i = inner.len; break :outer; }; i += 2; },
-                'b' => { buf.append(self.gpa, 0x08) catch { i = inner.len; break :outer; }; i += 2; },
-                'f' => { buf.append(self.gpa, 0x0C) catch { i = inner.len; break :outer; }; i += 2; },
-                'v' => { buf.append(self.gpa, 0x0B) catch { i = inner.len; break :outer; }; i += 2; },
+                'n' => {
+                    buf.append(self.gpa, '\n') catch {
+                        i = inner.len;
+                        break :outer;
+                    };
+                    i += 2;
+                },
+                'r' => {
+                    buf.append(self.gpa, '\r') catch {
+                        i = inner.len;
+                        break :outer;
+                    };
+                    i += 2;
+                },
+                't' => {
+                    buf.append(self.gpa, '\t') catch {
+                        i = inner.len;
+                        break :outer;
+                    };
+                    i += 2;
+                },
+                'b' => {
+                    buf.append(self.gpa, 0x08) catch {
+                        i = inner.len;
+                        break :outer;
+                    };
+                    i += 2;
+                },
+                'f' => {
+                    buf.append(self.gpa, 0x0C) catch {
+                        i = inner.len;
+                        break :outer;
+                    };
+                    i += 2;
+                },
+                'v' => {
+                    buf.append(self.gpa, 0x0B) catch {
+                        i = inner.len;
+                        break :outer;
+                    };
+                    i += 2;
+                },
                 '0'...'7' => {
                     // Octal escape: \N, \NN, or \NNN
                     var val: u32 = esc - '0';
@@ -2495,11 +2600,17 @@ pub const Checker = struct {
                     }
                     var tbuf: [4]u8 = undefined;
                     const len2 = std.unicode.utf8Encode(@intCast(val), &tbuf) catch {
-                        buf.append(self.gpa, '?') catch { i = inner.len; break :outer; };
+                        buf.append(self.gpa, '?') catch {
+                            i = inner.len;
+                            break :outer;
+                        };
                         i = j;
                         continue;
                     };
-                    buf.appendSlice(self.gpa, tbuf[0..len2]) catch { i = inner.len; break :outer; };
+                    buf.appendSlice(self.gpa, tbuf[0..len2]) catch {
+                        i = inner.len;
+                        break :outer;
+                    };
                     i = j;
                 },
                 'x' => {
@@ -2508,58 +2619,91 @@ pub const Checker = struct {
                         const h1 = std.fmt.charToDigit(inner[i + 2], 16) catch 255;
                         const h2 = std.fmt.charToDigit(inner[i + 3], 16) catch 255;
                         if (h1 <= 15 and h2 <= 15) {
-                            buf.append(self.gpa, h1 * 16 + h2) catch { i = inner.len; break :outer; };
+                            buf.append(self.gpa, h1 * 16 + h2) catch {
+                                i = inner.len;
+                                break :outer;
+                            };
                             i += 4;
                             continue;
                         }
                     }
-                    buf.appendSlice(self.gpa, "\\x") catch { i = inner.len; break :outer; };
+                    buf.appendSlice(self.gpa, "\\x") catch {
+                        i = inner.len;
+                        break :outer;
+                    };
                     i += 2;
                 },
                 'u' => {
                     // \uNNNN or \u{NNNN}
                     if (i + 2 < inner.len and inner[i + 2] == '{') {
                         const end_brace = std.mem.indexOfScalarPos(u8, inner, i + 3, '}') orelse {
-                            buf.appendSlice(self.gpa, "\\u{") catch { i = inner.len; break :outer; };
+                            buf.appendSlice(self.gpa, "\\u{") catch {
+                                i = inner.len;
+                                break :outer;
+                            };
                             i += 3;
                             continue;
                         };
                         const hex_str = inner[i + 3 .. end_brace];
                         const code_point = std.fmt.parseInt(u21, hex_str, 16) catch {
-                            buf.appendSlice(self.gpa, inner[i .. end_brace + 1]) catch { i = inner.len; break :outer; };
+                            buf.appendSlice(self.gpa, inner[i .. end_brace + 1]) catch {
+                                i = inner.len;
+                                break :outer;
+                            };
                             i = end_brace + 1;
                             continue;
                         };
                         var tbuf: [4]u8 = undefined;
                         const len2 = std.unicode.utf8Encode(code_point, &tbuf) catch {
-                            buf.append(self.gpa, '?') catch { i = inner.len; break :outer; };
+                            buf.append(self.gpa, '?') catch {
+                                i = inner.len;
+                                break :outer;
+                            };
                             i = end_brace + 1;
                             continue;
                         };
-                        buf.appendSlice(self.gpa, tbuf[0..len2]) catch { i = inner.len; break :outer; };
+                        buf.appendSlice(self.gpa, tbuf[0..len2]) catch {
+                            i = inner.len;
+                            break :outer;
+                        };
                         i = end_brace + 1;
                     } else if (i + 5 < inner.len) {
                         const hex_str = inner[i + 2 .. i + 6];
                         const code_point = std.fmt.parseInt(u21, hex_str, 16) catch {
-                            buf.appendSlice(self.gpa, "\\u") catch { i = inner.len; break :outer; };
+                            buf.appendSlice(self.gpa, "\\u") catch {
+                                i = inner.len;
+                                break :outer;
+                            };
                             i += 2;
                             continue;
                         };
                         var tbuf: [4]u8 = undefined;
                         const len2 = std.unicode.utf8Encode(code_point, &tbuf) catch {
-                            buf.append(self.gpa, '?') catch { i = inner.len; break :outer; };
+                            buf.append(self.gpa, '?') catch {
+                                i = inner.len;
+                                break :outer;
+                            };
                             i += 6;
                             continue;
                         };
-                        buf.appendSlice(self.gpa, tbuf[0..len2]) catch { i = inner.len; break :outer; };
+                        buf.appendSlice(self.gpa, tbuf[0..len2]) catch {
+                            i = inner.len;
+                            break :outer;
+                        };
                         i += 6;
                     } else {
-                        buf.appendSlice(self.gpa, "\\u") catch { i = inner.len; break :outer; };
+                        buf.appendSlice(self.gpa, "\\u") catch {
+                            i = inner.len;
+                            break :outer;
+                        };
                         i += 2;
                     }
                 },
                 else => {
-                    buf.append(self.gpa, esc) catch { i = inner.len; break :outer; };
+                    buf.append(self.gpa, esc) catch {
+                        i = inner.len;
+                        break :outer;
+                    };
                     i += 2;
                 },
             }
@@ -2594,8 +2738,8 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const pn: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(pn);
         if (ptag != .ts_module_decl) return null;
         if (self.ast_ref.nodeData(pn).lhs != node) return null;
@@ -2611,7 +2755,10 @@ pub const Checker = struct {
             // Newline before `module` → ASI would separate `declare;` from `module`.
             if (i + 1 == mt and has_newline[mt]) break;
             switch (tags[i]) {
-                .kw_declare => { has_declare = true; break; },
+                .kw_declare => {
+                    has_declare = true;
+                    break;
+                },
                 .kw_export, .identifier => {},
                 else => break,
             }
@@ -2658,9 +2805,9 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
+        if (pidx == @backingInt(NodeIndex.none)) return null;
         if (pidx >= self.ast_ref.nodes.len) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         const pdata = self.ast_ref.nodeData(parent);
         if (pdata.lhs != node) return null;
@@ -2670,9 +2817,9 @@ pub const Checker = struct {
                 if (pdata.rhs == .none) return null;
                 if (pidx >= parents.len) return null;
                 const gp_idx = parents[pidx];
-                if (gp_idx == @intFromEnum(NodeIndex.none)) return null;
+                if (gp_idx == @backingInt(NodeIndex.none)) return null;
                 if (gp_idx >= self.ast_ref.nodes.len) return null;
-                const grandparent: NodeIndex = @enumFromInt(gp_idx);
+                const grandparent: NodeIndex = @fromBackingInt(@intCast(gp_idx));
                 if (self.ast_ref.nodeTag(grandparent) != .object_literal) return null;
                 const val_ty = self.typeOf(pdata.rhs);
                 const t = self.store.get(val_ty);
@@ -2764,7 +2911,10 @@ pub const Checker = struct {
         if (has_sep) {
             var buf = try gpa.alloc(u8, digits.len);
             var n: usize = 0;
-            for (digits) |c| if (c != '_') { buf[n] = c; n += 1; };
+            for (digits) |c| if (c != '_') {
+                buf[n] = c;
+                n += 1;
+            };
             stripped = buf[0..n];
         }
         // Detect base prefix.
@@ -2807,9 +2957,18 @@ pub const Checker = struct {
 
     fn numericBinaryOp(tag: ast.Node.Tag) bool {
         return switch (tag) {
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-            .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right,
+            .add,
+            .subtract,
+            .multiply,
+            .divide,
+            .modulo,
+            .exponentiate,
+            .bitwise_and,
+            .bitwise_or,
+            .bitwise_xor,
+            .shift_left,
+            .shift_right,
+            .unsigned_shift_right,
             => true,
             else => false,
         };
@@ -2825,8 +2984,12 @@ pub const Checker = struct {
             .divide => return if (bv != 0) av / bv else null,
             .modulo => return @rem(av, bv),
             .exponentiate => return std.math.pow(f64, av, bv),
-            .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right,
+            .bitwise_and,
+            .bitwise_or,
+            .bitwise_xor,
+            .shift_left,
+            .shift_right,
+            .unsigned_shift_right,
             => {
                 const ai: i32 = jsToInt32(av);
                 const bi: i32 = jsToInt32(bv);
@@ -2875,9 +3038,18 @@ pub const Checker = struct {
                 if (data.lhs == .none) return null;
                 return self.evalLiteralNumericExpr(data.lhs);
             },
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-            .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right,
+            .add,
+            .subtract,
+            .multiply,
+            .divide,
+            .modulo,
+            .exponentiate,
+            .bitwise_and,
+            .bitwise_or,
+            .bitwise_xor,
+            .shift_left,
+            .shift_right,
+            .unsigned_shift_right,
             => {
                 // Fold a left-leaning chain (`1 + 2 + 3 + …`) in a loop rather
                 // than recursing once per operator: collect the left spine,
@@ -2918,15 +3090,15 @@ pub const Checker = struct {
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_STRING;
 
         // Determine parent context: tagged template or `as const`.
-        const nidx = @intFromEnum(node);
+        const nidx = @backingInt(node);
         const parents = self.semantic.parent_indices;
-        const none_sentinel = @intFromEnum(NodeIndex.none);
+        const none_sentinel = @backingInt(NodeIndex.none);
         var in_tagged = false;
         var in_as_const = false;
         if (nidx < parents.len) {
             const pidx = parents[nidx];
             if (pidx != none_sentinel and pidx < self.ast_ref.nodes.len) {
-                const pn: NodeIndex = @enumFromInt(pidx);
+                const pn: NodeIndex = @fromBackingInt(@intCast(pidx));
                 const ptag = self.ast_ref.nodeTag(pn);
                 if (ptag == .tagged_template) {
                     in_tagged = true;
@@ -2948,7 +3120,7 @@ pub const Checker = struct {
         defer result.deinit(self.gpa);
 
         for (slice) |raw| {
-            const part: NodeIndex = @enumFromInt(raw);
+            const part: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(part) == .template_element) {
                 // Extract template element text
                 const tok = self.ast_ref.nodeMainToken(part);
@@ -2960,7 +3132,8 @@ pub const Checker = struct {
                 var span_start = start;
                 var span_end: u32 = start + len;
                 if (span_start < span_end and (src[span_start] == '`' or src[span_start] == '}')) span_start += 1;
-                if (span_end >= span_start + 2 and src[span_end - 1] == '{' and src[span_end - 2] == '$') {                    span_end -= 2;
+                if (span_end >= span_start + 2 and src[span_end - 1] == '{' and src[span_end - 2] == '$') {
+                    span_end -= 2;
                 } else if (span_end > span_start and src[span_end - 1] == '`') {
                     span_end -= 1;
                 }
@@ -2987,14 +3160,23 @@ pub const Checker = struct {
                 const expr_ty = self.typeOf(part);
                 const t = self.store.get(expr_ty);
                 break :blk switch (t.kind) {
-                    .string_literal => switch (t.literal_value) { .string => |s| s, else => return tymod.ID_STRING },
+                    .string_literal => switch (t.literal_value) {
+                        .string => |s| s,
+                        else => return tymod.ID_STRING,
+                    },
                     .number_literal => inner: {
-                        const num = switch (t.literal_value) { .number => |n| n, else => return tymod.ID_STRING };
+                        const num = switch (t.literal_value) {
+                            .number => |n| n,
+                            else => return tymod.ID_STRING,
+                        };
                         break :inner std.fmt.allocPrint(self.gpa, "{}", .{num}) catch return tymod.ID_STRING;
                     },
                     // tsc does not fold boolean literals unless under `as const`.
                     .boolean_literal => if (in_as_const)
-                        switch (t.literal_value) { .boolean => |b| if (b) "true" else "false", else => return tymod.ID_STRING }
+                        switch (t.literal_value) {
+                            .boolean => |b| if (b) "true" else "false",
+                            else => return tymod.ID_STRING,
+                        }
                     else
                         return tymod.ID_STRING,
                     else => return tymod.ID_STRING,
@@ -3126,7 +3308,7 @@ pub const Checker = struct {
                 if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.lhs)), "Object")) return false;
                 if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.rhs)), "defineProperty")) return false;
                 if (args.len != 3) return false;
-                const target: NodeIndex = @enumFromInt(args[0]);
+                const target: NodeIndex = @fromBackingInt(@intCast(args[0]));
                 if (self.isModuleExportsMember(target)) return true;
                 return self.ast_ref.nodeTag(target) == .identifier and
                     std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(target)), "exports");
@@ -3147,10 +3329,15 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const kind: Kind = switch (self.ast_ref.nodeTag(ni)) {
-                .import_decl, .export_named, .export_named_from, .export_all,
-                .export_default_expr, .export_default_fn, .export_default_class,
+                .import_decl,
+                .export_named,
+                .export_named_from,
+                .export_all,
+                .export_default_expr,
+                .export_default_fn,
+                .export_default_class,
                 => .esm,
                 .assign => blk: {
                     const ad = self.ast_ref.nodeData(ni);
@@ -3219,8 +3406,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (assign.toInt() >= parents.len) return false;
         const p = parents[assign.toInt()];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
-        return self.ast_ref.nodeTag(@enumFromInt(p)) == .expression_stmt;
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+        return self.ast_ref.nodeTag(@fromBackingInt(@intCast(p))) == .expression_stmt;
     }
 
     /// The self module object of the CommonJS JS section containing `node`,
@@ -3256,8 +3443,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (class_node.toInt() >= parents.len) return false;
         const p = parents[class_node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         if (self.ast_ref.nodeTag(pn) != .assign or self.ast_ref.nodeData(pn).rhs != class_node) return false;
         return self.isStatementLevelClassExport(pn);
     }
@@ -3279,8 +3466,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return true;
         const p = parents[node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return true;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return true;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         return switch (self.ast_ref.nodeTag(pn)) {
             .property => self.ast_ref.nodeData(pn).lhs != node,
             .member_expr, .optional_member_expr => self.ast_ref.nodeData(pn).rhs != node,
@@ -3302,12 +3489,12 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return null;
         const p = parents[node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return null;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         if (self.ast_ref.nodeTag(pn) != .class_expr) return null;
         const pd = self.ast_ref.nodeData(pn);
         if (pd.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pd.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(pd.lhs));
         if (cd.name != node) return null;
         if (!self.classExprIsWholeModuleExport(pn)) return null;
         return self.classExportModuleObject(node);
@@ -3345,8 +3532,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (call.toInt() < parents.len) {
             const p = parents[call.toInt()];
-            if (p != @intFromEnum(NodeIndex.none) and p < self.ast_ref.nodes.len) {
-                const pn: NodeIndex = @enumFromInt(p);
+            if (p != @backingInt(NodeIndex.none) and p < self.ast_ref.nodes.len) {
+                const pn: NodeIndex = @fromBackingInt(@intCast(p));
                 switch (self.ast_ref.nodeTag(pn)) {
                     .declarator => {
                         const dd = self.ast_ref.nodeData(pn);
@@ -3372,8 +3559,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return null;
         const p = parents[node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return null;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         if (self.ast_ref.nodeTag(pn) != .export_all) return null;
         const pd = self.ast_ref.nodeData(pn);
         if (pd.rhs != node or pd.lhs == .none) return null;
@@ -3390,7 +3577,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
             if (sec) |sp| {
                 const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
@@ -3450,17 +3637,17 @@ pub const Checker = struct {
     /// member (e.g. only `IntrinsicElements`) leaves elements `any`.
     fn jsxElementDeclared(self: *Checker) bool {
         if (self.jsx_element_declared_cache) |v| return v;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const parents = self.semantic.parent_indices;
         var result = false;
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 0;
         outer: while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const data = self.ast_ref.nodeData(ni);
             const nm: []const u8 = switch (self.ast_ref.nodeTag(ni)) {
-                .ts_interface_decl => self.ast_ref.tokenText(self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(data.lhs)).name),
-                .ts_type_alias_decl => self.ast_ref.tokenText(self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(data.lhs)).name),
+                .ts_interface_decl => self.ast_ref.tokenText(self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs)).name),
+                .ts_type_alias_decl => self.ast_ref.tokenText(self.ast_ref.extraData(ast.TypeAliasData, @backingInt(data.lhs)).name),
                 else => continue,
             };
             if (!std.mem.eql(u8, nm, "Element")) continue;
@@ -3468,7 +3655,7 @@ pub const Checker = struct {
             var p = if (i < parents.len) parents[i] else NONE;
             var guard: u8 = 0;
             while (p != NONE and p < self.ast_ref.nodes.len and guard < 12) : (guard += 1) {
-                const pn: NodeIndex = @enumFromInt(p);
+                const pn: NodeIndex = @fromBackingInt(@intCast(p));
                 const ptag = self.ast_ref.nodeTag(pn);
                 if (ptag == .ts_namespace_decl or ptag == .ts_module_decl) {
                     const pd = self.ast_ref.nodeData(pn);
@@ -3500,14 +3687,14 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .identifier) continue;
             if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ni)), factory_name)) continue;
             // Must be a declarator BINDING (`(const|var) X …`), not a use.
             if (i >= parents.len) continue;
             const pi = parents[i];
-            if (pi == @intFromEnum(NodeIndex.none)) continue;
-            const parent: NodeIndex = @enumFromInt(pi);
+            if (pi == @backingInt(NodeIndex.none)) continue;
+            const parent: NodeIndex = @fromBackingInt(@intCast(pi));
             if (self.ast_ref.nodeTag(parent) != .declarator) continue;
             if (self.ast_ref.nodeData(parent).lhs != ni) continue;
             // Annotation lives on the identifier's rhs; `any` annotation OR no
@@ -3528,7 +3715,6 @@ pub const Checker = struct {
         self.jsx_factory_any_cache = result;
         return result;
     }
-
 
     /// Type of a JSX element/fragment expression — `JSX.Element` under a
     /// React-style jsx mode, otherwise `any` (preserve mode / no JSX namespace,
@@ -3557,15 +3743,15 @@ pub const Checker = struct {
         if (data.lhs == .none) return null;
         switch (self.ast_ref.nodeTag(node)) {
             .jsx_self_closing => {
-                const od = self.ast_ref.extraData(ast.JsxOpeningData, @intFromEnum(data.lhs));
+                const od = self.ast_ref.extraData(ast.JsxOpeningData, @backingInt(data.lhs));
                 return od.name;
             },
             .jsx_element => {
-                const ed = self.ast_ref.extraData(ast.JsxElementData, @intFromEnum(data.lhs));
+                const ed = self.ast_ref.extraData(ast.JsxElementData, @backingInt(data.lhs));
                 if (ed.opening == .none) return null;
                 const op_data = self.ast_ref.nodeData(ed.opening);
                 if (op_data.lhs == .none) return null;
-                const od = self.ast_ref.extraData(ast.JsxOpeningData, @intFromEnum(op_data.lhs));
+                const od = self.ast_ref.extraData(ast.JsxOpeningData, @backingInt(op_data.lhs));
                 return od.name;
             },
             else => return null,
@@ -3587,8 +3773,7 @@ pub const Checker = struct {
             .undefined_t, .void_t => self.store.stringLiteral("undefined") catch tymod.ID_STRING,
             .function_t => self.store.stringLiteral("function") catch tymod.ID_STRING,
             // null, object types, arrays, tuples, type refs → "object"
-            .null_t, .object_t, .object_keyword, .array_t, .readonly_array_t,
-            .tuple_t, .type_ref, .intersection_t => self.store.stringLiteral("object") catch tymod.ID_STRING,
+            .null_t, .object_t, .object_keyword, .array_t, .readonly_array_t, .tuple_t, .type_ref, .intersection_t => self.store.stringLiteral("object") catch tymod.ID_STRING,
             // Union: recursively compute typeof for each member and deduplicate
             .union_t => blk: {
                 var buf: [16]TypeId = undefined;
@@ -3597,7 +3782,10 @@ pub const Checker = struct {
                     const ms = self.typeofStringIdOf(m);
                     var dup = false;
                     for (buf[0..n]) |existing| {
-                        if (existing.eq(ms)) { dup = true; break; }
+                        if (existing.eq(ms)) {
+                            dup = true;
+                            break;
+                        }
                     }
                     if (!dup) {
                         if (n >= buf.len) break :blk tymod.ID_STRING;
@@ -3668,7 +3856,7 @@ pub const Checker = struct {
     /// The namespace/module declaration `node` helps NAME, if any.
     fn namespaceHeaderDecl(self: *Checker, node: NodeIndex) ?NodeIndex {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var cur = node;
         var guard: u8 = 0;
         while (guard < 8) : (guard += 1) {
@@ -3676,7 +3864,7 @@ pub const Checker = struct {
             if (ci >= parents.len) return null;
             const pi = parents[ci];
             if (pi == NONE or pi >= self.ast_ref.nodes.len) return null;
-            const parent: NodeIndex = @enumFromInt(pi);
+            const parent: NodeIndex = @fromBackingInt(@intCast(pi));
             switch (self.ast_ref.nodeTag(parent)) {
                 .member_expr => cur = parent,
                 .ts_namespace_decl, .ts_module_decl => {
@@ -3731,19 +3919,19 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const tag = self.ast_ref.nodeTag(ni);
             const d = self.ast_ref.nodeData(ni);
             const decl_name: []const u8 = switch (tag) {
                 .fn_decl => blk: {
                     if (d.lhs == .none) break :blk "";
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
                     if (fd.name == .none) break :blk "";
                     break :blk self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name));
                 },
                 .class_decl => blk: {
                     if (d.lhs == .none) break :blk "";
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(d.lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(d.lhs));
                     if (cd.name == .none) break :blk "";
                     break :blk self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 },
@@ -3757,10 +3945,10 @@ pub const Checker = struct {
                 // shadower in moduleSharesNameWithImportDeclarationInsideIt.
                 .import_decl => blk: {
                     if (d.lhs != .none) {
-                        const idata = self.ast_ref.extraData(ast.ImportData, @intFromEnum(d.lhs));
+                        const idata = self.ast_ref.extraData(ast.ImportData, @backingInt(d.lhs));
                         if (idata.specifiers_end > idata.specifiers_start) {
                             for (self.ast_ref.extra_data[idata.specifiers_start..idata.specifiers_end]) |raw_idx| {
-                                const sn: NodeIndex = @enumFromInt(raw_idx);
+                                const sn: NodeIndex = @fromBackingInt(@intCast(raw_idx));
                                 const sd = self.ast_ref.nodeData(sn);
                                 const local: NodeIndex = switch (self.ast_ref.nodeTag(sn)) {
                                     .import_specifier => sd.rhs,
@@ -3790,12 +3978,12 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .class_decl) return null;
         const cdata = self.ast_ref.nodeData(parent);
         if (cdata.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
         if (cd.name != node) return null;
         if (cd.type_params >= cd.type_params_end) {
             return self.scopeTaggedRef(name, &.{}, parent) catch null;
@@ -3804,7 +3992,7 @@ pub const Checker = struct {
         var args_buf: [8]TypeId = undefined;
         const count = @min(n_params, @as(u32, args_buf.len));
         for (0..count) |i| {
-            const tp_node: NodeIndex = @enumFromInt(self.ast_ref.extra_data[cd.type_params + @as(u32, @intCast(i))]);
+            const tp_node: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[cd.type_params + @as(u32, @intCast(i))]));
             const tp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node));
             args_buf[i] = self.store.typeParam(tp_name, TypeId.none) catch return null;
         }
@@ -3821,8 +4009,8 @@ pub const Checker = struct {
         const ni = class_node.toInt();
         if (ni >= parents.len) return false;
         const p = parents[ni];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         if (self.ast_ref.nodeTag(pn) != .assign) return false;
         const pd = self.ast_ref.nodeData(pn);
         if (pd.rhs != class_node or pd.lhs == .none) return false;
@@ -3928,14 +4116,14 @@ pub const Checker = struct {
             const ni = node.toInt();
             if (ni >= parents.len) break :type_sig_param;
             const pidx = parents[ni];
-            const NONE: u32 = @intFromEnum(NodeIndex.none);
+            const NONE: u32 = @backingInt(NodeIndex.none);
             if (pidx == NONE or pidx >= self.ast_ref.nodes.len) break :type_sig_param;
-            const pn: NodeIndex = @enumFromInt(pidx);
+            const pn: NodeIndex = @fromBackingInt(@intCast(pidx));
             switch (self.ast_ref.nodeTag(pn)) {
                 .ts_method_signature, .ts_call_signature, .ts_construct_signature => {
                     const pdata = self.ast_ref.nodeData(pn);
                     if (pdata.lhs == .none) break :type_sig_param;
-                    const sd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(pdata.lhs));
+                    const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(pdata.lhs));
                     if (sd.params_start >= sd.params_end or sd.params_end > self.ast_ref.extra_data.len)
                         break :type_sig_param;
                     for (self.ast_ref.extra_data[sd.params_start..sd.params_end]) |raw| {
@@ -3945,7 +4133,7 @@ pub const Checker = struct {
                 .ts_function_type, .ts_constructor_type => {
                     const pdata = self.ast_ref.nodeData(pn);
                     if (pdata.lhs == .none) break :type_sig_param;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(pdata.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(pdata.lhs));
                     if (fd.params >= fd.params_end or fd.params_end > self.ast_ref.extra_data.len)
                         break :type_sig_param;
                     for (self.ast_ref.extra_data[fd.params..fd.params_end]) |raw| {
@@ -3964,8 +4152,8 @@ pub const Checker = struct {
             const ni = node.toInt();
             if (ni >= parents.len) break :fn_name;
             const p = parents[ni];
-            if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) break :fn_name;
-            const pn: NodeIndex = @enumFromInt(p);
+            if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) break :fn_name;
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
                 .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                     // JS files attach expando/constructor semantics to named
@@ -3974,7 +4162,7 @@ pub const Checker = struct {
                     if (self.checker_opts.is_js_file) break :fn_name;
                     const fd_d = self.ast_ref.nodeData(pn);
                     if (fd_d.lhs == .none) break :fn_name;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fd_d.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fd_d.lhs));
                     if (fd.name == node) return self.typeOf(pn);
                 },
                 else => {},
@@ -3989,8 +4177,8 @@ pub const Checker = struct {
             const ni = node.toInt();
             if (ni >= parents.len) break :ns_decl;
             const p = parents[ni];
-            if (p == @intFromEnum(NodeIndex.none)) break :ns_decl;
-            if (self.ast_ref.nodeTag(@enumFromInt(p)) != .import_namespace_specifier) break :ns_decl;
+            if (p == @backingInt(NodeIndex.none)) break :ns_decl;
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p))) != .import_namespace_specifier) break :ns_decl;
             const ns_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node));
             const spec = self.namespaceImportSpecAt(ns_name, node) orelse break :ns_decl;
             if (self.namespaceImportBindingType(ns_name, spec, node)) |t| return t;
@@ -4015,7 +4203,7 @@ pub const Checker = struct {
             const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node));
             if (name.len == 0) break :class_expr_self;
             const parents = self.semantic.parent_indices;
-            const NONE: u32 = @intFromEnum(NodeIndex.none);
+            const NONE: u32 = @backingInt(NodeIndex.none);
             // An object-literal property KEY (`{ C: … }`) is not a value reference
             // to the class — leave it to the normal property-key path.  (Shorthand
             // `{ C }` is a `.shorthand_property` and a computed key `{ [C]: … }` is a
@@ -4023,9 +4211,9 @@ pub const Checker = struct {
             if (node.toInt() < parents.len) {
                 const knp = parents[node.toInt()];
                 if (knp != NONE and knp < self.ast_ref.nodes.len and
-                    self.ast_ref.nodeTag(@enumFromInt(knp)) == .property)
+                    self.ast_ref.nodeTag(@fromBackingInt(@intCast(knp))) == .property)
                 {
-                    const kpd = self.ast_ref.nodeData(@enumFromInt(knp));
+                    const kpd = self.ast_ref.nodeData(@fromBackingInt(@intCast(knp)));
                     if (kpd.lhs == node and kpd.rhs != .none) break :class_expr_self;
                 }
             }
@@ -4034,10 +4222,10 @@ pub const Checker = struct {
             while (p != NONE and p < self.ast_ref.nodes.len) : (p = parents[p]) {
                 guard += 1;
                 if (guard > 128) break;
-                if (self.ast_ref.nodeTag(@enumFromInt(p)) != .class_expr) continue;
-                const pdata = self.ast_ref.nodeData(@enumFromInt(p));
+                if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p))) != .class_expr) continue;
+                const pdata = self.ast_ref.nodeData(@fromBackingInt(@intCast(p)));
                 if (pdata.lhs == .none) continue;
-                const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pdata.lhs));
+                const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(pdata.lhs));
                 if (cd.name == .none) continue;
                 // Does this identifier refer to class_expr `p`'s own name?  The
                 // name-declaration slot matches by node identity; an in-body
@@ -4051,8 +4239,8 @@ pub const Checker = struct {
                 // leaving them to the normal path:
                 //   * mixin (`class C extends Base`) → `{ new(...): C; … } & T`
                 //   * CommonJS export (`module.exports = class C`) → `typeof import("…")`
-                if (self.classExprExtendsNonClass(@enumFromInt(p), cd)) break :class_expr_self;
-                if (self.classExprIsCommonjsExport(@enumFromInt(p))) break :class_expr_self;
+                if (self.classExprExtendsNonClass(@fromBackingInt(@intCast(p)), cd)) break :class_expr_self;
+                if (self.classExprIsCommonjsExport(@fromBackingInt(@intCast(p)))) break :class_expr_self;
                 //   * a statement-position class_expr from parse-error / decorator
                 //     recovery is a declaration-like `class C {}` → bare `C`.  A
                 //     genuine class expression sits in a value position (declarator
@@ -4060,7 +4248,7 @@ pub const Checker = struct {
                 //     parent is a statement container (`root`/`block_stmt`/
                 //     `expression_stmt`) is a misparsed declaration.
                 const cpp = parents[p];
-                if (cpp != NONE and cpp < self.ast_ref.nodes.len) switch (self.ast_ref.nodeTag(@enumFromInt(cpp))) {
+                if (cpp != NONE and cpp < self.ast_ref.nodes.len) switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(cpp)))) {
                     .expression_stmt, .root, .block_stmt => break :class_expr_self,
                     else => {},
                 };
@@ -4102,7 +4290,7 @@ pub const Checker = struct {
                         if (self.ast_ref.nodeTag(decl) == .ts_type_alias_decl) {
                             const dd = self.ast_ref.nodeData(decl);
                             if (dd.lhs != .none) {
-                                const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                                const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
                                 // Resolve the body with type_pos_depth so unconstrained
                                 // type params stay as type_param rather than becoming any.
                                 self.type_pos_depth += 1;
@@ -4113,8 +4301,7 @@ pub const Checker = struct {
                                 // return the body directly, matching tsc.
                                 const bt = self.store.get(body);
                                 const is_complex = switch (bt.kind) {
-                                    .object_t, .function_t, .intersection_t, .type_ref,
-                                    .array_t, .readonly_array_t, .tuple_t => true,
+                                    .object_t, .function_t, .intersection_t, .type_ref, .array_t, .readonly_array_t, .tuple_t => true,
                                     .union_t => true,
                                     else => false,
                                 };
@@ -4123,7 +4310,7 @@ pub const Checker = struct {
                                     var args_buf: [8]TypeId = undefined;
                                     const count = @min(n_params, @as(u32, args_buf.len));
                                     for (0..count) |i| {
-                                        const tp_node: NodeIndex = @enumFromInt(self.ast_ref.extra_data[ad.type_params + @as(u32, @intCast(i))]);
+                                        const tp_node: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + @as(u32, @intCast(i))]));
                                         const tp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node));
                                         args_buf[i] = self.store.typeParam(tp_name, TypeId.none) catch tymod.ID_ANY;
                                     }
@@ -4146,13 +4333,13 @@ pub const Checker = struct {
                         if (self.ast_ref.nodeTag(decl) == .ts_interface_decl) {
                             const id = self.ast_ref.nodeData(decl);
                             if (id.lhs != .none) {
-                                const ifd = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(id.lhs));
+                                const ifd = self.ast_ref.extraData(ast.InterfaceData, @backingInt(id.lhs));
                                 if (ifd.type_params < ifd.type_params_end) {
                                     const n_params = ifd.type_params_end - ifd.type_params;
                                     var args_buf: [8]TypeId = undefined;
                                     const count = @min(n_params, @as(u32, args_buf.len));
                                     for (0..count) |i| {
-                                        const tp_node: NodeIndex = @enumFromInt(self.ast_ref.extra_data[ifd.type_params + @as(u32, @intCast(i))]);
+                                        const tp_node: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ifd.type_params + @as(u32, @intCast(i))]));
                                         const tp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node));
                                         args_buf[i] = self.store.typeParam(tp_name, TypeId.none) catch tymod.ID_ANY;
                                     }
@@ -4244,8 +4431,8 @@ pub const Checker = struct {
                 const nidx = node.toInt();
                 if (nidx < parents.len) {
                     const pidx = parents[nidx];
-                    if (pidx != @intFromEnum(NodeIndex.none)) {
-                        const par_tag = self.ast_ref.nodeTag(@enumFromInt(pidx));
+                    if (pidx != @backingInt(NodeIndex.none)) {
+                        const par_tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)));
                         if (par_tag == .class_decl or par_tag == .class_expr) {
                             // We're at the class name in the declaration itself — return class type.
                             const base_c2 = self.declaredTypeForSymbol(sym);
@@ -4255,23 +4442,23 @@ pub const Checker = struct {
                         // whose grandparent is the OUTER class_decl.  tsc annotates this as `C<T>`
                         // (the instantiated supertype), not `typeof C`.
                         if (par_tag == .ts_instantiation_expr) {
-                            const NONE2: u32 = @intFromEnum(NodeIndex.none);
+                            const NONE2: u32 = @backingInt(NodeIndex.none);
                             const gp = if (pidx < parents.len) parents[pidx] else NONE2;
                             if (gp != NONE2 and gp < self.ast_ref.nodes.len) {
-                                switch (self.ast_ref.nodeTag(@enumFromInt(gp))) {
+                                switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(gp)))) {
                                     .class_decl, .class_expr => {
                                         const tok_c = self.ast_ref.nodeMainToken(node);
                                         const cls_name = self.ast_ref.tokenText(tok_c);
                                         if (cls_name.len > 0) {
-                                            const inst_d = self.ast_ref.nodeData(@enumFromInt(pidx));
+                                            const inst_d = self.ast_ref.nodeData(@fromBackingInt(@intCast(pidx)));
                                             if (inst_d.rhs != .none) {
-                                                const ta_sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(inst_d.rhs));
+                                                const ta_sr = self.ast_ref.extraData(ast.SubRange, @backingInt(inst_d.rhs));
                                                 if (ta_sr.start < ta_sr.end and ta_sr.end <= self.ast_ref.extra_data.len) {
                                                     const raw_args = self.ast_ref.extra_data[ta_sr.start..ta_sr.end];
                                                     var arg_buf: [8]TypeId = undefined;
                                                     const argc = @min(raw_args.len, arg_buf.len);
                                                     for (0..argc) |ai| {
-                                                        const arg_node: NodeIndex = @enumFromInt(raw_args[ai]);
+                                                        const arg_node: NodeIndex = @fromBackingInt(@intCast(raw_args[ai]));
                                                         // Preserve bare type-parameter names (e.g. `T` in `extends C<T>`):
                                                         // resolveTypeNode would collapse T → its constraint, losing the name.
                                                         const arg_tag = self.ast_ref.nodeTag(arg_node);
@@ -4418,8 +4605,8 @@ pub const Checker = struct {
                     const parents = self.semantic.parent_indices;
                     if (decl_node.toInt() < parents.len) {
                         const pidx = parents[decl_node.toInt()];
-                        if (pidx != @intFromEnum(NodeIndex.none)) {
-                            const p: NodeIndex = @enumFromInt(pidx);
+                        if (pidx != @backingInt(NodeIndex.none)) {
+                            const p: NodeIndex = @fromBackingInt(@intCast(pidx));
                             if (self.ast_ref.nodeTag(p) == .class_decl) break :blk p;
                         }
                     }
@@ -4428,7 +4615,7 @@ pub const Checker = struct {
                 if (class_decl != .none) {
                     const cdata = self.ast_ref.nodeData(class_decl);
                     if (cdata.lhs != .none) {
-                        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+                        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
                         const cname = if (cd.name != .none) self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name)) else "";
                         const st = self.buildClassStaticType(class_decl, cname);
                         if (!st.eq(tymod.ID_UNKNOWN)) return st;
@@ -4461,15 +4648,15 @@ pub const Checker = struct {
                     const ni_r = node.toInt();
                     if (ni_r >= parents_r.len) break :redecl;
                     const pi_r = parents_r[ni_r];
-                    if (pi_r == @intFromEnum(NodeIndex.none)) break :redecl;
-                    if (self.ast_ref.nodeTag(@enumFromInt(pi_r)) != .declarator) break :redecl;
+                    if (pi_r == @backingInt(NodeIndex.none)) break :redecl;
+                    if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(pi_r))) != .declarator) break :redecl;
                     // ONLY `var` merges: it is function-scoped and legally
                     // redeclarable.  `let`/`const` are block-scoped — two same-named
                     // ones in different blocks of a function are distinct bindings,
                     // so they must NOT be merged by the function-scope check below.
                     const declkind_r = parents_r[pi_r];
-                    if (declkind_r == @intFromEnum(NodeIndex.none)) break :redecl;
-                    if (self.ast_ref.nodeTag(@enumFromInt(declkind_r)) != .var_decl) break :redecl;
+                    if (declkind_r == @backingInt(NodeIndex.none)) break :redecl;
+                    if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(declkind_r))) != .var_decl) break :redecl;
                     var lb_r: [192]u8 = undefined;
                     const key_r = self.scope_tree.namespaceScopeKey(node, &lb_r);
                     const group = self.symbol_table.valueDecls(name, key_r) orelse break :redecl;
@@ -4533,8 +4720,8 @@ pub const Checker = struct {
             const nidx2 = node.toInt();
             if (nidx2 < parents_arr.len) {
                 const pi2 = parents_arr[nidx2];
-                if (pi2 != @intFromEnum(NodeIndex.none)) {
-                    const pt2 = self.ast_ref.nodeTag(@enumFromInt(pi2));
+                if (pi2 != @backingInt(NodeIndex.none)) {
+                    const pt2 = self.ast_ref.nodeTag(@fromBackingInt(@intCast(pi2)));
                     if (pt2 == .rest_element or pt2 == .assignment_pattern) {
                         const ty = self.declaredTypeAtBinding(node);
                         if (!ty.eq(tymod.ID_UNKNOWN)) return ty;
@@ -4554,16 +4741,14 @@ pub const Checker = struct {
                     // Simple JS parameter at its declaration site with a JSDoc
                     // `@param` type.
                     switch (pt2) {
-                        .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                        .arrow_fn, .async_arrow_fn, .ts_declare_function => {
+                        .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .ts_declare_function => {
                             // `parent_indices` doesn't distinguish which child slot
                             // this identifier occupies — a named function's OWN
                             // NAME, or (for an expression-bodied arrow) its RETURN
                             // EXPRESSION, shares this identifier's parent tag with
                             // its params. Only fire for an identifier that's
                             // ACTUALLY one of the function's own params.
-                            if (self.identifierIsFnParam(pt2, @enumFromInt(pi2), node)) {
+                            if (self.identifierIsFnParam(pt2, @fromBackingInt(@intCast(pi2)), node)) {
                                 // A simple (non-rest, non-destructured, unannotated)
                                 // parameter's OWN declaration-site identifier has no
                                 // reference-table symbol, so it never reached
@@ -4602,14 +4787,14 @@ pub const Checker = struct {
             const nidx = node.toInt();
             if (nidx >= parents_arr.len) break :accessor_blk;
             var pidx = parents_arr[nidx];
-            if (pidx == @intFromEnum(NodeIndex.none)) break :accessor_blk;
+            if (pidx == @backingInt(NodeIndex.none)) break :accessor_blk;
             // Peel a default-value / rest wrapper: `set x(v = 0)`, `set x(...v)`.
-            const wrap_tag = self.ast_ref.nodeTag(@enumFromInt(pidx));
+            const wrap_tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)));
             if (wrap_tag == .assignment_pattern or wrap_tag == .rest_element) {
                 pidx = parents_arr[pidx];
-                if (pidx == @intFromEnum(NodeIndex.none)) break :accessor_blk;
+                if (pidx == @backingInt(NodeIndex.none)) break :accessor_blk;
             }
-            switch (self.ast_ref.nodeTag(@enumFromInt(pidx))) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)))) {
                 .getter_def, .setter_def => {
                     const ty = self.declaredTypeAtBinding(node);
                     if (!ty.eq(tymod.ID_UNKNOWN)) return ty;
@@ -4631,12 +4816,11 @@ pub const Checker = struct {
             const nidx = node.toInt();
             if (nidx >= parents_arr.len) break :blk;
             const pidx = parents_arr[nidx];
-            if (pidx == @intFromEnum(NodeIndex.none)) break :blk;
-            const par_tag = self.ast_ref.nodeTag(@enumFromInt(pidx));
+            if (pidx == @backingInt(NodeIndex.none)) break :blk;
+            const par_tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)));
             // Only binding-context parents are acceptable.
             switch (par_tag) {
-                .declarator, .array_pattern, .object_pattern, .rest_element,
-                .var_decl, .let_decl, .const_decl => {},
+                .declarator, .array_pattern, .object_pattern, .rest_element, .var_decl, .let_decl, .const_decl => {},
                 else => break :blk,
             }
             if (self.isForInLoopBinding(node)) return tymod.ID_STRING;
@@ -4788,9 +4972,9 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
+        if (pidx == @backingInt(NodeIndex.none)) return null;
         if (pidx >= self.ast_ref.nodes.len) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .ts_property_signature) return null;
         const pdata = self.ast_ref.nodeData(parent);
         if (pdata.lhs != node) return null;
@@ -4835,12 +5019,12 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .ts_method_signature) return null;
         const pdata = self.ast_ref.nodeData(parent);
         if (pdata.lhs == .none) return null;
-        const sig_data = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(pdata.lhs));
+        const sig_data = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(pdata.lhs));
         if (sig_data.key != node) return null;
         // Skip getter/setter accessors (kind=1/2) — TS returns `any` for those key identifiers.
         if (sig_data.kind != 0) return null;
@@ -4853,18 +5037,18 @@ pub const Checker = struct {
         // (overloaded methods require a merged type we can't easily compute here).
         {
             const gidx = parents[pidx];
-            if (gidx != @intFromEnum(NodeIndex.none) and gidx < self.ast_ref.nodes.len) {
-                const gn: NodeIndex = @enumFromInt(gidx);
+            if (gidx != @backingInt(NodeIndex.none) and gidx < self.ast_ref.nodes.len) {
+                const gn: NodeIndex = @fromBackingInt(@intCast(gidx));
                 if (self.ast_ref.nodeTag(gn) == .ts_type_literal) {
                     const lit_data = self.ast_ref.nodeData(gn);
                     const members = self.directRange(lit_data.lhs, lit_data.rhs) orelse return null;
                     var match_count: u32 = 0;
                     for (members) |mraw| {
-                        const mn: NodeIndex = @enumFromInt(mraw);
+                        const mn: NodeIndex = @fromBackingInt(@intCast(mraw));
                         if (self.ast_ref.nodeTag(mn) != .ts_method_signature) continue;
                         const mdata = self.ast_ref.nodeData(mn);
                         if (mdata.lhs == .none) continue;
-                        const msd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(mdata.lhs));
+                        const msd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
                         if (msd.key == .none) continue;
                         const mn_tok = self.ast_ref.nodeMainToken(msd.key);
                         if (std.mem.eql(u8, self.ast_ref.tokenText(mn_tok), method_name)) match_count += 1;
@@ -4892,14 +5076,14 @@ pub const Checker = struct {
             }
         }
         var q = parents[pidx];
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var depth: u8 = 0;
         while (q != NONE and depth < 4) : (depth += 1) {
-            const qn: NodeIndex = @enumFromInt(q);
+            const qn: NodeIndex = @fromBackingInt(@intCast(q));
             if (self.ast_ref.nodeTag(qn) == .ts_interface_decl) {
                 const qdata = self.ast_ref.nodeData(qn);
                 if (qdata.lhs == .none) return null;
-                const iface = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(qdata.lhs));
+                const iface = self.ast_ref.extraData(ast.InterfaceData, @backingInt(qdata.lhs));
                 const iface_name = self.ast_ref.tokenText(iface.name);
                 // Scope-local interface first: when this interface name also
                 // exists in sibling namespaces, the scope-blind merge piles this
@@ -4932,20 +5116,20 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .ts_enum_member) return null;
         const pdata = self.ast_ref.nodeData(parent);
         if (pdata.lhs != node) return null; // node is the initializer, not the key
         const member_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node));
         // Walk up to the enum declaration to get the enum name.
-        const gidx = if (parent.toInt() < parents.len) parents[parent.toInt()] else @intFromEnum(NodeIndex.none);
-        if (gidx == @intFromEnum(NodeIndex.none)) return null;
-        const grandparent: NodeIndex = @enumFromInt(gidx);
+        const gidx = if (parent.toInt() < parents.len) parents[parent.toInt()] else @backingInt(NodeIndex.none);
+        if (gidx == @backingInt(NodeIndex.none)) return null;
+        const grandparent: NodeIndex = @fromBackingInt(@intCast(gidx));
         if (self.ast_ref.nodeTag(grandparent) != .ts_enum_decl) return null;
         const gdata = self.ast_ref.nodeData(grandparent);
         if (gdata.lhs == .none) return null;
-        const ged = self.ast_ref.extraData(ast.EnumData, @intFromEnum(gdata.lhs));
+        const ged = self.ast_ref.extraData(ast.EnumData, @backingInt(gdata.lhs));
         const enum_name = self.ast_ref.tokenText(ged.name);
         if (self.buildEnumObjectType(enum_name)) |obj_type| {
             const ot = self.store.get(obj_type);
@@ -5014,8 +5198,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return base;
         const pidx0 = parents[node.toInt()];
-        if (pidx0 == @intFromEnum(NodeIndex.none) or pidx0 >= self.ast_ref.nodes.len) return base;
-        const par: NodeIndex = @enumFromInt(pidx0);
+        if (pidx0 == @backingInt(NodeIndex.none) or pidx0 >= self.ast_ref.nodes.len) return base;
+        const par: NodeIndex = @fromBackingInt(@intCast(pidx0));
         switch (self.ast_ref.nodeTag(par)) {
             .member_expr, .optional_member_expr => {},
             else => return base,
@@ -5049,9 +5233,9 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return tymod.ID_ANY;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return tymod.ID_ANY;
+        if (pidx == @backingInt(NodeIndex.none)) return tymod.ID_ANY;
         if (pidx >= self.ast_ref.nodes.len) return tymod.ID_ANY;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         const pdata = self.ast_ref.nodeData(parent);
         switch (ptag) {
@@ -5122,14 +5306,14 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         const pdata = self.ast_ref.nodeData(parent);
         if (pdata.lhs != node) return null;
         switch (ptag) {
             .property_def => {
-                const pd = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(pdata.rhs));
+                const pd = self.ast_ref.extraData(ast.PropertyData, @backingInt(pdata.rhs));
                 var base_ty: TypeId = tymod.ID_ANY;
                 if (pd.type_annotation != .none and
                     self.ast_ref.nodeTag(pd.type_annotation) == .ts_type_annotation)
@@ -5170,7 +5354,7 @@ pub const Checker = struct {
                 return base_ty;
             },
             .getter_def => {
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pdata.rhs));
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pdata.rhs));
                 const fn_ty = self.buildFunctionType(md.params_start, md.params_end, md.return_type, md.body, false, false);
                 const ft = self.store.get(fn_ty);
                 if (ft.kind == .function_t) {
@@ -5188,8 +5372,8 @@ pub const Checker = struct {
                         if (self.classMethodTypeAtDecl(parent, mname2)) |merged2| return merged2;
                     }
                 }
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pdata.rhs));
-                const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pdata.rhs));
+                const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                 const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                 const mres = self.buildFunctionTypeG(md.params_start, md.params_end, md.return_type, md.body, is_async, is_generator, md.type_params, md.type_params_end);
                 if (propertyHasOptionalMarker(self, pdata.lhs) and
@@ -5212,9 +5396,9 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
+        if (pidx == @backingInt(NodeIndex.none)) return null;
         if (pidx >= self.ast_ref.nodes.len) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .property) return null;
         const pdata = self.ast_ref.nodeData(parent);
         // The identifier must be the key (lhs), not the value (rhs).
@@ -5223,21 +5407,21 @@ pub const Checker = struct {
         // Distinguish object-literal `{ x: 0 }` (grandparent = object_literal) from
         // object-pattern `{ x: y }` (grandparent = object_pattern). They both use
         // the .property node tag, so we check the grandparent.
-        const par_idx = @intFromEnum(parent);
+        const par_idx = @backingInt(parent);
         if (par_idx >= parents.len) return null;
         const gp_pidx = parents[par_idx];
-        if (gp_pidx == @intFromEnum(NodeIndex.none)) return null;
+        if (gp_pidx == @backingInt(NodeIndex.none)) return null;
         if (gp_pidx >= self.ast_ref.nodes.len) return null;
-        if (self.ast_ref.nodeTag(@enumFromInt(gp_pidx)) != .object_literal) return null;
+        if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(gp_pidx))) != .object_literal) return null;
         // Check if the object_literal is wrapped in `as const`. If so, preserve
         // the literal type (TypeScript annotates keys with literal types in as-const context).
         const is_as_const = blk: {
             if (gp_pidx >= parents.len) break :blk false;
             const ggp_pidx = parents[gp_pidx];
-            if (ggp_pidx == @intFromEnum(NodeIndex.none)) break :blk false;
+            if (ggp_pidx == @backingInt(NodeIndex.none)) break :blk false;
             if (ggp_pidx >= self.ast_ref.nodes.len) break :blk false;
-            if (self.ast_ref.nodeTag(@enumFromInt(ggp_pidx)) != .ts_as_expr) break :blk false;
-            const as_data = self.ast_ref.nodeData(@enumFromInt(ggp_pidx));
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(ggp_pidx))) != .ts_as_expr) break :blk false;
+            const as_data = self.ast_ref.nodeData(@fromBackingInt(@intCast(ggp_pidx)));
             if (as_data.rhs == .none) break :blk false;
             if (self.ast_ref.nodeTag(as_data.rhs) != .ts_type_reference) break :blk false;
             const cname = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(as_data.rhs));
@@ -5264,13 +5448,13 @@ pub const Checker = struct {
         // annotation, or the RHS of an assignment, and the context expects a literal for
         // this property, preserve the literal instead of widening.
         if (t_kind == .string_literal or t_kind == .number_literal or t_kind == .boolean_literal) {
-            const obj_node: NodeIndex = @enumFromInt(gp_pidx);
+            const obj_node: NodeIndex = @fromBackingInt(@intCast(gp_pidx));
             const obj_ni = gp_pidx;
             const should_check_ctx = blk: {
                 if (obj_ni >= parents.len) break :blk false;
                 const cp = parents[obj_ni];
-                if (cp == @intFromEnum(NodeIndex.none) or cp >= self.ast_ref.nodes.len) break :blk false;
-                const cn: NodeIndex = @enumFromInt(cp);
+                if (cp == @backingInt(NodeIndex.none) or cp >= self.ast_ref.nodes.len) break :blk false;
+                const cn: NodeIndex = @fromBackingInt(@intCast(cp));
                 const ctag = self.ast_ref.nodeTag(cn);
                 // Call/new expression: only if callee type is already cached (bottom-up ordering).
                 if (ctag == .call_expr or ctag == .optional_call_expr or ctag == .new_expr) {
@@ -5335,7 +5519,7 @@ pub const Checker = struct {
                 if (slice.len > buf.len) return null;
                 var n: usize = 0;
                 for (slice) |raw| {
-                    const member = self.resolveSimpleTypeNodeSafe(@enumFromInt(raw)) orelse return null;
+                    const member = self.resolveSimpleTypeNodeSafe(@fromBackingInt(@intCast(raw))) orelse return null;
                     buf[n] = member;
                     n += 1;
                 }
@@ -5347,22 +5531,22 @@ pub const Checker = struct {
         }
     }
 
-/// TypeScript keywords and reserved words. Used to distinguish a keyword
+    /// TypeScript keywords and reserved words. Used to distinguish a keyword
     /// used in an invalid position (e.g., `static public;`) from a genuinely
     /// undeclared identifier. Keywords in bad contexts should type as `any`,
     /// not `error`, to match TypeScript's behavior.
     fn isKeywordOrReservedWord(name: []const u8) bool {
         const keywords = [_][]const u8{
-            "break",    "case",     "catch",    "class",    "const",    "continue",
-            "debugger", "default",  "delete",   "do",       "else",     "export",
-            "extends",  "false",    "finally",  "for",      "function", "if",
-            "import",   "in",       "instanceof", "let",    "new",      "null",
-            "return",   "super",    "switch",   "this",     "throw",    "true",
-            "try",      "typeof",   "var",      "void",     "while",    "with",      "yield",
-            "static",   "async",    "await",    "interface", "namespace",
-            "enum",     "abstract", "as",       "declare",  "from",     "get",
-            "of",       "set",      "type",     "module",   "implements", "private",
-            "protected", "public",  "readonly", "require",
+            "break",     "case",     "catch",      "class",   "const",      "continue",
+            "debugger",  "default",  "delete",     "do",      "else",       "export",
+            "extends",   "false",    "finally",    "for",     "function",   "if",
+            "import",    "in",       "instanceof", "let",     "new",        "null",
+            "return",    "super",    "switch",     "this",    "throw",      "true",
+            "try",       "typeof",   "var",        "void",    "while",      "with",
+            "yield",     "static",   "async",      "await",   "interface",  "namespace",
+            "enum",      "abstract", "as",         "declare", "from",       "get",
+            "of",        "set",      "type",       "module",  "implements", "private",
+            "protected", "public",   "readonly",   "require",
         };
         inline for (keywords) |kw| {
             if (std.mem.eql(u8, name, kw)) return true;
@@ -5376,12 +5560,11 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return false;
         const pidx = parents[node.toInt()];
-        if (pidx == @intFromEnum(NodeIndex.none)) return false;
+        if (pidx == @backingInt(NodeIndex.none)) return false;
         if (pidx >= self.ast_ref.nodes.len) return false;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         switch (self.ast_ref.nodeTag(parent)) {
-            .member_expr, .optional_member_expr,
-            .computed_member_expr, .optional_computed_member_expr => {},
+            .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr => {},
             else => return false,
         }
         return self.ast_ref.nodeData(parent).lhs == node;
@@ -5394,11 +5577,11 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const nidx = node.toInt();
         if (nidx >= parents.len) return false;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = parents[nidx];
         var guard: u8 = 0;
         while (p != NONE and p < parents.len and p < self.ast_ref.nodes.len and guard < 8) : (guard += 1) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(p))) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)))) {
                 // Parts of a qualified name (`FG.A`) — keep walking up.
                 .member_expr, .optional_member_expr, .identifier, .grouping_expr => {},
                 .ts_type_reference => {
@@ -5407,7 +5590,7 @@ pub const Checker = struct {
                     // namespace block produces `typeof X` instead of the instance type.
                     const pp = if (p < parents.len) parents[p] else NONE;
                     if (pp != NONE and pp < self.ast_ref.nodes.len and
-                        self.ast_ref.nodeTag(@enumFromInt(pp)) == .ts_typeof_type)
+                        self.ast_ref.nodeTag(@fromBackingInt(@intCast(pp))) == .ts_typeof_type)
                         return false;
                     return true;
                 },
@@ -5424,20 +5607,19 @@ pub const Checker = struct {
     /// undeclared identifier so the latter reads as the error type.
     fn isKnownGlobalValue(name: []const u8) bool {
         const names = [_][]const u8{
-            "Object",      "Function",   "Array",         "Number",        "Boolean",
-            "String",      "Symbol",     "BigInt",        "Math",          "Date",
-            "RegExp",      "Error",      "EvalError",     "RangeError",    "ReferenceError",
-            "SyntaxError", "TypeError",  "URIError",      "AggregateError", "JSON",
-            "Promise",     "Map",        "Set",           "WeakMap",       "WeakSet",
-            "WeakRef",     "FinalizationRegistry",        "Proxy",         "Reflect",
-            "ArrayBuffer", "SharedArrayBuffer",           "DataView",      "Atomics",
-            "Int8Array",   "Uint8Array", "Uint8ClampedArray",              "Int16Array",
-            "Uint16Array", "Int32Array", "Uint32Array",   "Float32Array",  "Float64Array",
-            "BigInt64Array", "BigUint64Array",            "console",       "globalThis",
-            "NaN",         "Infinity",   "undefined",     "parseInt",      "parseFloat",
-            "isNaN",       "isFinite",   "decodeURI",     "decodeURIComponent",
-            "encodeURI",   "encodeURIComponent",          "eval",          "escape",
-            "unescape",    "queueMicrotask",              "structuredClone",
+            "Object",            "Function",             "Array",         "Number",         "Boolean",
+            "String",            "Symbol",               "BigInt",        "Math",           "Date",
+            "RegExp",            "Error",                "EvalError",     "RangeError",     "ReferenceError",
+            "SyntaxError",       "TypeError",            "URIError",      "AggregateError", "JSON",
+            "Promise",           "Map",                  "Set",           "WeakMap",        "WeakSet",
+            "WeakRef",           "FinalizationRegistry", "Proxy",         "Reflect",        "ArrayBuffer",
+            "SharedArrayBuffer", "DataView",             "Atomics",       "Int8Array",      "Uint8Array",
+            "Uint8ClampedArray", "Int16Array",           "Uint16Array",   "Int32Array",     "Uint32Array",
+            "Float32Array",      "Float64Array",         "BigInt64Array", "BigUint64Array", "console",
+            "globalThis",        "NaN",                  "Infinity",      "undefined",      "parseInt",
+            "parseFloat",        "isNaN",                "isFinite",      "decodeURI",      "decodeURIComponent",
+            "encodeURI",         "encodeURIComponent",   "eval",          "escape",         "unescape",
+            "queueMicrotask",    "structuredClone",
         };
         inline for (names) |g| {
             if (std.mem.eql(u8, name, g)) return true;
@@ -5448,16 +5630,16 @@ pub const Checker = struct {
     /// Check if a member name is a reserved word that would cause issues in strict mode.
     fn isReservedWordForEnum(name: []const u8) bool {
         const reserved = [_][]const u8{
-            "break", "case", "catch", "class", "const", "continue",
-            "debugger", "default", "delete", "do", "else", "export",
-            "extends", "false", "finally", "for", "function", "if",
-            "import", "in", "instanceof", "let", "new", "null",
-            "return", "super", "switch", "this", "throw", "true",
-            "try", "typeof", "var", "void", "while", "with", "yield",
-            "static", "async", "await", "interface", "namespace",
-            "enum", "abstract", "as", "declare", "from", "get",
-            "of", "set", "type", "module", "implements", "private",
-            "protected", "public", "readonly", "require",
+            "break",     "case",     "catch",      "class",   "const",      "continue",
+            "debugger",  "default",  "delete",     "do",      "else",       "export",
+            "extends",   "false",    "finally",    "for",     "function",   "if",
+            "import",    "in",       "instanceof", "let",     "new",        "null",
+            "return",    "super",    "switch",     "this",    "throw",      "true",
+            "try",       "typeof",   "var",        "void",    "while",      "with",
+            "yield",     "static",   "async",      "await",   "interface",  "namespace",
+            "enum",      "abstract", "as",         "declare", "from",       "get",
+            "of",        "set",      "type",       "module",  "implements", "private",
+            "protected", "public",   "readonly",   "require",
         };
         inline for (reserved) |r| {
             if (std.mem.eql(u8, name, r)) return true;
@@ -5544,9 +5726,7 @@ pub const Checker = struct {
                 const a = self.evalEnumConst(d.lhs, names, vals, count, depth + 1) orelse return null;
                 return @floatFromInt(~toInt32(a));
             },
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-            .bitwise_or, .bitwise_and, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right => {
+            .add, .subtract, .multiply, .divide, .modulo, .exponentiate, .bitwise_or, .bitwise_and, .bitwise_xor, .shift_left, .shift_right, .unsigned_shift_right => {
                 const a = self.evalEnumConst(d.lhs, names, vals, count, depth + 1) orelse return null;
                 const b = self.evalEnumConst(d.rhs, names, vals, count, depth + 1) orelse return null;
                 return switch (tag) {
@@ -5598,7 +5778,7 @@ pub const Checker = struct {
         if (self.ast_ref.nodeTag(decl) != .ts_enum_decl) return null;
         const data = self.ast_ref.nodeData(decl);
         if (data.lhs == .none) return null;
-        const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(data.lhs));
+        const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(data.lhs));
         // Two-block enum merge: combine member nodes across all same-named enum
         // decls in source order (earlier `merged_enum_extra` blocks first, then
         // the primary `decl`).  Single-block enums get just the primary's range.
@@ -5613,7 +5793,7 @@ pub const Checker = struct {
             if (!std.mem.eql(u8, entry.name, enum_name)) continue;
             const xd = self.ast_ref.nodeData(entry.node);
             if (xd.lhs == .none) continue;
-            const xe = self.ast_ref.extraData(ast.EnumData, @intFromEnum(xd.lhs));
+            const xe = self.ast_ref.extraData(ast.EnumData, @backingInt(xd.lhs));
             if (xe.members_start < xe.members_end and xe.members_end <= self.ast_ref.extra_data.len) {
                 for (self.ast_ref.extra_data[xe.members_start..xe.members_end], 0..) |raw, j| {
                     member_raws.append(self.gpa, raw) catch return null;
@@ -5665,7 +5845,7 @@ pub const Checker = struct {
                 auto_idx = 0;
                 running_auto = 0;
             }
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .ts_enum_member) continue;
             const md = self.ast_ref.nodeData(m);
             if (md.lhs == .none) continue;
@@ -5800,11 +5980,11 @@ pub const Checker = struct {
         if (self.ast_ref.nodeTag(decl) != .ts_enum_decl) return null;
         const data = self.ast_ref.nodeData(decl);
         if (data.lhs == .none) return null;
-        const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(data.lhs));
+        const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(data.lhs));
         if (ed.members_start > ed.members_end or ed.members_end > self.ast_ref.extra_data.len) return null;
         var count: usize = 0;
         for (self.ast_ref.extra_data[ed.members_start..ed.members_end]) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) == .ts_enum_member) count += 1;
         }
         return count;
@@ -5869,7 +6049,7 @@ pub const Checker = struct {
             .conditional => {
                 const data = self.ast_ref.nodeData(expr);
                 if (data.rhs == .none) return false;
-                const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(data.rhs));
+                const cd = self.ast_ref.extraData(ast.Conditional, @backingInt(data.rhs));
                 return self.collectEnumFreshMembers(cd.consequent, depth + 1, set) and
                     self.collectEnumFreshMembers(cd.alternate, depth + 1, set);
             },
@@ -5883,8 +6063,8 @@ pub const Checker = struct {
                     const ni = declarator.toInt();
                     if (ni >= parents.len) return false;
                     const p = parents[ni];
-                    if (p == @intFromEnum(NodeIndex.none)) return false;
-                    declarator = @enumFromInt(p);
+                    if (p == @backingInt(NodeIndex.none)) return false;
+                    declarator = @fromBackingInt(@intCast(p));
                     if (self.ast_ref.nodeTag(declarator) != .declarator) return false;
                 }
                 const dd = self.ast_ref.nodeData(declarator);
@@ -6066,12 +6246,8 @@ pub const Checker = struct {
             // declaration time either way (verified: recursiveInitializer.ts's
             // `f` wants its function SIGNATURE `(x: string) => any`, not a
             // total collapse to bare `any`).
-            switch (self.ast_ref.nodeTag(@enumFromInt(cur))) {
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .arrow_fn, .async_arrow_fn, .fn_decl, .async_fn_decl,
-                .generator_fn_decl, .async_generator_fn_decl,
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .constructor_def, .class_decl, .class_expr => return false,
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)))) {
+                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .method_def, .computed_method_def, .getter_def, .setter_def, .constructor_def, .class_decl, .class_expr => return false,
                 // A `typeof x` TYPE QUERY doesn't evaluate `x` as a value at
                 // all — it's a syntactic name lookup preserved verbatim in
                 // the type, never eagerly resolved — so a self-reference
@@ -6085,7 +6261,7 @@ pub const Checker = struct {
             }
             if (cur == ancestor.toInt()) return true;
             const p = parents[cur];
-            if (p == @intFromEnum(NodeIndex.none)) return false;
+            if (p == @backingInt(NodeIndex.none)) return false;
             cur = p;
         }
         return false;
@@ -6221,11 +6397,10 @@ pub const Checker = struct {
                     }
                     return init_ty;
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .ts_declare_function => {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {
                     const data = self.ast_ref.nodeData(ni);
                     if (data.lhs == .none) continue;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                     if (fd.name == .none) continue;
                     const dn = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name));
                     if (!std.mem.eql(u8, dn, name)) continue;
@@ -6259,7 +6434,7 @@ pub const Checker = struct {
     fn narrowAtUse(self: *Checker, node: NodeIndex, sym: symbol_mod.SymbolId, base: TypeId) TypeId {
         if (self.semantic.parent_indices.len == 0) return base;
         var ty = base;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var prev = node.toInt();
         var p = self.semantic.parent_indices[prev];
         while (p != NONE) {
@@ -6270,7 +6445,7 @@ pub const Checker = struct {
                 p = self.semantic.parent_indices[prev];
                 continue;
             }
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             // Cross-statement narrowing: when we cross into a
             // block_stmt, walk prior siblings looking for
@@ -6279,7 +6454,7 @@ pub const Checker = struct {
             // block — preceding flow constraints flow inward but not
             // outward across function boundaries.
             if (tag == .block_stmt) {
-                ty = self.narrowByPriorEarlyExits(pn, @enumFromInt(prev), sym, ty);
+                ty = self.narrowByPriorEarlyExits(pn, @fromBackingInt(@intCast(prev)), sym, ty);
             }
             switch (tag) {
                 .if_stmt => {
@@ -6294,7 +6469,7 @@ pub const Checker = struct {
                 },
                 .if_else_stmt => {
                     const data = self.ast_ref.nodeData(pn);
-                    const ifd = self.ast_ref.extraData(ast.IfData, @intFromEnum(data.rhs));
+                    const ifd = self.ast_ref.extraData(ast.IfData, @backingInt(data.rhs));
                     if (self.walkEnteredVia(pn, prev, node, ifd.consequent)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
                     } else if (self.walkEnteredVia(pn, prev, node, ifd.alternate)) {
@@ -6304,7 +6479,7 @@ pub const Checker = struct {
                 .conditional => {
                     // `cond ? a : b` — a is narrowed by cond, b by !cond.
                     const data = self.ast_ref.nodeData(pn);
-                    const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(data.rhs));
+                    const cd = self.ast_ref.extraData(ast.Conditional, @backingInt(data.rhs));
                     if (self.walkEnteredVia(pn, prev, node, cd.consequent)) {
                         ty = self.applyNarrowing(data.lhs, sym, ty, false);
                     } else if (self.walkEnteredVia(pn, prev, node, cd.alternate)) {
@@ -6333,7 +6508,7 @@ pub const Checker = struct {
                     // (e.g. `case A: case B: if (A) return; use`)
                     const sw_label = self.ast_ref.nodeData(pn).lhs;
                     if (sw_label == .none or !self.walkEnteredVia(pn, prev, node, sw_label)) {
-                        ty = self.narrowByPriorEarlyExitsInCase(pn, @enumFromInt(prev), sym, ty);
+                        ty = self.narrowByPriorEarlyExitsInCase(pn, @fromBackingInt(@intCast(prev)), sym, ty);
                     }
                 },
                 // Inside a while body the condition was truthy; narrow the
@@ -6349,7 +6524,7 @@ pub const Checker = struct {
                     const data = self.ast_ref.nodeData(pn);
                     if (data.rhs != .none and self.walkEnteredVia(pn, prev, node, data.rhs)) {
                         if (data.lhs != .none) {
-                            const fd = self.ast_ref.extraData(ast.ForData, @intFromEnum(data.lhs));
+                            const fd = self.ast_ref.extraData(ast.ForData, @backingInt(data.lhs));
                             if (fd.condition != .none) {
                                 ty = self.applyNarrowing(fd.condition, sym, ty, false);
                             }
@@ -6368,12 +6543,12 @@ pub const Checker = struct {
     /// `case_node` is the enclosing switch_case; its parent switch_stmt holds the
     /// discriminant. Only the `typeof`-discriminant form is handled here.
     fn narrowBySwitchCase(self: *Checker, case_node: NodeIndex, sym: symbol_mod.SymbolId, ty: TypeId, use_node: NodeIndex) TypeId {
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const ci = case_node.toInt();
         if (ci >= self.semantic.parent_indices.len) return ty;
         const swp = self.semantic.parent_indices[ci];
         if (swp == NONE) return ty;
-        const sw: NodeIndex = @enumFromInt(swp);
+        const sw: NodeIndex = @fromBackingInt(@intCast(swp));
         if (self.ast_ref.nodeTag(sw) != .switch_stmt) return ty;
         const disc = self.ast_ref.nodeData(sw).lhs;
         if (disc == .none) return ty;
@@ -6413,16 +6588,19 @@ pub const Checker = struct {
             const extra = self.ast_ref.extra_data;
             if (clauses.end > extra.len) return self.narrowToCaseLiteral(ty, label);
             const cl = extra[clauses.start..clauses.end];
-            const ci2: u32 = @intFromEnum(case_node);
+            const ci2: u32 = @backingInt(case_node);
             var k: usize = cl.len;
             for (cl, 0..) |c, i| {
-                if (c == ci2) { k = i; break; }
+                if (c == ci2) {
+                    k = i;
+                    break;
+                }
             }
             if (k == cl.len) return self.narrowToCaseLiteral(ty, label);
             // Walk back over empty-body preceding cases.
             var first = k;
             while (first > 0) {
-                const prev: NodeIndex = @enumFromInt(cl[first - 1]);
+                const prev: NodeIndex = @fromBackingInt(@intCast(cl[first - 1]));
                 if (self.ast_ref.nodeTag(prev) != .switch_case) break;
                 const pb = self.safeSubRange(self.ast_ref.nodeData(prev).rhs);
                 const empty = pb == null or pb.?.start == pb.?.end;
@@ -6435,7 +6613,7 @@ pub const Checker = struct {
             var n: usize = 0;
             var i = first;
             while (i <= k and n < buf.len) : (i += 1) {
-                const clause: NodeIndex = @enumFromInt(cl[i]);
+                const clause: NodeIndex = @fromBackingInt(@intCast(cl[i]));
                 const lab = self.ast_ref.nodeData(clause).lhs;
                 if (lab == .none) continue;
                 buf[n] = self.narrowToCaseLiteral(ty, lab);
@@ -6460,7 +6638,7 @@ pub const Checker = struct {
         const extra = self.ast_ref.extra_data;
         if (clauses.end > extra.len) return single;
         const cl = extra[clauses.start..clauses.end];
-        const ci: u32 = @intFromEnum(case_node);
+        const ci: u32 = @backingInt(case_node);
         var k: usize = cl.len;
         for (cl, 0..) |c, i| {
             if (c == ci) {
@@ -6472,7 +6650,7 @@ pub const Checker = struct {
         // Walk back over immediately-preceding empty-body case clauses.
         var first = k;
         while (first > 0) {
-            const prev: NodeIndex = @enumFromInt(cl[first - 1]);
+            const prev: NodeIndex = @fromBackingInt(@intCast(cl[first - 1]));
             if (self.ast_ref.nodeTag(prev) != .switch_case) break;
             const pb = self.safeSubRange(self.ast_ref.nodeData(prev).rhs);
             const empty = pb == null or pb.?.start == pb.?.end;
@@ -6484,7 +6662,7 @@ pub const Checker = struct {
         var n: usize = 0;
         var i = first;
         while (i <= k and n < buf.len) : (i += 1) {
-            const clause: NodeIndex = @enumFromInt(cl[i]);
+            const clause: NodeIndex = @fromBackingInt(@intCast(cl[i]));
             const lab = self.ast_ref.nodeData(clause).lhs;
             if (lab == .none) continue;
             buf[n] = self.applyNarrowing(lab, sym, ty, false);
@@ -6505,7 +6683,7 @@ pub const Checker = struct {
         const extra = self.ast_ref.extra_data;
         if (clauses.end > extra.len) return ty;
         const cl = extra[clauses.start..clauses.end];
-        const di: u32 = @intFromEnum(default_node);
+        const di: u32 = @backingInt(default_node);
         var k: usize = cl.len;
         for (cl, 0..) |c, i| {
             if (c == di) {
@@ -6516,12 +6694,12 @@ pub const Checker = struct {
         if (k == cl.len) return ty;
         // Reached by fallthrough if a preceding clause doesn't terminate.
         if (k > 0) {
-            const prev: NodeIndex = @enumFromInt(cl[k - 1]);
+            const prev: NodeIndex = @fromBackingInt(@intCast(cl[k - 1]));
             if (!self.clauseTerminates(prev)) return ty;
         }
         var t = ty;
         for (cl) |c| {
-            const clause: NodeIndex = @enumFromInt(c);
+            const clause: NodeIndex = @fromBackingInt(@intCast(c));
             if (self.ast_ref.nodeTag(clause) != .switch_case) continue;
             const lab = self.ast_ref.nodeData(clause).lhs;
             if (lab == .none) continue;
@@ -6537,7 +6715,7 @@ pub const Checker = struct {
         const body = self.safeSubRange(self.ast_ref.nodeData(clause).rhs) orelse return false;
         const extra = self.ast_ref.extra_data;
         if (body.start == body.end or body.end == 0 or body.end > extra.len) return false;
-        const last: NodeIndex = @enumFromInt(extra[body.end - 1]);
+        const last: NodeIndex = @fromBackingInt(@intCast(extra[body.end - 1]));
         return switch (self.ast_ref.nodeTag(last)) {
             .break_stmt, .return_stmt, .throw_stmt, .continue_stmt => true,
             else => false,
@@ -6661,7 +6839,7 @@ pub const Checker = struct {
         while (true) {
             while (self.ast_ref.nodeTag(n) == .grouping_expr) n = self.ast_ref.nodeData(n).lhs;
             const t = self.ast_ref.nodeTag(n);
-            h.update(std.mem.asBytes(&@intFromEnum(t)));
+            h.update(std.mem.asBytes(&@backingInt(t)));
             if (t == .identifier) {
                 if (self.symbolForIdentRef(n)) |sym| h.update(std.mem.asBytes(&sym.toInt()));
                 break;
@@ -6689,7 +6867,7 @@ pub const Checker = struct {
         // non-nullish first leaves the leaf a plain, non-union `boolean`).
         const base_kind = self.store.get(base).kind;
         if (base_kind != .union_t and !base.eq(tymod.ID_BOOLEAN)) return base;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var prev = node.toInt();
         if (prev >= self.semantic.parent_indices.len) return base;
         // A plain-`=` write target (`this.x = true` inside `if (this.x)`)
@@ -6698,7 +6876,7 @@ pub const Checker = struct {
         {
             const pidx = self.semantic.parent_indices[prev];
             if (pidx != NONE) {
-                const parent: NodeIndex = @enumFromInt(pidx);
+                const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
                 if (self.ast_ref.nodeTag(parent) == .assign and
                     self.ast_ref.nodeData(parent).lhs == node) return base;
             }
@@ -6713,7 +6891,7 @@ pub const Checker = struct {
                 p = self.semantic.parent_indices[prev];
                 continue;
             }
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             switch (tag) {
                 .if_stmt => {
@@ -6724,7 +6902,7 @@ pub const Checker = struct {
                 },
                 .if_else_stmt => {
                     const data = self.ast_ref.nodeData(pn);
-                    const ifd = self.ast_ref.extraData(ast.IfData, @intFromEnum(data.rhs));
+                    const ifd = self.ast_ref.extraData(ast.IfData, @backingInt(data.rhs));
                     if (self.walkEnteredVia(pn, prev, node, ifd.consequent)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, false);
                     } else if (self.walkEnteredVia(pn, prev, node, ifd.alternate)) {
@@ -6733,7 +6911,7 @@ pub const Checker = struct {
                 },
                 .conditional => {
                     const data = self.ast_ref.nodeData(pn);
-                    const cd = self.ast_ref.extraData(ast.Conditional, @intFromEnum(data.rhs));
+                    const cd = self.ast_ref.extraData(ast.Conditional, @backingInt(data.rhs));
                     if (self.walkEnteredVia(pn, prev, node, cd.consequent)) {
                         ty = self.applyMemberNarrowing(data.lhs, node, ty, false);
                     } else if (self.walkEnteredVia(pn, prev, node, cd.alternate)) {
@@ -6925,7 +7103,7 @@ pub const Checker = struct {
         const slice = self.directRange(data.lhs, data.rhs) orelse return base;
         var ty = base;
         for (slice) |raw| {
-            const stmt: NodeIndex = @enumFromInt(raw);
+            const stmt: NodeIndex = @fromBackingInt(@intCast(raw));
             if (stmt == child) break;
             // Single-armed if with an early exit:
             // `if (cond) return;` / `if (cond) throw ...;`
@@ -6942,7 +7120,7 @@ pub const Checker = struct {
                 // exit (else branch falls through) is handled by the
                 // same shape as if_stmt.
                 const sd = self.ast_ref.nodeData(stmt);
-                const ifd = self.ast_ref.extraData(ast.IfData, @intFromEnum(sd.rhs));
+                const ifd = self.ast_ref.extraData(ast.IfData, @backingInt(sd.rhs));
                 if (statementIsEarlyExit(self, ifd.consequent) and !statementIsEarlyExit(self, ifd.alternate)) {
                     ty = self.applyNarrowing(sd.lhs, sym, ty, true);
                 } else if (statementIsEarlyExit(self, ifd.alternate) and !statementIsEarlyExit(self, ifd.consequent)) {
@@ -6968,7 +7146,7 @@ pub const Checker = struct {
         const stmts = extra[body.start..body.end];
         var ty = base;
         for (stmts) |raw| {
-            const stmt: NodeIndex = @enumFromInt(raw);
+            const stmt: NodeIndex = @fromBackingInt(@intCast(raw));
             if (stmt == child) break;
             const stmt_tag = self.ast_ref.nodeTag(stmt);
             if (stmt_tag == .if_stmt) {
@@ -6978,7 +7156,7 @@ pub const Checker = struct {
                 }
             } else if (stmt_tag == .if_else_stmt) {
                 const sd = self.ast_ref.nodeData(stmt);
-                const ifd = self.ast_ref.extraData(ast.IfData, @intFromEnum(sd.rhs));
+                const ifd = self.ast_ref.extraData(ast.IfData, @backingInt(sd.rhs));
                 if (statementIsEarlyExit(self, ifd.consequent) and !statementIsEarlyExit(self, ifd.alternate)) {
                     ty = self.applyNarrowing(sd.lhs, sym, ty, true);
                 } else if (statementIsEarlyExit(self, ifd.alternate) and !statementIsEarlyExit(self, ifd.consequent)) {
@@ -7000,7 +7178,7 @@ pub const Checker = struct {
             // Only an early exit if every path ends with one — for
             // simplicity, check that the LAST stmt is an early exit
             // (most common in practice).
-            n = @enumFromInt(slice[slice.len - 1]);
+            n = @fromBackingInt(@intCast(slice[slice.len - 1]));
         }
         return switch (self.ast_ref.nodeTag(n)) {
             .return_stmt, .throw_stmt, .continue_stmt, .break_stmt => true,
@@ -7015,18 +7193,41 @@ pub const Checker = struct {
     /// narrows there (`&&` / `||` narrow only their right operand).
     fn transparentChainLink(self: *Checker, parent: u32, child: u32) bool {
         if (parent >= self.ast_ref.nodes.len) return false;
-        const pn: NodeIndex = @enumFromInt(parent);
+        const pn: NodeIndex = @fromBackingInt(@intCast(parent));
         return switch (self.ast_ref.nodeTag(pn)) {
-            .add, .subtract, .multiply, .divide, .modulo, .exponentiate,
-            .bitwise_and, .bitwise_or, .bitwise_xor,
-            .shift_left, .shift_right, .unsigned_shift_right,
-            .equal, .not_equal, .strict_equal, .strict_not_equal,
-            .less_than, .greater_than, .less_equal, .greater_equal,
-            .logical_and, .logical_or, .nullish_coalesce,
-            .member_expr, .computed_member_expr,
-            .optional_member_expr, .optional_computed_member_expr,
-            .call_expr, .optional_call_expr, .new_expr,
-            .ts_as_expr, .ts_satisfies_expr, .ts_non_null_expr,
+            .add,
+            .subtract,
+            .multiply,
+            .divide,
+            .modulo,
+            .exponentiate,
+            .bitwise_and,
+            .bitwise_or,
+            .bitwise_xor,
+            .shift_left,
+            .shift_right,
+            .unsigned_shift_right,
+            .equal,
+            .not_equal,
+            .strict_equal,
+            .strict_not_equal,
+            .less_than,
+            .greater_than,
+            .less_equal,
+            .greater_equal,
+            .logical_and,
+            .logical_or,
+            .nullish_coalesce,
+            .member_expr,
+            .computed_member_expr,
+            .optional_member_expr,
+            .optional_computed_member_expr,
+            .call_expr,
+            .optional_call_expr,
+            .new_expr,
+            .ts_as_expr,
+            .ts_satisfies_expr,
+            .ts_non_null_expr,
             => self.ast_ref.nodeData(pn).lhs.toInt() == child,
             else => false,
         };
@@ -7038,7 +7239,7 @@ pub const Checker = struct {
     /// O(chain) in total instead of O(chain²).
     fn chainRunTop(self: *Checker, link: u32) u32 {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var cur = link;
         var steps: u32 = 0;
         while (true) {
@@ -7083,9 +7284,9 @@ pub const Checker = struct {
         if (ancestor == .none) return false;
         if (node == ancestor) return true;
         if (self.semantic.parent_indices.len == 0) return false;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = self.semantic.parent_indices[node.toInt()];
-        const target = @intFromEnum(ancestor);
+        const target = @backingInt(ancestor);
         while (p != NONE) : (p = self.semantic.parent_indices[p]) {
             if (p == target) return true;
         }
@@ -7182,8 +7383,7 @@ pub const Checker = struct {
         while (self.ast_ref.nodeTag(t) == .grouping_expr) t = self.ast_ref.nodeData(t).lhs;
         const tag = self.ast_ref.nodeTag(t);
         switch (tag) {
-            .strict_not_equal, .not_equal,
-            .strict_equal, .equal => {
+            .strict_not_equal, .not_equal, .strict_equal, .equal => {
                 return self.narrowEquality(t, sym, ty, neg);
             },
             .instanceof_expr => return self.narrowInstanceof(t, sym, ty, neg),
@@ -7243,8 +7443,7 @@ pub const Checker = struct {
             // truthy result proves the chain didn't short-circuit, so `o` is
             // non-nullish. True branch only (tsc's optionalChainContainsReference
             // under assumeTrue); the falsy branch says nothing about `o`.
-            .member_expr, .optional_member_expr,
-            .computed_member_expr, .optional_computed_member_expr => {
+            .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr => {
                 var r = ty;
                 // Discriminant truthiness: `if (value.type)` keeps the union
                 // members whose `.type` CAN be truthy (falsy branch: can be
@@ -7317,7 +7516,7 @@ pub const Checker = struct {
         if (args_range.start > extra.len or args_range.end > extra.len) return ty;
         const args_slice = extra[args_range.start..args_range.end];
         if (sig.predicate_param_index >= args_slice.len) return ty;
-        const arg_node: NodeIndex = @enumFromInt(args_slice[sig.predicate_param_index]);
+        const arg_node: NodeIndex = @fromBackingInt(@intCast(args_slice[sig.predicate_param_index]));
         if (!self.identifierBindsToSym(arg_node, sym)) return ty;
         const target = sig.predicate_target;
         if (negate) return ty;
@@ -7669,9 +7868,7 @@ pub const Checker = struct {
                 // (`x: string; typeof x === 'number'` is never). Broad types
                 // (any/unknown/{}) and abstract refs narrow to the typeof bucket.
                 return switch (t.kind) {
-                    .string, .string_literal, .number, .number_literal,
-                    .boolean, .boolean_literal, .bigint, .bigint_literal,
-                    .symbol, .null_t, .undefined_t, .void_t => tymod.ID_NEVER,
+                    .string, .string_literal, .number, .number_literal, .boolean, .boolean_literal, .bigint, .bigint_literal, .symbol, .null_t, .undefined_t, .void_t => tymod.ID_NEVER,
                     else => target,
                 };
             }
@@ -8089,7 +8286,7 @@ pub const Checker = struct {
                 // Check both directions — `prop_ty <: lit` (exact match) and
                 // `lit <: prop_ty` (literal is a subtype, e.g. false <: boolean).
                 break :blk tymod.isAssignableTo(&self.store, prop_ty, lit_id) or
-                           tymod.isAssignableTo(&self.store, lit_id, prop_ty);
+                    tymod.isAssignableTo(&self.store, lit_id, prop_ty);
             } else blk: {
                 // FALSE branch: keep if prop_ty is not exclusively the literal
                 // (i.e., can have values other than lit_id).
@@ -8121,23 +8318,25 @@ pub const Checker = struct {
     /// rests) the plain slot walk mis-handles.
     fn bindingFnInSimpleContext(self: *Checker, binding: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (binding.toInt() < parents.len) parents[binding.toInt()] else NONE;
         var depth: u32 = 0;
-        while (p != NONE and depth < 8) : ({ p = parents[p]; depth += 1; }) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(p))) {
-                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr,
-                .generator_fn_expr, .async_generator_fn_expr => {
+        while (p != NONE and depth < 8) : ({
+            p = parents[p];
+            depth += 1;
+        }) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)))) {
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                     var fp = if (p < parents.len) parents[p] else NONE;
                     // Peel grouping (`(function(){})`).
-                    while (fp != NONE and self.ast_ref.nodeTag(@enumFromInt(fp)) == .grouping_expr)
+                    while (fp != NONE and self.ast_ref.nodeTag(@fromBackingInt(@intCast(fp))) == .grouping_expr)
                         fp = if (fp < parents.len) parents[fp] else NONE;
                     if (fp == NONE) return false;
                     // Exclude only the two contexts with positional subtleties:
                     // call arguments (owned by contextualCallbackParamType) and
                     // array elements (variadic-tuple rests mis-slot).  Every
                     // other RHS-of-typed-binding context is reliable.
-                    return switch (self.ast_ref.nodeTag(@enumFromInt(fp))) {
+                    return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(fp)))) {
                         .call_expr, .optional_call_expr, .new_expr, .array_literal => false,
                         else => true,
                     };
@@ -8178,15 +8377,16 @@ pub const Checker = struct {
 
     fn bindingInDestructuringPattern(self: *Checker, binding: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (binding.toInt() < parents.len) parents[binding.toInt()] else NONE;
         var depth: u32 = 0;
-        while (p != NONE and depth < 8) : ({ p = parents[p]; depth += 1; }) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(p))) {
+        while (p != NONE and depth < 8) : ({
+            p = parents[p];
+            depth += 1;
+        }) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)))) {
                 .object_pattern, .array_pattern => return true,
-                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr,
-                .generator_fn_expr, .async_generator_fn_expr,
-                .fn_decl, .async_fn_decl, .method_def, .computed_method_def => return false,
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .fn_decl, .async_fn_decl, .method_def, .computed_method_def => return false,
                 else => {},
             }
         }
@@ -8222,9 +8422,9 @@ pub const Checker = struct {
         const sym_col = refs.list.items(.symbol_id);
         var ri: usize = 0;
         while (ri < total) : (ri += 1) {
-            const ni = @intFromEnum(node_col[ri]);
+            const ni = @backingInt(node_col[ri]);
             if (ni < self.node_seg.len) self.node_seg[ni] = seg_col[ri];
-            if (@intFromEnum(sym_col[ri]) == @intFromEnum(symbol_mod.SymbolId.none)) continue;
+            if (@backingInt(sym_col[ri]) == @backingInt(symbol_mod.SymbolId.none)) continue;
             // Index both plain `=` (`.write`) and compound `+=`/`<<=`/…
             // (`.read_write`).  They are used asymmetrically downstream: a
             // READ reference sees only plain writes (tsc keeps the prior
@@ -8234,15 +8434,15 @@ pub const Checker = struct {
             if (kind_col[ri] != .write and kind_col[ri] != .read_write and kind_col[ri] != .write_init) continue;
             if (ni >= parents.len) continue;
             const pidx = parents[ni];
-            if (pidx == @intFromEnum(NodeIndex.none)) continue;
-            const parent: NodeIndex = @enumFromInt(pidx);
+            if (pidx == @backingInt(NodeIndex.none)) continue;
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
             const ptag = self.ast_ref.nodeTag(parent);
             const is_assign_op = isAssignTag(ptag);
             // Also track declarator initializers (`var x = expr`) as plain writes.
             const is_decl_init = ptag == .declarator;
             if (!is_assign_op and !is_decl_init) continue;
             const pd = self.ast_ref.nodeData(parent);
-            if (@intFromEnum(pd.lhs) != ni or pd.rhs == .none) continue;
+            if (@backingInt(pd.lhs) != ni or pd.rhs == .none) continue;
             const symid = sym_col[ri].toInt();
             const gop = self.evolving_assign_index.getOrPut(self.gpa, symid) catch continue;
             if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -8251,7 +8451,7 @@ pub const Checker = struct {
                 .assign = parent,
                 .op = if (is_decl_init) .assign else ptag,
                 .seg = seg_col[ri],
-                .pos = self.ast_ref.nodeSpan(@as(NodeIndex, @enumFromInt(ni))).start,
+                .pos = self.ast_ref.nodeSpan(@as(NodeIndex, @fromBackingInt(@intCast(ni)))).start,
             }) catch {};
         }
 
@@ -8261,7 +8461,7 @@ pub const Checker = struct {
         ri = 0;
         while (ri < total) : (ri += 1) {
             const sid = sym_col[ri];
-            if (@intFromEnum(sid) == @intFromEnum(symbol_mod.SymbolId.none)) continue;
+            if (@backingInt(sid) == @backingInt(symbol_mod.SymbolId.none)) continue;
             const bkind = self.semantic.symbols.getBindingKind(sid);
             // `const arr = []` evolves only in JS files: `const arr = []; arr[i]
             // = …` infers `any[]` in checkJs.  In TS a `const` empty array is a
@@ -8308,7 +8508,7 @@ pub const Checker = struct {
             ri = 0;
             while (ri < total) : (ri += 1) {
                 const sid = sym_col[ri];
-                if (@intFromEnum(sid) == @intFromEnum(symbol_mod.SymbolId.none)) continue;
+                if (@backingInt(sid) == @backingInt(symbol_mod.SymbolId.none)) continue;
                 if (!self.evolving_array_syms.contains(sid.toInt())) continue;
                 self.collectArrayContribs(sid.toInt(), node_col[ri], seg_col[ri]);
             }
@@ -8341,8 +8541,8 @@ pub const Checker = struct {
             const ni = n.toInt();
             if (ni >= self.semantic.parent_indices.len) return .none;
             const p = self.semantic.parent_indices[ni];
-            if (p == @intFromEnum(NodeIndex.none)) return .none;
-            n = @enumFromInt(p);
+            if (p == @backingInt(NodeIndex.none)) return .none;
+            n = @fromBackingInt(@intCast(p));
             if (self.ast_ref.nodeTag(n) != .declarator) return .none;
         }
         return self.ast_ref.nodeData(n).rhs;
@@ -8364,12 +8564,12 @@ pub const Checker = struct {
         const ni = node.toInt();
         if (ni >= self.semantic.parent_indices.len) return null;
         const pidx = self.semantic.parent_indices[ni];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         if (ptag != .assign and ptag != .declarator) return null;
         const pd = self.ast_ref.nodeData(parent);
-        if (@intFromEnum(pd.lhs) != ni or pd.rhs == .none) return null;
+        if (@backingInt(pd.lhs) != ni or pd.rhs == .none) return null;
         return pd.rhs;
     }
 
@@ -8387,11 +8587,11 @@ pub const Checker = struct {
         const ni = xnode.toInt();
         if (ni >= parents.len) return;
         const pidx = parents[ni];
-        if (pidx == @intFromEnum(NodeIndex.none)) return;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         const md = self.ast_ref.nodeData(parent);
-        if (@intFromEnum(md.lhs) != ni) return; // x must be the object/receiver
+        if (@backingInt(md.lhs) != ni) return; // x must be the object/receiver
         if (ptag == .member_expr) {
             if (md.rhs == .none) return;
             const method = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs));
@@ -8399,28 +8599,28 @@ pub const Checker = struct {
             const pi = parent.toInt();
             if (pi >= parents.len) return;
             const gpi = parents[pi];
-            if (gpi == @intFromEnum(NodeIndex.none)) return;
-            const gp: NodeIndex = @enumFromInt(gpi);
+            if (gpi == @backingInt(NodeIndex.none)) return;
+            const gp: NodeIndex = @fromBackingInt(@intCast(gpi));
             if (self.ast_ref.nodeTag(gp) != .call_expr) return;
             const cd = self.ast_ref.nodeData(gp);
-            if (@intFromEnum(cd.lhs) != pi) return; // member is the callee
+            if (@backingInt(cd.lhs) != pi) return; // member is the callee
             const args = self.safeSubRange(cd.rhs) orelse return;
             const extra = self.ast_ref.extra_data;
             if (args.start > extra.len or args.end > extra.len) return;
             const cpos = self.ast_ref.nodeSpan(gp).start;
             var k = args.start;
             while (k < args.end) : (k += 1) {
-                self.addArrayContrib(symid, @enumFromInt(extra[k]), seg, cpos);
+                self.addArrayContrib(symid, @fromBackingInt(@intCast(extra[k])), seg, cpos);
             }
         } else if (ptag == .computed_member_expr) {
             const pi = parent.toInt();
             if (pi >= parents.len) return;
             const gpi = parents[pi];
-            if (gpi == @intFromEnum(NodeIndex.none)) return;
-            const gp: NodeIndex = @enumFromInt(gpi);
+            if (gpi == @backingInt(NodeIndex.none)) return;
+            const gp: NodeIndex = @fromBackingInt(@intCast(gpi));
             if (self.ast_ref.nodeTag(gp) != .assign) return;
             const ad = self.ast_ref.nodeData(gp);
-            if (@intFromEnum(ad.lhs) != pi or ad.rhs == .none) return;
+            if (@backingInt(ad.lhs) != pi or ad.rhs == .none) return;
             self.addArrayContrib(symid, ad.rhs, seg, self.ast_ref.nodeSpan(gp).start);
         }
     }
@@ -8437,7 +8637,7 @@ pub const Checker = struct {
             if (cur == target) return true;
             if (cur >= parents.len) return false;
             const p = parents[cur];
-            if (p == @intFromEnum(NodeIndex.none)) return false;
+            if (p == @backingInt(NodeIndex.none)) return false;
             cur = p;
         }
         return false;
@@ -8524,11 +8724,7 @@ pub const Checker = struct {
     /// when a reaching write is itself `any`/`unknown`.
     fn isAssignTag(tag: ast.Node.Tag) bool {
         return switch (tag) {
-            .assign,
-            .add_assign, .sub_assign, .mul_assign, .div_assign, .mod_assign,
-            .exp_assign, .and_assign, .or_assign, .xor_assign, .shl_assign,
-            .shr_assign, .ushr_assign, .logical_and_assign, .logical_or_assign,
-            .nullish_assign => true,
+            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .mod_assign, .exp_assign, .and_assign, .or_assign, .xor_assign, .shl_assign, .shr_assign, .ushr_assign, .logical_and_assign, .logical_or_assign, .nullish_assign => true,
             else => false,
         };
     }
@@ -8540,10 +8736,10 @@ pub const Checker = struct {
         const ni = node.toInt();
         if (ni >= self.semantic.parent_indices.len) return false;
         const pidx = self.semantic.parent_indices[ni];
-        if (pidx == @intFromEnum(NodeIndex.none)) return false;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .assign) return false;
-        return @intFromEnum(self.ast_ref.nodeData(parent).lhs) == ni;
+        return @backingInt(self.ast_ref.nodeData(parent).lhs) == ni;
     }
 
     /// True when `node` is the LHS of ANY assignment operator (plain or
@@ -8554,10 +8750,10 @@ pub const Checker = struct {
         const ni = node.toInt();
         if (ni >= self.semantic.parent_indices.len) return false;
         const pidx = self.semantic.parent_indices[ni];
-        if (pidx == @intFromEnum(NodeIndex.none)) return false;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (!isAssignTag(self.ast_ref.nodeTag(parent))) return false;
-        return @intFromEnum(self.ast_ref.nodeData(parent).lhs) == ni;
+        return @backingInt(self.ast_ref.nodeData(parent).lhs) == ni;
     }
 
     /// The value type established by an evolving write.  For `=` it is the RHS
@@ -8618,16 +8814,16 @@ pub const Checker = struct {
             const ni = declarator.toInt();
             if (ni >= parents.len) return null;
             const p = parents[ni];
-            if (p == @intFromEnum(NodeIndex.none)) return null;
-            declarator = @enumFromInt(p);
+            if (p == @backingInt(NodeIndex.none)) return null;
+            declarator = @fromBackingInt(@intCast(p));
             if (self.ast_ref.nodeTag(declarator) != .declarator) return null;
         }
         {
             const di = declarator.toInt();
             if (di >= parents.len) return null;
             const dp = parents[di];
-            if (dp == @intFromEnum(NodeIndex.none)) return null;
-            if (self.ast_ref.nodeTag(@enumFromInt(dp)) != .const_decl) return null;
+            if (dp == @backingInt(NodeIndex.none)) return null;
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(dp))) != .const_decl) return null;
         }
         const init_node = self.ast_ref.nodeData(declarator).rhs;
         if (init_node == .none) return null;
@@ -8644,8 +8840,8 @@ pub const Checker = struct {
             const ni = node.toInt();
             if (ni >= self.semantic.parent_indices.len) return false;
             const p = self.semantic.parent_indices[ni];
-            if (p == @intFromEnum(NodeIndex.none)) return false;
-            node = @enumFromInt(p);
+            if (p == @backingInt(NodeIndex.none)) return false;
+            node = @fromBackingInt(@intCast(p));
             if (self.ast_ref.nodeTag(node) != .declarator) return false;
         }
         return self.ast_ref.nodeData(node).rhs != .none;
@@ -8796,17 +8992,17 @@ pub const Checker = struct {
         var ni = node.toInt();
         while (ni < parents.len) {
             const up = parents[ni];
-            if (up == @intFromEnum(NodeIndex.none)) break;
-            if (self.ast_ref.nodeTag(@as(NodeIndex, @enumFromInt(up))) != .grouping_expr) break;
+            if (up == @backingInt(NodeIndex.none)) break;
+            if (self.ast_ref.nodeTag(@as(NodeIndex, @fromBackingInt(@intCast(up)))) != .grouping_expr) break;
             ni = up;
         }
         if (ni >= parents.len) return false;
         const pidx = parents[ni];
-        if (pidx == @intFromEnum(NodeIndex.none)) return false;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         const md = self.ast_ref.nodeData(parent);
-        if (@intFromEnum(md.lhs) != ni) return false; // node is the object
+        if (@backingInt(md.lhs) != ni) return false; // node is the object
         if (ptag == .member_expr) {
             if (md.rhs == .none) return false;
             const method = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs));
@@ -8814,18 +9010,18 @@ pub const Checker = struct {
             const pi = parent.toInt();
             if (pi >= parents.len) return false;
             const gpi = parents[pi];
-            if (gpi == @intFromEnum(NodeIndex.none)) return false;
-            const gp: NodeIndex = @enumFromInt(gpi);
+            if (gpi == @backingInt(NodeIndex.none)) return false;
+            const gp: NodeIndex = @fromBackingInt(@intCast(gpi));
             return self.ast_ref.nodeTag(gp) == .call_expr and
-                @intFromEnum(self.ast_ref.nodeData(gp).lhs) == pi;
+                @backingInt(self.ast_ref.nodeData(gp).lhs) == pi;
         } else if (ptag == .computed_member_expr) {
             const pi = parent.toInt();
             if (pi >= parents.len) return false;
             const gpi = parents[pi];
-            if (gpi == @intFromEnum(NodeIndex.none)) return false;
-            const gp: NodeIndex = @enumFromInt(gpi);
+            if (gpi == @backingInt(NodeIndex.none)) return false;
+            const gp: NodeIndex = @fromBackingInt(@intCast(gpi));
             return self.ast_ref.nodeTag(gp) == .assign and
-                @intFromEnum(self.ast_ref.nodeData(gp).lhs) == pi;
+                @backingInt(self.ast_ref.nodeData(gp).lhs) == pi;
         }
         return false;
     }
@@ -8954,8 +9150,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (idx >= parents.len) return false;
         const pidx = parents[idx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return false;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(parent) != .catch_clause) return false;
         return self.ast_ref.nodeData(parent).lhs == node;
     }
@@ -8966,9 +9162,22 @@ pub const Checker = struct {
     fn typeofTargetIsScalar(self: *Checker, id: TypeId) bool {
         const t = self.store.get(id);
         return switch (t.kind) {
-            .any, .unknown, .never, .null_t, .undefined_t, .void_t,
-            .number, .string, .boolean, .bigint, .symbol, .error_t,
-            .string_literal, .number_literal, .bigint_literal, .boolean_literal,
+            .any,
+            .unknown,
+            .never,
+            .null_t,
+            .undefined_t,
+            .void_t,
+            .number,
+            .string,
+            .boolean,
+            .bigint,
+            .symbol,
+            .error_t,
+            .string_literal,
+            .number_literal,
+            .bigint_literal,
+            .boolean_literal,
             => true,
             // `const s = Symbol()` is modelled as the named ref `unique symbol`;
             // tsc prints that, never `typeof s`.
@@ -9108,8 +9317,8 @@ pub const Checker = struct {
         const bidx = binding.toInt();
         if (bidx >= parents.len) return tymod.ID_ANY;
         const pidx = parents[bidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return tymod.ID_ANY;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return tymod.ID_ANY;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const ptag = self.ast_ref.nodeTag(parent);
         // Parser bug workaround: in fn_expr nodes the parser's node_data_ptr
         // can go stale after array reallocation, silently failing to link the
@@ -9123,7 +9332,7 @@ pub const Checker = struct {
             const prop_idx = parent.toInt();
             var si = bidx + 1;
             while (si < prop_idx) : (si += 1) {
-                const sni: NodeIndex = @enumFromInt(si);
+                const sni: NodeIndex = @fromBackingInt(@intCast(si));
                 if (self.ast_ref.nodeTag(sni) == .ts_type_annotation) {
                     const ty_node = self.ast_ref.nodeData(sni).lhs;
                     self.type_pos_depth += 1;
@@ -9143,7 +9352,7 @@ pub const Checker = struct {
                         const member_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
                         const pdata = self.ast_ref.nodeData(parent);
                         if (pdata.lhs != .none) {
-                            const ged = self.ast_ref.extraData(ast.EnumData, @intFromEnum(pdata.lhs));
+                            const ged = self.ast_ref.extraData(ast.EnumData, @backingInt(pdata.lhs));
                             const enum_name = self.ast_ref.tokenText(ged.name);
                             if (self.buildEnumObjectType(enum_name)) |obj_type| {
                                 const ot = self.store.get(obj_type);
@@ -9184,7 +9393,7 @@ pub const Checker = struct {
                         const di = parent.toInt();
                         if (di < self.semantic.parent_indices.len) {
                             const vd = self.semantic.parent_indices[di];
-                            if (vd != @intFromEnum(NodeIndex.none)) {
+                            if (vd != @backingInt(NodeIndex.none)) {
                                 if (self.jsdoc_vars.get(vd)) |ts| {
                                     return self.parseJsdocType(ts);
                                 }
@@ -9243,8 +9452,8 @@ pub const Checker = struct {
                     const is_mutable = blk: {
                         if (decl_idx >= parents.len) break :blk false;
                         const gidx = parents[decl_idx];
-                        if (gidx == @intFromEnum(NodeIndex.none)) break :blk false;
-                        const gtag = self.ast_ref.nodeTag(@enumFromInt(gidx));
+                        if (gidx == @backingInt(NodeIndex.none)) break :blk false;
+                        const gtag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(gidx)));
                         break :blk gtag == .let_decl or gtag == .var_decl;
                     };
                     const is_as_const = blk: {
@@ -9341,9 +9550,9 @@ pub const Checker = struct {
                                     const lor_di = lor_decl.toInt();
                                     if (lor_di >= self.semantic.parent_indices.len) break :lor_walk;
                                     const lor_par_idx = self.semantic.parent_indices[lor_di];
-                                    const NONE_LOR: u32 = @intFromEnum(NodeIndex.none);
+                                    const NONE_LOR: u32 = @backingInt(NodeIndex.none);
                                     if (lor_par_idx == NONE_LOR) break :lor_walk;
-                                    const lor_par: NodeIndex = @enumFromInt(lor_par_idx);
+                                    const lor_par: NodeIndex = @fromBackingInt(@intCast(lor_par_idx));
                                     if (self.ast_ref.nodeTag(lor_par) != .declarator) break :lor_walk;
                                     const lor_dd = self.ast_ref.nodeData(lor_par);
                                     if (lor_dd.lhs != .none) {
@@ -9416,9 +9625,9 @@ pub const Checker = struct {
                             const src_di = src_decl.toInt();
                             if (src_di >= self.semantic.parent_indices.len) break :blk false;
                             const src_par_idx = self.semantic.parent_indices[src_di];
-                            const NONE: u32 = @intFromEnum(NodeIndex.none);
+                            const NONE: u32 = @backingInt(NodeIndex.none);
                             if (src_par_idx == NONE) break :blk false;
-                            const src_par: NodeIndex = @enumFromInt(src_par_idx);
+                            const src_par: NodeIndex = @fromBackingInt(@intCast(src_par_idx));
                             if (self.ast_ref.nodeTag(src_par) != .declarator) break :blk false;
                             const src_dd = self.ast_ref.nodeData(src_par);
                             // Also check annotation via declarator.lhs (mirrors declaredTypeAtBinding).
@@ -9572,8 +9781,7 @@ pub const Checker = struct {
                     // Function/arrow defaults (`cb = function(){}`, `cb = () => 1`):
                     // tsc uses the inferred function type as the parameter type.
                     switch (rhs_tag) {
-                        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                        .arrow_fn, .async_arrow_fn => return self.typeOf(data.rhs),
+                        .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn => return self.typeOf(data.rhs),
                         else => {},
                     }
                     // Composed default (e.g. `x = arr[0]`, `y = x + 1`): infer,
@@ -9605,7 +9813,7 @@ pub const Checker = struct {
                 const rest_orphan = blk: {
                     const ridx = parent.toInt();
                     if (ridx >= parents.len) break :blk false;
-                    break :blk parents[ridx] == @intFromEnum(NodeIndex.none);
+                    break :blk parents[ridx] == @backingInt(NodeIndex.none);
                 };
                 if (rest_orphan or self.isFunctionParamNode(parent)) {
                     // An IIFE contextually types its rest parameter as the TUPLE
@@ -9624,11 +9832,10 @@ pub const Checker = struct {
             // For overload signatures (no body), collect ALL call-visible
             // overloads so functionAssertionInfo can correctly detect
             // whether a non-asserting overload exists.
-            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-            .ts_declare_function => {
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {
                 const pdata = self.ast_ref.nodeData(parent);
                 if (pdata.lhs != .none) {
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(pdata.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(pdata.lhs));
                     // Check if the binding is actually a parameter of this function.
                     // If so, return ID_ANY for an unannotated parameter rather than the function's type.
                     if (fd.params <= fd.params_end and fd.params_end <= self.ast_ref.extra_data.len) {
@@ -9672,8 +9879,8 @@ pub const Checker = struct {
                         if (self.classMethodTypeAtDecl(parent, mname)) |merged| return merged;
                     }
                 }
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pdata.rhs));
-                const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pdata.rhs));
+                const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                 const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                 const mres2 = self.buildFunctionTypeG(md.params_start, md.params_end, md.return_type, md.body, is_async, is_generator, md.type_params, md.type_params_end);
                 return mres2;
@@ -9681,7 +9888,7 @@ pub const Checker = struct {
             .getter_def => {
                 const pdata = self.ast_ref.nodeData(parent);
                 if (pdata.lhs != binding) return tymod.ID_ANY;
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pdata.rhs));
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pdata.rhs));
                 const fn_ty = self.buildFunctionType(md.params_start, md.params_end, md.return_type, md.body, false, false);
                 const ft = self.store.get(fn_ty);
                 if (ft.kind == .function_t) {
@@ -9695,13 +9902,13 @@ pub const Checker = struct {
                 // return type; setter param shows its annotated type. If there is
                 // no paired getter the setter name falls back to the param type.
                 const pdata = self.ast_ref.nodeData(parent);
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pdata.rhs));
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pdata.rhs));
                 const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
                 const is_name = pdata.lhs == binding;
                 var is_param = false;
                 var param_ty: TypeId = tymod.ID_UNKNOWN;
                 if (md.params_start < md.params_end and md.params_end <= ext_len) {
-                    const param: NodeIndex = @enumFromInt(self.ast_ref.extra_data[md.params_start]);
+                    const param: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[md.params_start]));
                     is_param = param == binding or
                         (self.ast_ref.nodeTag(param) == .assignment_pattern and
                             self.ast_ref.nodeData(param).lhs == binding);
@@ -9728,7 +9935,7 @@ pub const Checker = struct {
             .property_def => {
                 const pdata = self.ast_ref.nodeData(parent);
                 if (pdata.lhs != binding) return tymod.ID_ANY;
-                const pd = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(pdata.rhs));
+                const pd = self.ast_ref.extraData(ast.PropertyData, @backingInt(pdata.rhs));
                 if (pd.type_annotation != .none and
                     self.ast_ref.nodeTag(pd.type_annotation) == .ts_type_annotation)
                 {
@@ -9769,7 +9976,7 @@ pub const Checker = struct {
                 if (name.len == 0) return tymod.ID_ANY;
                 const dd = self.ast_ref.nodeData(parent);
                 if (dd.lhs == .none) return self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
-                const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
                 if (ad.type_params >= ad.type_params_end) {
                     return self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
                 }
@@ -9777,7 +9984,7 @@ pub const Checker = struct {
                 var args_buf: [8]TypeId = undefined;
                 const count = @min(n_params, @as(u32, args_buf.len));
                 for (0..count) |i| {
-                    const tp_node: NodeIndex = @enumFromInt(self.ast_ref.extra_data[ad.type_params + @as(u32, @intCast(i))]);
+                    const tp_node: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + @as(u32, @intCast(i))]));
                     const tp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node));
                     args_buf[i] = self.store.typeParam(tp_name, TypeId.none) catch return tymod.ID_ANY;
                 }
@@ -9789,13 +9996,13 @@ pub const Checker = struct {
                 if (pdata.lhs != binding) return tymod.ID_ANY; // binding is the initializer
                 const member_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(binding));
                 // Grandparent must be ts_enum_decl.
-                const gidx = if (parent.toInt() < parents.len) parents[parent.toInt()] else @intFromEnum(NodeIndex.none);
-                if (gidx == @intFromEnum(NodeIndex.none)) return tymod.ID_ANY;
-                const grandparent: NodeIndex = @enumFromInt(gidx);
+                const gidx = if (parent.toInt() < parents.len) parents[parent.toInt()] else @backingInt(NodeIndex.none);
+                if (gidx == @backingInt(NodeIndex.none)) return tymod.ID_ANY;
+                const grandparent: NodeIndex = @fromBackingInt(@intCast(gidx));
                 if (self.ast_ref.nodeTag(grandparent) != .ts_enum_decl) return tymod.ID_ANY;
                 const gdata = self.ast_ref.nodeData(grandparent);
                 if (gdata.lhs == .none) return tymod.ID_ANY;
-                const ged = self.ast_ref.extraData(ast.EnumData, @intFromEnum(gdata.lhs));
+                const ged = self.ast_ref.extraData(ast.EnumData, @backingInt(gdata.lhs));
                 const enum_name = self.ast_ref.tokenText(ged.name);
                 if (self.buildEnumObjectType(enum_name)) |obj_type| {
                     const ot = self.store.get(obj_type);
@@ -9928,15 +10135,21 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const bidx = binding.toInt();
         if (bidx >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         // binding → arrow/fn-expr (the callback).
         var cur = parents[bidx];
         if (cur == NONE) return null;
         var fn_node: NodeIndex = .none;
         var depth: u32 = 0;
-        while (cur != NONE and depth < 8) : ({ cur = parents[cur]; depth += 1; }) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(cur))) {
-                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr => { fn_node = @enumFromInt(cur); break; },
+        while (cur != NONE and depth < 8) : ({
+            cur = parents[cur];
+            depth += 1;
+        }) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)))) {
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr => {
+                    fn_node = @fromBackingInt(@intCast(cur));
+                    break;
+                },
                 else => {},
             }
         }
@@ -9948,14 +10161,16 @@ pub const Checker = struct {
             .arrow_fn, .async_arrow_fn => {
                 const fd_d = self.ast_ref.nodeData(fn_node);
                 if (fd_d.lhs == .none) return null;
-                const adp = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(fd_d.lhs));
-                pstart = adp.params_start; pend = adp.params_end;
+                const adp = self.ast_ref.extraData(ast.ArrowData, @backingInt(fd_d.lhs));
+                pstart = adp.params_start;
+                pend = adp.params_end;
             },
             else => {
                 const fd_d = self.ast_ref.nodeData(fn_node);
                 if (fd_d.lhs == .none) return null;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fd_d.lhs));
-                pstart = fd.params; pend = fd.params_end;
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fd_d.lhs));
+                pstart = fd.params;
+                pend = fd.params_end;
             },
         }
         if (pend <= pstart or pend > self.ast_ref.extra_data.len) return null;
@@ -9963,11 +10178,11 @@ pub const Checker = struct {
         // Accept `binding` whether it was passed as the raw first-param node
         // (from buildSignatureRaw) or the inner identifier (from the binding
         // resolver) — peel default / parameter-property / rest on both sides.
-        if (self.peelParamWrappers(@enumFromInt(params[0])) != self.peelParamWrappers(binding)) return null;
+        if (self.peelParamWrappers(@fromBackingInt(@intCast(params[0]))) != self.peelParamWrappers(binding)) return null;
         // The callback must be an argument of a `<recv>.catch(…)` / `<recv>.then(…)` call.
         const fn_parent = parents[fn_node.toInt()];
         if (fn_parent == NONE) return null;
-        const call_node: NodeIndex = @enumFromInt(fn_parent);
+        const call_node: NodeIndex = @fromBackingInt(@intCast(fn_parent));
         if (self.ast_ref.nodeTag(call_node) != .call_expr) return null;
         const cd = self.ast_ref.nodeData(call_node);
         var callee = cd.lhs;
@@ -9977,11 +10192,9 @@ pub const Checker = struct {
         const md = self.ast_ref.nodeData(callee);
         if (md.rhs == .none) return null;
         const method = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs));
-        const reject_slot: usize = if (std.mem.eql(u8, method, "catch")) 0
-            else if (std.mem.eql(u8, method, "then")) 1
-            else return null;
+        const reject_slot: usize = if (std.mem.eql(u8, method, "catch")) 0 else if (std.mem.eql(u8, method, "then")) 1 else return null;
         if (cd.rhs == .none) return null;
-        const sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(cd.rhs));
+        const sr = self.ast_ref.extraData(ast.SubRange, @backingInt(cd.rhs));
         if (sr.start >= sr.end or sr.end > self.ast_ref.extra_data.len) return null;
         const args = self.ast_ref.extra_data[sr.start..sr.end];
         if (reject_slot >= args.len) return null;
@@ -9996,20 +10209,15 @@ pub const Checker = struct {
     /// For-in bindings have no initializer and should be typed as `string` (property keys).
     fn isForInLoopBinding(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var cur: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var depth: u32 = 0;
         while (cur != NONE and depth < 8) : (depth += 1) {
-            const p: NodeIndex = @enumFromInt(cur);
+            const p: NodeIndex = @fromBackingInt(@intCast(cur));
             switch (self.ast_ref.nodeTag(p)) {
                 .for_in_stmt => return true,
                 // Stop at other statement types that cannot contain a for_in_stmt binding.
-                .for_of_stmt, .for_await_of_stmt, .for_stmt,
-                .while_stmt, .do_while_stmt,
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .arrow_fn, .async_arrow_fn,
-                .block_stmt => return false,
+                .for_of_stmt, .for_await_of_stmt, .for_stmt, .while_stmt, .do_while_stmt, .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .block_stmt => return false,
                 else => {},
             }
             cur = if (p.toInt() < parents.len) parents[p.toInt()] else NONE;
@@ -10024,13 +10232,26 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return false;
         const pidx = parents[nidx];
-        if (pidx == @intFromEnum(NodeIndex.none)) return false;
-        return switch (self.ast_ref.nodeTag(@enumFromInt(pidx))) {
-            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-            .arrow_fn, .async_arrow_fn, .ts_declare_function,
-            .method_def, .computed_method_def, .constructor_def,
-            .getter_def, .setter_def, .computed_getter_def, .computed_setter_def,
+        if (pidx == @backingInt(NodeIndex.none)) return false;
+        return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)))) {
+            .fn_decl,
+            .async_fn_decl,
+            .generator_fn_decl,
+            .async_generator_fn_decl,
+            .fn_expr,
+            .async_fn_expr,
+            .generator_fn_expr,
+            .async_generator_fn_expr,
+            .arrow_fn,
+            .async_arrow_fn,
+            .ts_declare_function,
+            .method_def,
+            .computed_method_def,
+            .constructor_def,
+            .getter_def,
+            .setter_def,
+            .computed_getter_def,
+            .computed_setter_def,
             => true,
             else => false,
         };
@@ -10041,17 +10262,17 @@ pub const Checker = struct {
     /// `for (const x of arr)` → arr's element type, `of "str"` → string.
     fn forOfBindingElementType(self: *Checker, node: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var child = node;
         var cur: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var depth: u32 = 0;
         while (cur != NONE and depth < 8) : (depth += 1) {
-            const p: NodeIndex = @enumFromInt(cur);
+            const p: NodeIndex = @fromBackingInt(@intCast(cur));
             switch (self.ast_ref.nodeTag(p)) {
                 .for_of_stmt, .for_await_of_stmt => {
                     const data = self.ast_ref.nodeData(p);
                     if (data.lhs == .none) return null;
-                    const fd = self.ast_ref.extraData(ast.ForInOfData, @intFromEnum(data.lhs));
+                    const fd = self.ast_ref.extraData(ast.ForInOfData, @backingInt(data.lhs));
                     if (fd.binding != child) return null; // reached via expr/body subtree
                     // `for (const v of [])` — tsc types v as any, not undefined.
                     if (self.ast_ref.nodeTag(fd.expr) == .array_literal) {
@@ -10067,12 +10288,7 @@ pub const Checker = struct {
                 },
                 // Destructured for-of bindings (`for (const [a, b] of …)`) need
                 // per-slot types, not the whole element type — bail.
-                .array_pattern, .object_pattern, .rest_element,
-                .for_in_stmt, .for_stmt, .while_stmt, .do_while_stmt,
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .arrow_fn, .async_arrow_fn,
-                .block_stmt => return null,
+                .array_pattern, .object_pattern, .rest_element, .for_in_stmt, .for_stmt, .while_stmt, .do_while_stmt, .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .block_stmt => return null,
                 else => {},
             }
             child = p;
@@ -10199,11 +10415,9 @@ pub const Checker = struct {
         var best_start: usize = std.math.maxInt(usize);
         var n: u32 = 1;
         while (n < total) : (n += 1) {
-            const ni: NodeIndex = @enumFromInt(n);
+            const ni: NodeIndex = @fromBackingInt(@intCast(n));
             switch (self.ast_ref.nodeTag(ni)) {
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .var_decl, .let_decl, .const_decl, .class_decl,
-                .ts_declare_function, .expression_stmt => {},
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .var_decl, .let_decl, .const_decl, .class_decl, .ts_declare_function, .expression_stmt => {},
                 else => continue,
             }
             const span = self.ast_ref.nodeSpan(ni);
@@ -10225,7 +10439,7 @@ pub const Checker = struct {
         var best_span: usize = 0;
         var n: u32 = 1;
         while (n < total) : (n += 1) {
-            const ni: NodeIndex = @enumFromInt(n);
+            const ni: NodeIndex = @fromBackingInt(@intCast(n));
             const span = self.ast_ref.nodeSpan(ni);
             if (span.end <= span.start or span.start < pos) continue;
             const sp = span.end - span.start;
@@ -10287,14 +10501,13 @@ pub const Checker = struct {
     /// unwraps to the inner function expression.
     fn jsdocFunctionOf(self: *Checker, decl: NodeIndex) ?NodeIndex {
         switch (self.ast_ref.nodeTag(decl)) {
-            .fn_decl, .async_fn_decl, .generator_fn_decl,
-            .async_generator_fn_decl, .ts_declare_function => return decl,
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => return decl,
             .var_decl, .let_decl, .const_decl => {
                 // First declarator's initializer, if a function/arrow.
                 const d = self.ast_ref.nodeData(decl);
                 const slice = self.directRange(d.lhs, d.rhs) orelse return null;
                 if (slice.len == 0) return null;
-                const declr: NodeIndex = @enumFromInt(slice[0]);
+                const declr: NodeIndex = @fromBackingInt(@intCast(slice[0]));
                 if (self.ast_ref.nodeTag(declr) != .declarator) return null;
                 const init_node = self.ast_ref.nodeData(declr).rhs;
                 return self.jsdocFunctionOfExpr(init_node);
@@ -10307,8 +10520,7 @@ pub const Checker = struct {
     fn jsdocFunctionOfExpr(self: *Checker, expr: NodeIndex) ?NodeIndex {
         if (expr == .none) return null;
         return switch (self.ast_ref.nodeTag(expr)) {
-            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-            .arrow_fn, .async_arrow_fn => expr,
+            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn => expr,
             // `foo.x = function(){}` — peel the assignment.
             .assign => self.jsdocFunctionOfExpr(self.ast_ref.nodeData(expr).rhs),
             else => null,
@@ -10326,8 +10538,7 @@ pub const Checker = struct {
         var depth: usize = 0;
         var k: usize = 0;
         while (k < s.len) : (k += 1) {
-            if (s[k] == '{') depth += 1
-            else if (s[k] == '}') {
+            if (s[k] == '{') depth += 1 else if (s[k] == '}') {
                 depth -= 1;
                 if (depth == 0) return std.mem.trim(u8, s[1..k], " \t");
             }
@@ -10345,10 +10556,12 @@ pub const Checker = struct {
             var depth: usize = 0;
             var k: usize = 0;
             while (k < s.len) : (k += 1) {
-                if (s[k] == '{') depth += 1
-                else if (s[k] == '}') {
+                if (s[k] == '{') depth += 1 else if (s[k] == '}') {
                     depth -= 1;
-                    if (depth == 0) { s = s[k + 1 ..]; break; }
+                    if (depth == 0) {
+                        s = s[k + 1 ..];
+                        break;
+                    }
                 }
             }
         }
@@ -10505,8 +10718,7 @@ pub const Checker = struct {
         while (k <= body.len) : (k += 1) {
             const at_end = k == body.len;
             const c = if (at_end) ',' else body[k];
-            if (!at_end and (c == '{' or c == '<' or c == '(' or c == '[')) depth += 1
-            else if (!at_end and (c == '}' or c == '>' or c == ')' or c == ']')) {
+            if (!at_end and (c == '{' or c == '<' or c == '(' or c == '[')) depth += 1 else if (!at_end and (c == '}' or c == '>' or c == ')' or c == ']')) {
                 if (depth > 0) depth -= 1;
             } else if (c == ',' and depth == 0) {
                 const field = std.mem.trim(u8, body[start..k], " \t\r\n");
@@ -10550,8 +10762,7 @@ pub const Checker = struct {
         var found = false;
         while (k < s.len) : (k += 1) {
             const c = s[k];
-            if (c == '{' or c == '<' or c == '(' or c == '[') depth += 1
-            else if (c == '}' or c == '>' or c == ')' or c == ']') {
+            if (c == '{' or c == '<' or c == '(' or c == '[') depth += 1 else if (c == '}' or c == '>' or c == ')' or c == ']') {
                 if (depth > 0) depth -= 1;
             } else if (c == '|' and depth == 0) {
                 found = true;
@@ -10590,15 +10801,13 @@ pub const Checker = struct {
         if (self.jsdoc_returns.count() == 0) return null;
         // The body's parent chain reaches the enclosing function node.
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (body.toInt() < parents.len) parents[body.toInt()] else NONE;
         var depth: u8 = 0;
         while (p != NONE and depth < 8) : (depth += 1) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .arrow_fn, .async_arrow_fn, .ts_declare_function => {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .ts_declare_function => {
                     if (self.jsdoc_returns.get(pn.toInt())) |ts| return self.parseJsdocType(ts);
                     return null;
                 },
@@ -10631,7 +10840,7 @@ pub const Checker = struct {
         if (!self.jsdoc_built) self.buildJsdoc();
         if (self.jsdoc_params.count() == 0) return null;
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const PathStep = union(enum) { key: []const u8, index: usize };
         var path: [16]PathStep = undefined;
         var npath: usize = 0;
@@ -10642,7 +10851,7 @@ pub const Checker = struct {
             if (nidx >= parents.len) return null;
             const pidx = parents[nidx];
             if (pidx == NONE) return null;
-            const parent: NodeIndex = @enumFromInt(pidx);
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
             switch (self.ast_ref.nodeTag(parent)) {
                 .property => {
                     const pd = self.ast_ref.nodeData(parent);
@@ -10672,7 +10881,10 @@ pub const Checker = struct {
                     var idx: usize = 0;
                     var found = false;
                     for (slice) |raw| {
-                        if (@as(NodeIndex, @enumFromInt(raw)) == node) { found = true; break; }
+                        if (@as(NodeIndex, @fromBackingInt(@intCast(raw))) == node) {
+                            found = true;
+                            break;
+                        }
                         idx += 1;
                     }
                     if (!found) return null;
@@ -10713,22 +10925,21 @@ pub const Checker = struct {
         var ps: u32 = 0;
         var pe: u32 = 0;
         switch (self.ast_ref.nodeTag(fn_node)) {
-            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-            .ts_declare_function => {
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {
                 if (data.lhs == .none) return null;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                 ps = fd.params;
                 pe = fd.params_end;
             },
             .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                 if (data.lhs == .none) return null;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                 ps = fd.params;
                 pe = fd.params_end;
             },
             .arrow_fn, .async_arrow_fn => {
                 if (data.lhs == .none) return null;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                 ps = fd.params;
                 pe = fd.params_end;
             },
@@ -10737,7 +10948,7 @@ pub const Checker = struct {
         if (ps > pe or pe > ext_len) return null;
         var ord: usize = 0;
         for (self.ast_ref.extra_data[ps..pe]) |raw| {
-            if (@as(NodeIndex, @enumFromInt(raw)) == param_node) return ord;
+            if (@as(NodeIndex, @fromBackingInt(@intCast(raw))) == param_node) return ord;
             ord += 1;
         }
         return null;
@@ -10752,12 +10963,12 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .ts_type_annotation) continue;
             if (i >= parents.len) continue;
             const pidx = parents[i];
-            if (pidx == @intFromEnum(NodeIndex.none)) continue;
-            const ptag = self.ast_ref.nodeTag(@enumFromInt(pidx));
+            if (pidx == @backingInt(NodeIndex.none)) continue;
+            const ptag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)));
             if (ptag == .object_pattern or ptag == .array_pattern) {
                 self.pattern_annotations.put(self.gpa, pidx, ni) catch {};
             }
@@ -10770,7 +10981,7 @@ pub const Checker = struct {
     /// binding isn't a parameter destructuring or its type can't be resolved.
     fn destructuredParamBindingType(self: *Checker, binding: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const PathStep = union(enum) { key: []const u8, index: usize, rest_obj, rest_arr };
         var path: [16]PathStep = undefined;
         var npath: usize = 0;
@@ -10781,7 +10992,7 @@ pub const Checker = struct {
             if (nidx >= parents.len) return null;
             const pidx = parents[nidx];
             if (pidx == NONE) return null;
-            const parent: NodeIndex = @enumFromInt(pidx);
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
             switch (self.ast_ref.nodeTag(parent)) {
                 .property => {
                     const pd = self.ast_ref.nodeData(parent);
@@ -10818,8 +11029,11 @@ pub const Checker = struct {
                     var idx: usize = 0;
                     var found = false;
                     for (slice) |raw| {
-                        const el: NodeIndex = @enumFromInt(raw);
-                        if (el == node) { found = true; break; }
+                        const el: NodeIndex = @fromBackingInt(@intCast(raw));
+                        if (el == node) {
+                            found = true;
+                            break;
+                        }
                         idx += 1;
                     }
                     if (!found) return null;
@@ -10893,8 +11107,8 @@ pub const Checker = struct {
         while (guard < 16) : (guard += 1) {
             if (cur >= parents.len) return false;
             const p_idx = parents[cur];
-            if (p_idx == @intFromEnum(NodeIndex.none)) return false;
-            const p: NodeIndex = @enumFromInt(p_idx);
+            if (p_idx == @backingInt(NodeIndex.none)) return false;
+            const p: NodeIndex = @fromBackingInt(@intCast(p_idx));
             switch (self.ast_ref.nodeTag(p)) {
                 .declarator => {
                     const data = self.ast_ref.nodeData(p);
@@ -10902,8 +11116,7 @@ pub const Checker = struct {
                     const t = self.store.get(self.typeOf(data.rhs));
                     return t.kind == .any or t.kind == .unknown or t.kind == .error_t;
                 },
-                .array_pattern, .object_pattern, .assignment_pattern,
-                .property, .shorthand_property => {},
+                .array_pattern, .object_pattern, .assignment_pattern, .property, .shorthand_property => {},
                 else => return false,
             }
             pattern_node = p;
@@ -10916,7 +11129,7 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const bidx = binding.toInt();
         if (bidx >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
 
         // Walk up the parent chain looking for a declarator or assignment_pattern
         // that has an RHS. Track the pattern node we came from to match against the LHS.
@@ -10925,11 +11138,15 @@ pub const Checker = struct {
 
         var pattern_node = binding;
         var depth: u32 = 0;
-        while (cur != NONE and depth < 32) : ({ pattern_node = @enumFromInt(cur); cur = parents[cur]; depth += 1; }) {
-            const tag = self.ast_ref.nodeTag(@enumFromInt(cur));
+        while (cur != NONE and depth < 32) : ({
+            pattern_node = @fromBackingInt(@intCast(cur));
+            cur = parents[cur];
+            depth += 1;
+        }) {
+            const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)));
             switch (tag) {
                 .declarator => {
-                    const data = self.ast_ref.nodeData(@enumFromInt(cur));
+                    const data = self.ast_ref.nodeData(@fromBackingInt(@intCast(cur)));
                     // If the pattern we came from is the LHS of this declarator
                     // and there's an RHS, infer the binding's type from the RHS.
                     if (data.lhs == pattern_node and data.rhs != .none) {
@@ -10946,13 +11163,13 @@ pub const Checker = struct {
                             if (pat_idx < rhs_idx and rhs_idx <= self.ast_ref.nodes.len) {
                                 var si: u32 = pat_idx + 1;
                                 while (si < rhs_idx) : (si += 1) {
-                                    if (self.ast_ref.nodeTag(@enumFromInt(si)) == .ts_type_annotation) {
+                                    if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(si))) == .ts_type_annotation) {
                                         const si_pidx = if (si < self.semantic.parent_indices.len)
                                             self.semantic.parent_indices[si]
                                         else
-                                            @intFromEnum(NodeIndex.none);
-                                        if (si_pidx == @intFromEnum(NodeIndex.none)) {
-                                            found_ann = @enumFromInt(si);
+                                            @backingInt(NodeIndex.none);
+                                        if (si_pidx == @backingInt(NodeIndex.none)) {
+                                            found_ann = @fromBackingInt(@intCast(si));
                                         }
                                         break;
                                     }
@@ -10965,7 +11182,7 @@ pub const Checker = struct {
                                 const ann_ty = self.resolveTypeNode(ann_ty_node);
                                 const ptag_local = self.ast_ref.nodeTag(pattern_node);
                                 if (ptag_local == .array_pattern) {
-                                    if (self.findBindingIndexInPattern(binding, @enumFromInt(cur))) |idx| {
+                                    if (self.findBindingIndexInPattern(binding, @fromBackingInt(@intCast(cur)))) |idx| {
                                         if (self.tupleOrArrayElement(ann_ty, idx)) |elem_ty| {
                                             return elem_ty;
                                         }
@@ -10985,7 +11202,7 @@ pub const Checker = struct {
 
                         // Array destructuring: `const [x, y] = tuple_or_array`
                         if (rhs_t.kind == .tuple_t or rhs_t.kind == .array_t or rhs_t.kind == .readonly_array_t) {
-                            if (self.findBindingIndexInPattern(binding, @enumFromInt(cur))) |idx| {
+                            if (self.findBindingIndexInPattern(binding, @fromBackingInt(@intCast(cur)))) |idx| {
                                 var elem_ty: TypeId = tymod.ID_ANY;
                                 if (rhs_t.kind == .tuple_t) {
                                     const elems = self.store.idsOf(rhs_t.list_data);
@@ -11035,10 +11252,10 @@ pub const Checker = struct {
                 },
                 .assignment_pattern => {
                     // Function parameter with default: `[x] = default`.
-                    const data = self.ast_ref.nodeData(@enumFromInt(cur));
+                    const data = self.ast_ref.nodeData(@fromBackingInt(@intCast(cur)));
                     if (data.lhs == pattern_node and data.rhs != .none) {
                         // See `destructuringSourceIsAny`'s doc comment.
-                        if (self.destructuringSourceIsAny(@enumFromInt(cur))) return tymod.ID_ANY;
+                        if (self.destructuringSourceIsAny(@fromBackingInt(@intCast(cur)))) return tymod.ID_ANY;
                         // Return the type of the default value.
                         return self.typeOf(data.rhs);
                     }
@@ -11081,7 +11298,7 @@ pub const Checker = struct {
                 const d = self.ast_ref.nodeData(pattern);
                 const slice = self.directRange(d.lhs, d.rhs) orelse return null;
                 for (slice, 0..) |raw, i| {
-                    const elem: NodeIndex = @enumFromInt(raw);
+                    const elem: NodeIndex = @fromBackingInt(@intCast(raw));
                     if (elem == .none) continue; // elision hole
                     if (elem == binding) return index_start + i;
                     // Unwrap assignment_pattern (default values): `[x = 0]`
@@ -11105,7 +11322,7 @@ pub const Checker = struct {
         const d = self.ast_ref.nodeData(pattern);
         const slice = self.directRange(d.lhs, d.rhs) orelse return null;
         for (slice) |raw| {
-            const prop: NodeIndex = @enumFromInt(raw);
+            const prop: NodeIndex = @fromBackingInt(@intCast(raw));
             if (prop == .none) continue;
             const ptag = self.ast_ref.nodeTag(prop);
             switch (ptag) {
@@ -11151,7 +11368,7 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const bidx = binding.toInt();
         if (bidx >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         // Walk up: identifier → arrow_fn/fn_expr (the callback).
         var cur = parents[bidx];
         if (cur == NONE) return null;
@@ -11159,13 +11376,22 @@ pub const Checker = struct {
         var fn_node: NodeIndex = .none;
         var first_param_idx: u32 = 0;
         var depth: u32 = 0;
-        while (cur != NONE and depth < 8) : ({ cur = parents[cur]; depth += 1; }) {
-            const t = self.ast_ref.nodeTag(@enumFromInt(cur));
+        while (cur != NONE and depth < 8) : ({
+            cur = parents[cur];
+            depth += 1;
+        }) {
+            const t = self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)));
             switch (t) {
-                .arrow_fn, .async_arrow_fn,
-                .fn_expr, .async_fn_expr,
-                .generator_fn_expr, .async_generator_fn_expr,
-                => { fn_node = @enumFromInt(cur); break; },
+                .arrow_fn,
+                .async_arrow_fn,
+                .fn_expr,
+                .async_fn_expr,
+                .generator_fn_expr,
+                .async_generator_fn_expr,
+                => {
+                    fn_node = @fromBackingInt(@intCast(cur));
+                    break;
+                },
                 else => {},
             }
         }
@@ -11180,14 +11406,16 @@ pub const Checker = struct {
             .arrow_fn, .async_arrow_fn => {
                 const fd_d = self.ast_ref.nodeData(fn_node);
                 if (fd_d.lhs == .none) return null;
-                const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(fd_d.lhs));
-                pstart = ad.params_start; pend = ad.params_end;
+                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(fd_d.lhs));
+                pstart = ad.params_start;
+                pend = ad.params_end;
             },
             else => {
                 const fd_d = self.ast_ref.nodeData(fn_node);
                 if (fd_d.lhs == .none) return null;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fd_d.lhs));
-                pstart = fd.params; pend = fd.params_end;
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fd_d.lhs));
+                pstart = fd.params;
+                pend = fd.params_end;
             },
         }
         if (pend <= pstart or pend > self.ast_ref.extra_data.len) return null;
@@ -11196,7 +11424,7 @@ pub const Checker = struct {
         // param.  Walk the first param's children — direct identifier
         // wins, or peel patterns.
         first_param_idx = params[0];
-        var p_node: NodeIndex = @enumFromInt(first_param_idx);
+        var p_node: NodeIndex = @fromBackingInt(@intCast(first_param_idx));
         if (self.ast_ref.nodeTag(p_node) == .ts_parameter_property) p_node = self.ast_ref.nodeData(p_node).lhs;
         if (self.ast_ref.nodeTag(p_node) == .assignment_pattern) p_node = self.ast_ref.nodeData(p_node).lhs;
         if (self.ast_ref.nodeTag(p_node) == .rest_element) p_node = self.ast_ref.nodeData(p_node).lhs;
@@ -11206,7 +11434,7 @@ pub const Checker = struct {
         // predicate method.
         const fn_parent = parents[fn_node.toInt()];
         if (fn_parent == NONE) return null;
-        const call_node: NodeIndex = @enumFromInt(fn_parent);
+        const call_node: NodeIndex = @fromBackingInt(@intCast(fn_parent));
         if (self.ast_ref.nodeTag(call_node) != .call_expr) return null;
         const cd = self.ast_ref.nodeData(call_node);
         // Callee must be `<arrLike>.<predicate>`.
@@ -11220,7 +11448,7 @@ pub const Checker = struct {
         if (!isArrayPredicateMethodName(method)) return null;
         // First argument of the call must be the fn we found.
         if (cd.rhs == .none) return null;
-        const sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(cd.rhs));
+        const sr = self.ast_ref.extraData(ast.SubRange, @backingInt(cd.rhs));
         if (sr.start >= sr.end or sr.end > self.ast_ref.extra_data.len) return null;
         const arg0_idx = self.ast_ref.extra_data[sr.start];
         if (arg0_idx != fn_node.toInt()) return null;
@@ -11237,12 +11465,12 @@ pub const Checker = struct {
     /// that call and the argument slot. Null when it's the callee or not in a call.
     fn enclosingCallArg(self: *Checker, node: NodeIndex) ?struct { call: NodeIndex, slot: u32 } {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var child = node;
         var cur = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var guard: u8 = 0;
         while (cur != NONE and guard < 6) : (guard += 1) {
-            const p: NodeIndex = @enumFromInt(cur);
+            const p: NodeIndex = @fromBackingInt(@intCast(cur));
             switch (self.ast_ref.nodeTag(p)) {
                 .call_expr, .optional_call_expr, .new_expr => {
                     for (self.callArguments(p), 0..) |raw, i| {
@@ -11267,7 +11495,7 @@ pub const Checker = struct {
         const callee = self.ast_ref.nodeData(call).lhs;
         if (callee == .none) return null;
         const fn_decl = self.findCalleeFnDecl(callee) orelse return null;
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(self.ast_ref.nodeData(fn_decl).lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(fn_decl).lhs));
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (fd.type_params >= fd.type_params_end or fd.type_params_end > ext_len) return null;
         if (fd.params_end > ext_len or fd.return_type == .none) return null;
@@ -11276,7 +11504,7 @@ pub const Checker = struct {
         var tp: usize = 0;
         for (self.ast_ref.extra_data[fd.type_params..fd.type_params_end]) |raw| {
             if (tp >= names.len) break;
-            const tpn: NodeIndex = @enumFromInt(raw);
+            const tpn: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tpn) != .ts_type_parameter) continue;
             names[tp] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tpn));
             bindings[tp] = TypeId.none;
@@ -11306,7 +11534,7 @@ pub const Checker = struct {
         }
         const params = self.ast_ref.extra_data[fd.params..fd.params_end];
         if (param_slot >= params.len) return null;
-        const param: NodeIndex = @enumFromInt(params[param_slot]);
+        const param: NodeIndex = @fromBackingInt(@intCast(params[param_slot]));
         const param_node = self.paramAnnotationNode(param) orelse return null;
         const resolved = self.resolveTypeNodeWithSubst(param_node, names[0..tp], bindings[0..tp]);
         if (sub_n == 0) return resolved;
@@ -11351,11 +11579,11 @@ pub const Checker = struct {
         if (fd_d.lhs == .none) return false;
         switch (fn_tag) {
             .arrow_fn, .async_arrow_fn => {
-                const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(fd_d.lhs));
+                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(fd_d.lhs));
                 return node != ad.body;
             },
             else => {
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fd_d.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fd_d.lhs));
                 return node != fd.name;
             },
         }
@@ -11365,18 +11593,26 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const bidx = binding.toInt();
         if (bidx >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         // Walk up: binding → arrow_fn / fn_expr.
         var cur = parents[bidx];
         if (cur == NONE) return null;
         var fn_node: NodeIndex = .none;
         var depth: u32 = 0;
-        while (cur != NONE and depth < 8) : ({ cur = parents[cur]; depth += 1; }) {
-            const t = self.ast_ref.nodeTag(@enumFromInt(cur));
+        while (cur != NONE and depth < 8) : ({
+            cur = parents[cur];
+            depth += 1;
+        }) {
+            const t = self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)));
             switch (t) {
-                .arrow_fn, .async_arrow_fn,
-                .fn_expr, .async_fn_expr,
-                => { fn_node = @enumFromInt(cur); break; },
+                .arrow_fn,
+                .async_arrow_fn,
+                .fn_expr,
+                .async_fn_expr,
+                => {
+                    fn_node = @fromBackingInt(@intCast(cur));
+                    break;
+                },
                 else => {},
             }
         }
@@ -11389,41 +11625,49 @@ pub const Checker = struct {
             .arrow_fn, .async_arrow_fn => {
                 const fd_d = self.ast_ref.nodeData(fn_node);
                 if (fd_d.lhs == .none) return null;
-                const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(fd_d.lhs));
-                pstart = ad.params_start; pend = ad.params_end;
+                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(fd_d.lhs));
+                pstart = ad.params_start;
+                pend = ad.params_end;
             },
             else => {
                 const fd_d = self.ast_ref.nodeData(fn_node);
                 if (fd_d.lhs == .none) return null;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fd_d.lhs));
-                pstart = fd.params; pend = fd.params_end;
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fd_d.lhs));
+                pstart = fd.params;
+                pend = fd.params_end;
             },
         }
         if (pend <= pstart or pend > self.ast_ref.extra_data.len) return null;
         const params = self.ast_ref.extra_data[pstart..pend];
         var param_slot: i32 = -1;
         for (params, 0..) |raw, idx| {
-            var p_node: NodeIndex = @enumFromInt(raw);
+            var p_node: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(p_node) == .ts_parameter_property) p_node = self.ast_ref.nodeData(p_node).lhs;
             if (self.ast_ref.nodeTag(p_node) == .assignment_pattern) p_node = self.ast_ref.nodeData(p_node).lhs;
             if (self.ast_ref.nodeTag(p_node) == .rest_element) p_node = self.ast_ref.nodeData(p_node).lhs;
-            if (p_node == binding) { param_slot = @intCast(idx); break; }
+            if (p_node == binding) {
+                param_slot = @intCast(idx);
+                break;
+            }
         }
         if (param_slot < 0) return null;
         // The fn must be an argument to a call.
         const fn_parent_raw = parents[fn_node.toInt()];
         if (fn_parent_raw == NONE) return null;
-        const call_node: NodeIndex = @enumFromInt(fn_parent_raw);
+        const call_node: NodeIndex = @fromBackingInt(@intCast(fn_parent_raw));
         if (self.ast_ref.nodeTag(call_node) != .call_expr) return null;
         const cd = self.ast_ref.nodeData(call_node);
         if (cd.rhs == .none) return null;
-        const sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(cd.rhs));
+        const sr = self.ast_ref.extraData(ast.SubRange, @backingInt(cd.rhs));
         if (sr.start >= sr.end or sr.end > self.ast_ref.extra_data.len) return null;
         // Find which arg slot our fn is.
         const args = self.ast_ref.extra_data[sr.start..sr.end];
         var arg_slot: i32 = -1;
         for (args, 0..) |raw, idx| {
-            if (raw == fn_node.toInt()) { arg_slot = @intCast(idx); break; }
+            if (raw == fn_node.toInt()) {
+                arg_slot = @intCast(idx);
+                break;
+            }
         }
         if (arg_slot < 0) return null;
         // Peel ts_instantiation_expr from callee (`foo<T>(cb)` pattern) and
@@ -11434,7 +11678,7 @@ pub const Checker = struct {
             const inst_d = self.ast_ref.nodeData(actual_callee);
             actual_callee = inst_d.lhs;
             if (inst_d.rhs != .none) {
-                const ta_sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(inst_d.rhs));
+                const ta_sr = self.ast_ref.extraData(ast.SubRange, @backingInt(inst_d.rhs));
                 if (ta_sr.start < ta_sr.end and ta_sr.end <= self.ast_ref.extra_data.len)
                     explicit_type_arg_nodes = self.ast_ref.extra_data[ta_sr.start..ta_sr.end];
             }
@@ -11464,7 +11708,7 @@ pub const Checker = struct {
         if (explicit_type_arg_nodes.len > 0 and self.store.get(result).kind == .type_ref) {
             if (self.findCalleeFnDecl(actual_callee)) |fn_decl| {
                 const fd_lhs = self.ast_ref.nodeData(fn_decl).lhs;
-                const fn_fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fd_lhs));
+                const fn_fd = self.ast_ref.extraData(ast.FnData, @backingInt(fd_lhs));
                 if (fn_fd.type_params < fn_fd.type_params_end and
                     fn_fd.type_params_end <= self.ast_ref.extra_data.len)
                 {
@@ -11474,10 +11718,10 @@ pub const Checker = struct {
                     var count: usize = 0;
                     for (tp_nodes, 0..) |raw, ti| {
                         if (count >= 4 or ti >= explicit_type_arg_nodes.len) break;
-                        const tp: NodeIndex = @enumFromInt(raw);
+                        const tp: NodeIndex = @fromBackingInt(@intCast(raw));
                         if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
                         names_buf[count] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
-                        const ta_node: NodeIndex = @enumFromInt(explicit_type_arg_nodes[ti]);
+                        const ta_node: NodeIndex = @fromBackingInt(@intCast(explicit_type_arg_nodes[ti]));
                         vals_buf[count] = self.resolveTypeNode(ta_node);
                         count += 1;
                     }
@@ -11622,7 +11866,7 @@ pub const Checker = struct {
             const cb_ret = self.store.get(cb_sig.return_type);
             if (cb_ret.kind != .type_param) continue;
             const tp_name = cb_ret.name;
-            const arg_ty = self.typeOf(@enumFromInt(args[i]));
+            const arg_ty = self.typeOf(@fromBackingInt(@intCast(args[i])));
             const at = self.store.get(arg_ty);
             if (at.kind != .function_t) continue;
             const arg_sigs = self.store.signaturesOf(at.signatures);
@@ -11772,8 +12016,13 @@ pub const Checker = struct {
         const resolved = self.resolveTypeNode(constraint);
         const rt = self.store.get(resolved);
         return switch (rt.kind) {
-            .string_literal, .number_literal, .bigint_literal,
-            .boolean_literal, .null_t, .undefined_t, .never,
+            .string_literal,
+            .number_literal,
+            .bigint_literal,
+            .boolean_literal,
+            .null_t,
+            .undefined_t,
+            .never,
             => resolved,
             else => fallback,
         };
@@ -12083,12 +12332,15 @@ pub const Checker = struct {
     /// Returns null otherwise (a body-bearing function expands the query).
     fn typeofParamInScope(self: *Checker, ty_node: NodeIndex, name: []const u8) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const ext = self.ast_ref.extra_data;
         var p = if (ty_node.toInt() < parents.len) parents[ty_node.toInt()] else NONE;
         var guard: u16 = 0;
-        while (p != NONE and guard < 64) : ({ p = parents[p]; guard += 1; }) {
-            const pn: NodeIndex = @enumFromInt(p);
+        while (p != NONE and guard < 64) : ({
+            p = parents[p];
+            guard += 1;
+        }) {
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             var ps: u32 = 0;
             var pe: u32 = 0;
             var has = false;
@@ -12100,30 +12352,35 @@ pub const Checker = struct {
                 .ts_declare_function => {
                     const d = self.ast_ref.nodeData(pn);
                     if (d.lhs == .none) continue;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
-                    ps = fd.params; pe = fd.params_end; has = true;
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                    ps = fd.params;
+                    pe = fd.params_end;
+                    has = true;
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                     const d = self.ast_ref.nodeData(pn);
                     if (d.lhs == .none) continue;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
                     if (fd.body != .none) return null; // has a body → tsc expands
-                    ps = fd.params; pe = fd.params_end; has = true;
+                    ps = fd.params;
+                    pe = fd.params_end;
+                    has = true;
                 },
                 .arrow_fn, .async_arrow_fn => return null,
                 .method_def, .computed_method_def, .getter_def, .setter_def, .constructor_def => {
                     const d = self.ast_ref.nodeData(pn);
                     if (d.rhs == .none) continue;
-                    const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(d.rhs));
+                    const md = self.ast_ref.extraData(ast.MethodData, @backingInt(d.rhs));
                     if (md.body != .none) return null; // has a body → tsc expands
-                    ps = md.params_start; pe = md.params_end; has = true;
+                    ps = md.params_start;
+                    pe = md.params_end;
+                    has = true;
                 },
                 else => {},
             }
             if (has and ps <= pe and pe <= ext.len) {
                 for (ext[ps..pe]) |raw| {
-                    const param: NodeIndex = @enumFromInt(raw);
+                    const param: NodeIndex = @fromBackingInt(@intCast(raw));
                     if (std.mem.eql(u8, self.paramName(param), name)) return self.paramDeclaredType(param);
                 }
             }
@@ -12145,19 +12402,19 @@ pub const Checker = struct {
     /// declarator (`const x = <node>`).
     fn callIsConstInit(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const ni = node.toInt();
         if (ni >= parents.len) return false;
         const p = parents[ni];
         if (p == NONE) return false;
-        const parent: NodeIndex = @enumFromInt(p);
+        const parent: NodeIndex = @fromBackingInt(@intCast(p));
         // `static readonly x = Symbol()` class field — tsc gives it a fresh
         // `unique symbol` (the only non-`const` position that does; instance
         // `readonly` and `static` alone widen to `symbol`).
         if (self.ast_ref.nodeTag(parent) == .property_def) {
             const pd = self.ast_ref.nodeData(parent);
             if (pd.lhs == .none or pd.rhs == .none) return false;
-            const prop_data = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(pd.rhs));
+            const prop_data = self.ast_ref.extraData(ast.PropertyData, @backingInt(pd.rhs));
             if (prop_data.value != node) return false;
             return self.propertyIsStaticReadonly(pd.lhs);
         }
@@ -12165,7 +12422,7 @@ pub const Checker = struct {
         if (self.ast_ref.nodeData(parent).rhs != node) return false;
         const pp = if (parent.toInt() < parents.len) parents[parent.toInt()] else NONE;
         if (pp == NONE) return false;
-        return self.ast_ref.nodeTag(@enumFromInt(pp)) == .const_decl;
+        return self.ast_ref.nodeTag(@fromBackingInt(@intCast(pp))) == .const_decl;
     }
 
     /// True when the class member whose key is `name_node` carries BOTH the
@@ -12222,43 +12479,80 @@ pub const Checker = struct {
         self.type_pos_depth += 1;
         defer self.type_pos_depth -= 1;
         var buf: std.ArrayList(u8) = .empty;
-        buf.append(self.gpa, '<') catch { buf.deinit(self.gpa); return null; };
+        buf.append(self.gpa, '<') catch {
+            buf.deinit(self.gpa);
+            return null;
+        };
         var count: usize = 0;
         for (tp_nodes) |raw| {
-            const tp: NodeIndex = @enumFromInt(raw);
+            const tp: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
-            if (count > 0) buf.appendSlice(self.gpa, ", ") catch { buf.deinit(self.gpa); return null; };
+            if (count > 0) buf.appendSlice(self.gpa, ", ") catch {
+                buf.deinit(self.gpa);
+                return null;
+            };
             const main_tok = self.ast_ref.nodeMainToken(tp);
             // The parser discards the `const` modifier token but it's preserved
             // in the token stream one position before the name.  Check for it so
             // we can render `<const T>` (TS 5.0 const type parameters).
             if (main_tok > 0 and self.ast_ref.tokenTag(main_tok - 1) == .kw_const) {
-                buf.appendSlice(self.gpa, "const ") catch { buf.deinit(self.gpa); return null; };
+                buf.appendSlice(self.gpa, "const ") catch {
+                    buf.deinit(self.gpa);
+                    return null;
+                };
             }
             const name = self.ast_ref.tokenText(main_tok);
-            buf.appendSlice(self.gpa, name) catch { buf.deinit(self.gpa); return null; };
+            buf.appendSlice(self.gpa, name) catch {
+                buf.deinit(self.gpa);
+                return null;
+            };
             const tp_data = self.ast_ref.nodeData(tp);
             if (tp_data.lhs != .none) {
                 const constraint_ty = self.resolveTypeNode(tp_data.lhs);
                 if (self.typeToString(constraint_ty)) |cs| {
-                    buf.appendSlice(self.gpa, " extends ") catch { self.gpa.free(cs); buf.deinit(self.gpa); return null; };
-                    buf.appendSlice(self.gpa, cs) catch { self.gpa.free(cs); buf.deinit(self.gpa); return null; };
+                    buf.appendSlice(self.gpa, " extends ") catch {
+                        self.gpa.free(cs);
+                        buf.deinit(self.gpa);
+                        return null;
+                    };
+                    buf.appendSlice(self.gpa, cs) catch {
+                        self.gpa.free(cs);
+                        buf.deinit(self.gpa);
+                        return null;
+                    };
                     self.gpa.free(cs);
                 } else |_| {}
             }
             if (tp_data.rhs != .none) {
                 const default_ty = self.resolveTypeNode(tp_data.rhs);
                 if (self.typeToString(default_ty)) |ds| {
-                    buf.appendSlice(self.gpa, " = ") catch { self.gpa.free(ds); buf.deinit(self.gpa); return null; };
-                    buf.appendSlice(self.gpa, ds) catch { self.gpa.free(ds); buf.deinit(self.gpa); return null; };
+                    buf.appendSlice(self.gpa, " = ") catch {
+                        self.gpa.free(ds);
+                        buf.deinit(self.gpa);
+                        return null;
+                    };
+                    buf.appendSlice(self.gpa, ds) catch {
+                        self.gpa.free(ds);
+                        buf.deinit(self.gpa);
+                        return null;
+                    };
                     self.gpa.free(ds);
                 } else |_| {}
             }
             count += 1;
         }
-        if (count == 0) { buf.deinit(self.gpa); return null; }
-        buf.append(self.gpa, '>') catch { buf.deinit(self.gpa); return null; };
-        return buf.toOwnedSlice(self.gpa) catch { buf.deinit(self.gpa); return null; };
+        if (count == 0) {
+            buf.deinit(self.gpa);
+            return null;
+        }
+        buf.append(self.gpa, '>') catch {
+            buf.deinit(self.gpa);
+            return null;
+        };
+        return buf.toOwnedSlice(self.gpa) catch {
+            buf.deinit(self.gpa);
+            return null;
+        };
     }
 
     /// Record the generic type-parameter prefix for a function TypeId so that
@@ -12314,7 +12608,7 @@ pub const Checker = struct {
         if (tp_end > ext_len) return;
         var info: SigTpInfo = .{};
         for (self.ast_ref.extra_data[tp_start..tp_end]) |raw| {
-            const tp: NodeIndex = @enumFromInt(raw);
+            const tp: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
             if (info.count < info.names.len) {
                 // Owned copy, not a borrowed `tokenText` slice: `sig_tp_info`
@@ -12408,11 +12702,13 @@ pub const Checker = struct {
                     if (std.mem.eql(u8, n, t.name)) break true;
                 } else false;
                 if (!matches) return true;
-                if (owner.* == 0) { owner.* = t.tp_owner; return true; }
+                if (owner.* == 0) {
+                    owner.* = t.tp_owner;
+                    return true;
+                }
                 return owner.* == t.tp_owner;
             },
-            .array_t, .readonly_array_t, .rest_t, .type_ref,
-            .tuple_t, .union_t, .intersection_t => {
+            .array_t, .readonly_array_t, .rest_t, .type_ref, .tuple_t, .union_t, .intersection_t => {
                 for (self.store.idsOf(t.list_data)) |m| {
                     if (!self.collectTypeParamOwner(m, names, owner, depth + 1)) return false;
                 }
@@ -12446,7 +12742,7 @@ pub const Checker = struct {
         while (i < sig_count) : (i += 1) {
             const idx = sig_start + @as(u32, @intCast(i));
             const info = self.sig_tp_info.get(idx) orelse continue;
-            if (self.nodeIsInside(self.render_location, @enumFromInt(info.owner))) return info;
+            if (self.nodeIsInside(self.render_location, @fromBackingInt(@intCast(info.owner)))) return info;
         }
         return .{};
     }
@@ -12480,20 +12776,37 @@ pub const Checker = struct {
                 var j = i + 1;
                 while (j < s.len and isIdentChar(s[j])) j += 1;
                 const word = s[i..j];
-                const hit = for (names) |n| { if (std.mem.eql(u8, n, word)) break true; } else false;
-                out.appendSlice(self.gpa, word) catch { out.deinit(self.gpa); return null; };
+                const hit = for (names) |n| {
+                    if (std.mem.eql(u8, n, word)) break true;
+                } else false;
+                out.appendSlice(self.gpa, word) catch {
+                    out.deinit(self.gpa);
+                    return null;
+                };
                 if (hit) {
-                    out.appendSlice(self.gpa, "_1") catch { out.deinit(self.gpa); return null; };
+                    out.appendSlice(self.gpa, "_1") catch {
+                        out.deinit(self.gpa);
+                        return null;
+                    };
                     changed = true;
                 }
                 i = j;
                 continue;
             }
-            out.append(self.gpa, c) catch { out.deinit(self.gpa); return null; };
+            out.append(self.gpa, c) catch {
+                out.deinit(self.gpa);
+                return null;
+            };
             i += 1;
         }
-        if (!changed) { out.deinit(self.gpa); return null; }
-        return out.toOwnedSlice(self.gpa) catch { out.deinit(self.gpa); return null; };
+        if (!changed) {
+            out.deinit(self.gpa);
+            return null;
+        }
+        return out.toOwnedSlice(self.gpa) catch {
+            out.deinit(self.gpa);
+            return null;
+        };
     }
 
     /// The `<...>` prefix to print for `sig_pool_idx`, given the current
@@ -12529,8 +12842,14 @@ pub const Checker = struct {
         var i: usize = 0;
         while (i <= inner.len) : (i += 1) {
             const c: u8 = if (i < inner.len) inner[i] else ',';
-            if (c == '<') { depth += 1; continue; }
-            if (c == '>') { if (depth > 0) depth -= 1; continue; }
+            if (c == '<') {
+                depth += 1;
+                continue;
+            }
+            if (c == '>') {
+                if (depth > 0) depth -= 1;
+                continue;
+            }
             if (c == ',' and depth == 0) {
                 const seg = std.mem.trim(u8, inner[seg_start..i], " ");
                 const name_end = std.mem.indexOfScalar(u8, seg, ' ') orelse seg.len;
@@ -12552,16 +12871,14 @@ pub const Checker = struct {
     /// arrow-expression-body, else `unknown`.
     fn functionTypeFromFnDecl(self: *Checker, fn_node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(fn_node);
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
         const fn_tag = self.ast_ref.nodeTag(fn_node);
         const is_async = switch (fn_tag) {
-            .async_fn_decl, .async_fn_expr, .async_generator_fn_decl,
-            .async_generator_fn_expr => true,
+            .async_fn_decl, .async_fn_expr, .async_generator_fn_decl, .async_generator_fn_expr => true,
             else => false,
         };
         const is_generator = switch (fn_tag) {
-            .generator_fn_decl, .generator_fn_expr,
-            .async_generator_fn_decl, .async_generator_fn_expr => true,
+            .generator_fn_decl, .generator_fn_expr, .async_generator_fn_decl, .async_generator_fn_expr => true,
             else => false,
         };
         // A function EXPRESSION (not a statement decl) can be contextually typed
@@ -12617,7 +12934,7 @@ pub const Checker = struct {
     fn classExprValueType(self: *Checker, node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(node);
         if (data.lhs == .none) return tymod.ID_UNKNOWN;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
         var name: []const u8 = "";
         if (cd.name != .none) name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
         if (name.len == 0) name = self.jsFunctionAssignedName(node) orelse "";
@@ -12651,8 +12968,8 @@ pub const Checker = struct {
         const ni = node.toInt();
         if (ni >= parents.len) return null;
         const p = parents[ni];
-        if (p == @intFromEnum(NodeIndex.none)) return null;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none)) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         if (self.ast_ref.nodeTag(pn) != .property) return null;
         const pd = self.ast_ref.nodeData(pn);
         if (pd.rhs != node or pd.lhs == .none) return null;
@@ -12669,13 +12986,21 @@ pub const Checker = struct {
             const i = n.toInt();
             if (i >= parents.len) return n;
             const p = parents[i];
-            if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return n;
-            const pn: NodeIndex = @enumFromInt(p);
+            if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return n;
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
-                .block_stmt, .root,
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .arrow_fn, .async_arrow_fn,
+                .block_stmt,
+                .root,
+                .fn_decl,
+                .async_fn_decl,
+                .generator_fn_decl,
+                .async_generator_fn_decl,
+                .fn_expr,
+                .async_fn_expr,
+                .generator_fn_expr,
+                .async_generator_fn_expr,
+                .arrow_fn,
+                .async_arrow_fn,
                 => return pn,
                 else => n = pn,
             }
@@ -12689,8 +13014,8 @@ pub const Checker = struct {
         const ni = decl_node.toInt();
         if (ni >= parents.len) return false;
         const p = parents[ni];
-        if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
-        const tok = self.ast_ref.nodeMainToken(@enumFromInt(p));
+        if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+        const tok = self.ast_ref.nodeMainToken(@fromBackingInt(@intCast(p)));
         return std.mem.eql(u8, self.ast_ref.tokenText(tok), "const");
     }
 
@@ -12757,8 +13082,8 @@ pub const Checker = struct {
         const ni = fn_node.toInt();
         if (ni >= parents.len) return null;
         const p = parents[ni];
-        if (p == @intFromEnum(NodeIndex.none)) return null;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none)) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         const pd = self.ast_ref.nodeData(pn);
         switch (self.ast_ref.nodeTag(pn)) {
             .declarator => {
@@ -12789,7 +13114,7 @@ pub const Checker = struct {
         const bd = self.ast_ref.nodeData(body);
         const slice = self.directRange(bd.lhs, bd.rhs) orelse return false;
         for (slice) |raw| {
-            var stmt: NodeIndex = @enumFromInt(raw);
+            var stmt: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(stmt) == .expression_stmt)
                 stmt = self.ast_ref.nodeData(stmt).lhs;
             if (stmt == .none or self.ast_ref.nodeTag(stmt) != .assign) continue;
@@ -12855,7 +13180,7 @@ pub const Checker = struct {
 
     fn functionTypeFromArrow(self: *Checker, arrow_node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(arrow_node);
-        const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(data.lhs));
+        const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(data.lhs));
         const is_async = self.ast_ref.nodeTag(arrow_node) == .async_arrow_fn;
         // Contextual return type (`const f: () => "a" = () => "a"`): preserve a
         // concise literal body when the context expects that literal.
@@ -12958,7 +13283,7 @@ pub const Checker = struct {
         // Per-param simple-identifier binding node (NONE for patterns/rest),
         // used to scope contextual param types into return inference below.
         var ctx_node_buf: [16]u32 = undefined;
-        const CTX_NONE: u32 = @intFromEnum(NodeIndex.none);
+        const CTX_NONE: u32 = @backingInt(NodeIndex.none);
         var count: usize = 0;
         var rest_idx: u16 = 0xFFFF;
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
@@ -12966,7 +13291,7 @@ pub const Checker = struct {
             const params = self.ast_ref.extra_data[params_start..params_end];
             for (params) |raw| {
                 if (count >= param_buf.len) break;
-                const param: NodeIndex = @enumFromInt(raw);
+                const param: NodeIndex = @fromBackingInt(@intCast(raw));
                 // Detect a rest parameter (`...args`) — peel default-value and
                 // parameter-property wrappers, then check for rest_element.
                 var pn = param;
@@ -12999,8 +13324,8 @@ pub const Checker = struct {
                     if (tymod.isAny(&self.store, pty) or pty.eq(tymod.ID_UNKNOWN)) {
                         pty = self.store.arrayOf(tymod.ID_ANY) catch pty;
                     } else if (pty_k != .array_t and pty_k != .readonly_array_t and
-                               pty_k != .tuple_t and pty_k != .union_t and
-                               pty_k != .type_ref and pty_k != .type_param)
+                        pty_k != .tuple_t and pty_k != .union_t and
+                        pty_k != .type_ref and pty_k != .type_param)
                     {
                         pty = self.store.arrayOf(pty) catch pty;
                     }
@@ -13082,7 +13407,7 @@ pub const Checker = struct {
                         if (params_start <= params_end and params_end <= ext_len) {
                             const params = self.ast_ref.extra_data[params_start..params_end];
                             for (params) |raw| {
-                                const p_node: NodeIndex = @enumFromInt(raw);
+                                const p_node: NodeIndex = @fromBackingInt(@intCast(raw));
                                 const pn = self.paramName(p_node);
                                 if (std.mem.eql(u8, pn, "this")) continue;
                                 if (pn.len > 0 and std.mem.eql(u8, pn, pred_name)) {
@@ -13205,8 +13530,7 @@ pub const Checker = struct {
             var have_best = false;
             for (list.items) |ni| {
                 switch (self.ast_ref.nodeTag(ni)) {
-                    .fn_decl, .async_fn_decl, .generator_fn_decl,
-                    .async_generator_fn_decl, .ts_declare_function => {},
+                    .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {},
                     else => continue,
                 }
                 var db: [192]u8 = undefined;
@@ -13229,16 +13553,18 @@ pub const Checker = struct {
             if (sig_count >= sig_buf.len) break;
             const t = self.ast_ref.nodeTag(ni);
             switch (t) {
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .ts_declare_function => {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {
                     const data = self.ast_ref.nodeData(ni);
                     if (data.lhs == .none) continue;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                     if (fd.name == .none) continue;
                     const dn = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name));
                     if (!std.mem.eql(u8, dn, fn_name)) continue;
                     // Implementation signatures (with body) are not call-visible.
-                    if (fd.body != .none) { has_impl = true; continue; }
+                    if (fd.body != .none) {
+                        has_impl = true;
+                        continue;
+                    }
                     const is_async = switch (t) {
                         .async_fn_decl, .async_generator_fn_decl => true,
                         else => false,
@@ -13294,7 +13620,7 @@ pub const Checker = struct {
     ) ?TypeId {
         const cdata = self.ast_ref.nodeData(class_node);
         if (cdata.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
         if (cd.body == .none) return null;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return null;
@@ -13306,7 +13632,7 @@ pub const Checker = struct {
 
         for (slice) |raw| {
             if (sig_count >= sig_buf.len) break;
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .method_def) continue;
             if (self.classMemberIsStatic(m) != want_static) continue;
             const mdata = self.ast_ref.nodeData(m);
@@ -13315,9 +13641,12 @@ pub const Checker = struct {
             if (ktag != .identifier and ktag != .property_ident) continue;
             const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
             if (!std.mem.eql(u8, key, method_name)) continue;
-            const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
-            if (md.body != .none) { has_impl_method = true; continue; }
-            const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+            const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
+            if (md.body != .none) {
+                has_impl_method = true;
+                continue;
+            }
+            const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
             const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
             const sig = self.buildSignatureRaw(md.params_start, md.params_end, md.return_type, .none, is_async, is_generator) orelse continue;
             sig_buf[sig_count] = sig;
@@ -13351,20 +13680,20 @@ pub const Checker = struct {
     /// context or when there are no no-body overload signatures.
     fn classMethodTypeAtDecl(self: *Checker, method_def_node: NodeIndex, method_name: []const u8) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const midx = method_def_node.toInt();
         if (midx >= parents.len) return null;
         var p_idx = parents[midx];
         if (p_idx == NONE) return null;
         // Skip class_body node if present between method_def and class_decl/expr.
         if (p_idx < parents.len) {
-            const possible_body: NodeIndex = @enumFromInt(p_idx);
+            const possible_body: NodeIndex = @fromBackingInt(@intCast(p_idx));
             if (self.ast_ref.nodeTag(possible_body) == .class_body) {
                 p_idx = parents[p_idx];
                 if (p_idx == NONE) return null;
             }
         }
-        const class_node: NodeIndex = @enumFromInt(p_idx);
+        const class_node: NodeIndex = @fromBackingInt(@intCast(p_idx));
         const ctag = self.ast_ref.nodeTag(class_node);
         if (ctag != .class_decl and ctag != .class_expr) return null;
         const is_static = self.classMemberIsStatic(method_def_node);
@@ -13376,29 +13705,29 @@ pub const Checker = struct {
     /// tsc gives an unannotated setter parameter the getter's return type.
     fn pairedGetterReturnType(self: *Checker, accessor: NodeIndex, prop_name: []const u8) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const midx = accessor.toInt();
         if (midx >= parents.len) return null;
         var p_idx = parents[midx];
         if (p_idx == NONE) return null;
-        const possible_body: NodeIndex = @enumFromInt(p_idx);
+        const possible_body: NodeIndex = @fromBackingInt(@intCast(p_idx));
         if (self.ast_ref.nodeTag(possible_body) == .class_body) {
             p_idx = parents[p_idx];
             if (p_idx == NONE) return null;
         }
-        const class_node: NodeIndex = @enumFromInt(p_idx);
+        const class_node: NodeIndex = @fromBackingInt(@intCast(p_idx));
         const ctag = self.ast_ref.nodeTag(class_node);
         if (ctag != .class_decl and ctag != .class_expr) return null;
         const cdata = self.ast_ref.nodeData(class_node);
         if (cdata.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
         if (cd.body == .none) return null;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return null;
         const want_static = self.classMemberIsStatic(accessor);
 
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .getter_def) continue;
             if (self.classMemberIsStatic(m) != want_static) continue;
             const mdata = self.ast_ref.nodeData(m);
@@ -13407,7 +13736,7 @@ pub const Checker = struct {
             if (ktag != .identifier and ktag != .property_ident) continue;
             const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
             if (!std.mem.eql(u8, key, prop_name)) continue;
-            const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+            const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
             const fn_ty = self.buildFunctionType(md.params_start, md.params_end, md.return_type, md.body, false, false);
             const ft = self.store.get(fn_ty);
             if (ft.kind == .function_t) {
@@ -13426,29 +13755,29 @@ pub const Checker = struct {
     /// no paired setter or its parameter is unannotated.
     fn pairedSetterParamType(self: *Checker, accessor: NodeIndex, prop_name: []const u8) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const midx = accessor.toInt();
         if (midx >= parents.len) return null;
         var p_idx = parents[midx];
         if (p_idx == NONE) return null;
-        const possible_body: NodeIndex = @enumFromInt(p_idx);
+        const possible_body: NodeIndex = @fromBackingInt(@intCast(p_idx));
         if (self.ast_ref.nodeTag(possible_body) == .class_body) {
             p_idx = parents[p_idx];
             if (p_idx == NONE) return null;
         }
-        const class_node: NodeIndex = @enumFromInt(p_idx);
+        const class_node: NodeIndex = @fromBackingInt(@intCast(p_idx));
         const ctag = self.ast_ref.nodeTag(class_node);
         if (ctag != .class_decl and ctag != .class_expr) return null;
         const cdata = self.ast_ref.nodeData(class_node);
         if (cdata.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
         if (cd.body == .none) return null;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return null;
         const want_static = self.classMemberIsStatic(accessor);
 
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .setter_def) continue;
             if (self.classMemberIsStatic(m) != want_static) continue;
             const mdata = self.ast_ref.nodeData(m);
@@ -13457,10 +13786,10 @@ pub const Checker = struct {
             if (ktag != .identifier and ktag != .property_ident) continue;
             const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
             if (!std.mem.eql(u8, key, prop_name)) continue;
-            const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+            const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
             const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
             if (md.params_start < md.params_end and md.params_end <= ext_len) {
-                const param: NodeIndex = @enumFromInt(self.ast_ref.extra_data[md.params_start]);
+                const param: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[md.params_start]));
                 if (self.paramHasAnnotation(param)) {
                     const pty = self.paramDeclaredType(param);
                     if (!pty.eq(tymod.ID_UNKNOWN)) return pty;
@@ -13477,27 +13806,27 @@ pub const Checker = struct {
     /// `pairedSetterParamType` is also null, but for a different reason).
     fn classHasSetter(self: *Checker, accessor: NodeIndex, prop_name: []const u8, want_static: bool) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const midx = accessor.toInt();
         if (midx >= parents.len) return false;
         var p_idx = parents[midx];
         if (p_idx == NONE) return false;
-        const possible_body: NodeIndex = @enumFromInt(p_idx);
+        const possible_body: NodeIndex = @fromBackingInt(@intCast(p_idx));
         if (self.ast_ref.nodeTag(possible_body) == .class_body) {
             p_idx = parents[p_idx];
             if (p_idx == NONE) return false;
         }
-        const class_node: NodeIndex = @enumFromInt(p_idx);
+        const class_node: NodeIndex = @fromBackingInt(@intCast(p_idx));
         const ctag = self.ast_ref.nodeTag(class_node);
         if (ctag != .class_decl and ctag != .class_expr) return false;
         const cdata = self.ast_ref.nodeData(class_node);
         if (cdata.lhs == .none) return false;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
         if (cd.body == .none) return false;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return false;
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .setter_def) continue;
             if (self.classMemberIsStatic(m) != want_static) continue;
             const mdata = self.ast_ref.nodeData(m);
@@ -13553,7 +13882,7 @@ pub const Checker = struct {
         var nd = node;
         // Peel a default-value wrapper — only the binding side is displayed.
         if (self.ast_ref.nodeTag(nd) == .assignment_pattern) nd = self.ast_ref.nodeData(nd).lhs;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         switch (self.ast_ref.nodeTag(nd)) {
             .identifier => {
                 out.appendSlice(gpa, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(nd))) catch return false;
@@ -13576,7 +13905,7 @@ pub const Checker = struct {
                 out.appendSlice(gpa, "{ ") catch return false;
                 for (items, 0..) |raw, i| {
                     if (i > 0) out.appendSlice(gpa, ", ") catch return false;
-                    const child: NodeIndex = @enumFromInt(raw);
+                    const child: NodeIndex = @fromBackingInt(@intCast(raw));
                     switch (self.ast_ref.nodeTag(child)) {
                         .shorthand_property => {
                             var keyn = self.ast_ref.nodeData(child).lhs;
@@ -13610,7 +13939,7 @@ pub const Checker = struct {
                 for (items, 0..) |raw, i| {
                     if (i > 0) out.appendSlice(gpa, ", ") catch return false;
                     if (raw == NONE) continue; // elision / hole
-                    if (!self.renderBindingPattern(@enumFromInt(raw), out, depth + 1)) return false;
+                    if (!self.renderBindingPattern(@fromBackingInt(@intCast(raw)), out, depth + 1)) return false;
                 }
                 out.append(gpa, ']') catch return false;
                 return true;
@@ -13648,25 +13977,28 @@ pub const Checker = struct {
     fn inferBlockReturn(self: *Checker, body: NodeIndex) TypeId {
         const parents = self.semantic.parent_indices;
         if (parents.len == 0) return tymod.ID_UNKNOWN;
-        const body_idx = @intFromEnum(body);
+        const body_idx = @backingInt(body);
         // The body's direct parent is the function node — anything
         // whose parent chain reaches the body BEFORE another function
         // counts.
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var result: TypeId = TypeId.none;
         var has_bare_return = false;
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .return_stmt) continue;
             // Walk parents up looking for body — stop if we hit
             // another function first.
             var p = parents[i];
             var reached = false;
             while (p != NONE) : (p = parents[p]) {
-                if (p == body_idx) { reached = true; break; }
-                const pt = self.ast_ref.nodeTag(@enumFromInt(p));
+                if (p == body_idx) {
+                    reached = true;
+                    break;
+                }
+                const pt = self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)));
                 if (pt == .fn_decl or pt == .async_fn_decl or pt == .generator_fn_decl or
                     pt == .async_generator_fn_decl or pt == .fn_expr or pt == .async_fn_expr or
                     pt == .generator_fn_expr or pt == .async_generator_fn_expr or
@@ -13678,7 +14010,10 @@ pub const Checker = struct {
             }
             if (!reached) continue;
             const arg = self.ast_ref.nodeData(ni).lhs;
-            if (arg == .none) { has_bare_return = true; continue; }
+            if (arg == .none) {
+                has_bare_return = true;
+                continue;
+            }
             const raw_t = self.typeOf(arg);
             // Widen primitive literal types in return expressions to their base
             // types — unless a literal-like contextual return type preserves the
@@ -13737,21 +14072,24 @@ pub const Checker = struct {
     fn inferYieldType(self: *Checker, body: NodeIndex, is_async: bool) TypeId {
         const parents = self.semantic.parent_indices;
         if (parents.len == 0) return tymod.ID_NEVER;
-        const body_idx = @intFromEnum(body);
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const body_idx = @backingInt(body);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var result: TypeId = TypeId.none;
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const ntag = self.ast_ref.nodeTag(ni);
             if (ntag != .yield_expr and ntag != .yield_delegate) continue;
             // Check that this yield is directly inside this body (not an inner generator).
             var p = parents[i];
             var reached = false;
             while (p != NONE) : (p = parents[p]) {
-                if (p == body_idx) { reached = true; break; }
-                const pt = self.ast_ref.nodeTag(@enumFromInt(p));
+                if (p == body_idx) {
+                    reached = true;
+                    break;
+                }
+                const pt = self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)));
                 if (pt == .fn_decl or pt == .async_fn_decl or pt == .generator_fn_decl or
                     pt == .async_generator_fn_decl or pt == .fn_expr or pt == .async_fn_expr or
                     pt == .generator_fn_expr or pt == .async_generator_fn_expr or
@@ -13795,10 +14133,11 @@ pub const Checker = struct {
         if (body == .none) return true;
         if (self.ast_ref.nodeTag(body) != .block_stmt) return true;
         const d = self.ast_ref.nodeData(body);
-        const s = @intFromEnum(d.lhs);
-        const e = @intFromEnum(d.rhs);
+        const s = @backingInt(d.lhs);
+        const e = @backingInt(d.rhs);
         if (e <= s or e > self.ast_ref.extra_data.len) return true;
-        const last_raw = self.ast_ref.extra_data[e - 1];        const last: NodeIndex = @enumFromInt(last_raw);
+        const last_raw = self.ast_ref.extra_data[e - 1];
+        const last: NodeIndex = @fromBackingInt(@intCast(last_raw));
         return !stmtGuaranteesReturn(self, last);
     }
 
@@ -13808,13 +14147,12 @@ pub const Checker = struct {
         if (t == .block_stmt) return !self.bodyCanFallThrough(stmt);
         if (t == .if_else_stmt) {
             const d = self.ast_ref.nodeData(stmt);
-            const ed = self.ast_ref.extraData(ast.IfData, @intFromEnum(d.rhs));
+            const ed = self.ast_ref.extraData(ast.IfData, @backingInt(d.rhs));
             return stmtGuaranteesReturn(self, ed.consequent) and
                 stmtGuaranteesReturn(self, ed.alternate);
         }
         return false;
     }
-
 
     /// Like paramDeclaredType but uses resolveTypeNodeParamAware so that bare
     /// type-parameter references (e.g. `T` in `<T>(x: T) => T`) resolve to a
@@ -13853,7 +14191,7 @@ pub const Checker = struct {
             const prop_idx = param_prop2.toInt();
             var si = binding_idx + 1;
             while (si < prop_idx) : (si += 1) {
-                const sni: NodeIndex = @enumFromInt(si);
+                const sni: NodeIndex = @fromBackingInt(@intCast(si));
                 if (self.ast_ref.nodeTag(sni) == .ts_type_annotation) {
                     const ty = self.ast_ref.nodeData(sni).lhs;
                     return self.resolveTypeNodeParamAware(ty);
@@ -13894,7 +14232,7 @@ pub const Checker = struct {
                 var np: usize = 0;
                 for (items) |raw| {
                     if (np >= props.len) return tymod.ID_ANY;
-                    const child: NodeIndex = @enumFromInt(raw);
+                    const child: NodeIndex = @fromBackingInt(@intCast(raw));
                     switch (self.ast_ref.nodeTag(child)) {
                         .shorthand_property => {
                             var keyn = self.ast_ref.nodeData(child).lhs;
@@ -13923,13 +14261,13 @@ pub const Checker = struct {
                 const items = self.directRange(d.lhs, d.rhs) orelse return tymod.ID_ANY;
                 var elems: [32]tymod.TypeId = undefined;
                 var ne: usize = 0;
-                const NONE: u32 = @intFromEnum(NodeIndex.none);
+                const NONE: u32 = @backingInt(NodeIndex.none);
                 for (items) |raw| {
                     if (ne >= elems.len) return tymod.ID_ANY;
                     // Array rest (`...x`) — tuple-rest display not modelled; bail.
-                    if (raw != NONE and self.ast_ref.nodeTag(@enumFromInt(raw)) == .rest_element)
+                    if (raw != NONE and self.ast_ref.nodeTag(@fromBackingInt(@intCast(raw))) == .rest_element)
                         return tymod.ID_ANY;
-                    elems[ne] = if (raw == NONE) tymod.ID_ANY else self.impliedPatternType(@enumFromInt(raw), depth + 1);
+                    elems[ne] = if (raw == NONE) tymod.ID_ANY else self.impliedPatternType(@fromBackingInt(@intCast(raw)), depth + 1);
                     ne += 1;
                 }
                 return self.store.tupleOf(elems[0..ne]) catch tymod.ID_ANY;
@@ -14054,7 +14392,7 @@ pub const Checker = struct {
             const prop_idx = param_prop.toInt();
             var si = binding_idx + 1;
             while (si < prop_idx) : (si += 1) {
-                const sni: NodeIndex = @enumFromInt(si);
+                const sni: NodeIndex = @fromBackingInt(@intCast(si));
                 if (self.ast_ref.nodeTag(sni) == .ts_type_annotation) {
                     const ty = self.ast_ref.nodeData(sni).lhs;
                     return self.resolveTypeNode(ty);
@@ -14160,7 +14498,7 @@ pub const Checker = struct {
     /// function declarations).
     fn resolveFunctionType(self: *Checker, ty_node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(ty_node);
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
         // ts_function_type: return type lives in fd.body (parser reuses the field for type position).
         // Enable type-position mode so type-param references resolve to type_param TypeIds.
         self.type_pos_depth += 1;
@@ -14176,7 +14514,7 @@ pub const Checker = struct {
             const params = self.ast_ref.extra_data[fd.params..fd.params_end];
             for (params) |raw| {
                 if (count >= param_buf.len) break;
-                const param: NodeIndex = @enumFromInt(raw);
+                const param: NodeIndex = @fromBackingInt(@intCast(raw));
                 var pn = param;
                 const is_default = self.ast_ref.nodeTag(pn) == .assignment_pattern;
                 if (is_default) pn = self.ast_ref.nodeData(pn).lhs;
@@ -14210,7 +14548,7 @@ pub const Checker = struct {
                         if (fd.params <= fd.params_end and fd.params_end <= ext_len) {
                             var pi: usize = 0;
                             for (self.ast_ref.extra_data[fd.params..fd.params_end]) |raw| {
-                                const p_node: NodeIndex = @enumFromInt(raw);
+                                const p_node: NodeIndex = @fromBackingInt(@intCast(raw));
                                 const pn = self.paramName(p_node);
                                 if (std.mem.eql(u8, pn, "this")) continue;
                                 if (pn.len > 0 and std.mem.eql(u8, pn, pred_name)) {
@@ -14287,7 +14625,7 @@ pub const Checker = struct {
         var sig_count: usize = 0;
         for (member_node_indices) |raw| {
             if (prop_count >= props_buf.len) break;
-            const member: NodeIndex = @enumFromInt(raw);
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
             const m_tag = self.ast_ref.nodeTag(member);
             if (m_tag == .ts_index_signature) {
                 // `[k: T]: V` — store under a specific sentinel ("[]L" / "[]U")
@@ -14318,7 +14656,7 @@ pub const Checker = struct {
                 if (sig_count < sig_buf.len) {
                     const mdata = self.ast_ref.nodeData(member);
                     if (mdata.lhs != .none) {
-                        const sd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(mdata.lhs));
+                        const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
                         if (self.buildSignatureRaw(sd.params_start, sd.params_end, sd.return_type, .none, false, false)) |raw_sig| {
                             var sig = raw_sig;
                             sig.is_construct = (m_tag == .ts_construct_signature);
@@ -14355,7 +14693,7 @@ pub const Checker = struct {
                 prop_count += 1;
             } else {
                 // ts_method_signature: name is in InterfaceSigData.key.
-                const sig_data = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(self.ast_ref.nodeData(member).lhs));
+                const sig_data = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(self.ast_ref.nodeData(member).lhs));
                 if (sig_data.key == .none) continue;
                 const name_tag = self.ast_ref.nodeTag(sig_data.key);
                 const name = blk: {
@@ -14446,7 +14784,7 @@ pub const Checker = struct {
         defer buf.deinit(self.gpa);
         buf.append(self.gpa, '`') catch return null;
         for (slice) |raw| {
-            const part: NodeIndex = @enumFromInt(raw);
+            const part: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(part) == .template_element) {
                 const tok = self.ast_ref.nodeMainToken(part);
                 const start = self.ast_ref.tokenStart(tok);
@@ -14484,7 +14822,7 @@ pub const Checker = struct {
         defer variants.deinit(self.gpa);
         variants.append(self.gpa, "") catch return tymod.ID_STRING;
         for (slice) |raw| {
-            const part: NodeIndex = @enumFromInt(raw);
+            const part: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(part) == .template_element) {
                 const tok = self.ast_ref.nodeMainToken(part);
                 const start = self.ast_ref.tokenStart(tok);
@@ -14494,7 +14832,8 @@ pub const Checker = struct {
                 var span_start = start;
                 var span_end: u32 = start + len;
                 if (span_start < span_end and (src[span_start] == '`' or src[span_start] == '}')) span_start += 1;
-                if (span_end >= span_start + 2 and src[span_end - 1] == '{' and src[span_end - 2] == '$') {                    span_end -= 2;
+                if (span_end >= span_start + 2 and src[span_end - 1] == '{' and src[span_end - 2] == '$') {
+                    span_end -= 2;
                 } else if (span_end > span_start and src[span_end - 1] == '`') {
                     span_end -= 1;
                 }
@@ -14552,17 +14891,26 @@ pub const Checker = struct {
     fn gatherStringLiteralOptions(self: *Checker, id: TypeId, out: *[16][]const u8) !usize {
         const t = self.store.get(id);
         if (t.kind == .string_literal) {
-            out[0] = switch (t.literal_value) { .string => |s| s, else => return 0 };
+            out[0] = switch (t.literal_value) {
+                .string => |s| s,
+                else => return 0,
+            };
             return 1;
         }
         // Boolean literals → "true" / "false".
         if (t.kind == .boolean_literal) {
-            out[0] = switch (t.literal_value) { .boolean => |b| if (b) "true" else "false", else => return 0 };
+            out[0] = switch (t.literal_value) {
+                .boolean => |b| if (b) "true" else "false",
+                else => return 0,
+            };
             return 1;
         }
         // Number literals — the literal_value stores the text representation.
         if (t.kind == .number_literal) {
-            out[0] = switch (t.literal_value) { .string => |s| s, else => return 0 };
+            out[0] = switch (t.literal_value) {
+                .string => |s| s,
+                else => return 0,
+            };
             return 1;
         }
         if (t.kind == .union_t) {
@@ -14572,7 +14920,7 @@ pub const Checker = struct {
                 const cnt = self.gatherStringLiteralOptions(m, &tmp) catch return 0;
                 if (cnt == 0) return 0;
                 if (n + cnt > out.len) return 0;
-                @memcpy(out[n..n + cnt], tmp[0..cnt]);
+                @memcpy(out[n .. n + cnt], tmp[0..cnt]);
                 n += cnt;
             }
             return n;
@@ -14612,10 +14960,10 @@ pub const Checker = struct {
         const data = self.ast_ref.nodeData(ty_node);
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
         if (slice.len < 4) return tymod.ID_UNKNOWN;
-        const check_node: NodeIndex = @enumFromInt(slice[0]);
-        const extends_node: NodeIndex = @enumFromInt(slice[1]);
-        const true_node: NodeIndex = @enumFromInt(slice[2]);
-        const false_node: NodeIndex = @enumFromInt(slice[3]);
+        const check_node: NodeIndex = @fromBackingInt(@intCast(slice[0]));
+        const extends_node: NodeIndex = @fromBackingInt(@intCast(slice[1]));
+        const true_node: NodeIndex = @fromBackingInt(@intCast(slice[2]));
+        const false_node: NodeIndex = @fromBackingInt(@intCast(slice[3]));
         // Bail conservatively when either side names a type parameter
         // or uses `infer V` — without proper higher-order inference
         // we can't decide the relation and unioning both branches
@@ -14679,8 +15027,7 @@ pub const Checker = struct {
                 return self.resolveTypeNode(ty_node);
             },
             .ts_conditional_type => return self.resolveConditionalTypeWithSubst(ty_node, keys, vals),
-            .ts_parenthesized_type => return self.resolveTypeNodeWithSubst(
-                self.ast_ref.nodeData(ty_node).lhs, keys, vals),
+            .ts_parenthesized_type => return self.resolveTypeNodeWithSubst(self.ast_ref.nodeData(ty_node).lhs, keys, vals),
             .ts_union_type => {
                 const data = self.ast_ref.nodeData(ty_node);
                 const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
@@ -14688,7 +15035,7 @@ pub const Checker = struct {
                 const n = @min(slice.len, buf.len);
                 var i: usize = 0;
                 while (i < n) : (i += 1) {
-                    buf[i] = self.resolveTypeNodeWithSubst(@enumFromInt(slice[i]), keys, vals);
+                    buf[i] = self.resolveTypeNodeWithSubst(@fromBackingInt(@intCast(slice[i])), keys, vals);
                 }
                 return self.store.unionOf(buf[0..n]) catch tymod.ID_UNKNOWN;
             },
@@ -14699,13 +15046,12 @@ pub const Checker = struct {
                 const n = @min(slice.len, buf.len);
                 var i: usize = 0;
                 while (i < n) : (i += 1) {
-                    buf[i] = self.resolveTypeNodeWithSubst(@enumFromInt(slice[i]), keys, vals);
+                    buf[i] = self.resolveTypeNodeWithSubst(@fromBackingInt(@intCast(slice[i])), keys, vals);
                 }
                 return self.buildIntersection(buf[0..n]);
             },
             .ts_array_type => {
-                const elem = self.resolveTypeNodeWithSubst(
-                    self.ast_ref.nodeData(ty_node).lhs, keys, vals);
+                const elem = self.resolveTypeNodeWithSubst(self.ast_ref.nodeData(ty_node).lhs, keys, vals);
                 return self.store.arrayOf(elem) catch tymod.ID_ANY;
             },
             .ts_keyof_type => {
@@ -14736,7 +15082,7 @@ pub const Checker = struct {
                 const n = @min(slice.len, buf.len);
                 var i: usize = 0;
                 while (i < n) : (i += 1) {
-                    const m: NodeIndex = @enumFromInt(slice[i]);
+                    const m: NodeIndex = @fromBackingInt(@intCast(slice[i]));
                     if (self.ast_ref.nodeTag(m) == .spread_element) {
                         const inner = self.resolveTypeNodeWithSubst(self.ast_ref.nodeData(m).lhs, keys, vals);
                         buf[i] = self.store.restOf(inner) catch tymod.ID_ANY;
@@ -14866,10 +15212,10 @@ pub const Checker = struct {
         const data = self.ast_ref.nodeData(ty_node);
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
         if (slice.len < 4) return tymod.ID_UNKNOWN;
-        const check_node: NodeIndex = @enumFromInt(slice[0]);
-        const extends_node: NodeIndex = @enumFromInt(slice[1]);
-        const true_node: NodeIndex = @enumFromInt(slice[2]);
-        const false_node: NodeIndex = @enumFromInt(slice[3]);
+        const check_node: NodeIndex = @fromBackingInt(@intCast(slice[0]));
+        const extends_node: NodeIndex = @fromBackingInt(@intCast(slice[1]));
+        const true_node: NodeIndex = @fromBackingInt(@intCast(slice[2]));
+        const false_node: NodeIndex = @fromBackingInt(@intCast(slice[3]));
 
         var check_ty = self.resolveTypeNodeWithSubst(check_node, keys, vals);
         // `keyof A & keyof B` with no shared keys IS `never`, and the whole
@@ -14890,8 +15236,13 @@ pub const Checker = struct {
         var infer_count: usize = 0;
 
         const matched = self.matchConditionalExtends(
-            check_ty, extends_node, keys, vals,
-            &infer_keys_buf, &infer_vals_buf, &infer_count,
+            check_ty,
+            extends_node,
+            keys,
+            vals,
+            &infer_keys_buf,
+            &infer_vals_buf,
+            &infer_count,
         );
 
         switch (matched) {
@@ -14900,10 +15251,17 @@ pub const Checker = struct {
                 var mk: [8][]const u8 = undefined;
                 var mv: [8]TypeId = undefined;
                 var nm: usize = 0;
-                for (keys, vals) |k, v| { if (nm >= mk.len) break; mk[nm] = k; mv[nm] = v; nm += 1; }
+                for (keys, vals) |k, v| {
+                    if (nm >= mk.len) break;
+                    mk[nm] = k;
+                    mv[nm] = v;
+                    nm += 1;
+                }
                 for (infer_keys_buf[0..infer_count], infer_vals_buf[0..infer_count]) |k, v| {
                     if (nm >= mk.len) break;
-                    mk[nm] = k; mv[nm] = v; nm += 1;
+                    mk[nm] = k;
+                    mv[nm] = v;
+                    nm += 1;
                 }
                 return self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
             },
@@ -14929,10 +15287,17 @@ pub const Checker = struct {
                     var mk: [8][]const u8 = undefined;
                     var mv: [8]TypeId = undefined;
                     var nm: usize = 0;
-                    for (keys, vals) |k, v| { if (nm >= mk.len) break; mk[nm] = k; mv[nm] = v; nm += 1; }
+                    for (keys, vals) |k, v| {
+                        if (nm >= mk.len) break;
+                        mk[nm] = k;
+                        mv[nm] = v;
+                        nm += 1;
+                    }
                     for (infer_keys_buf[0..infer_count], infer_vals_buf[0..infer_count]) |k, v| {
                         if (nm >= mk.len) break;
-                        mk[nm] = k; mv[nm] = v; nm += 1;
+                        mk[nm] = k;
+                        mv[nm] = v;
+                        nm += 1;
                     }
                     break :blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                 };
@@ -15039,8 +15404,7 @@ pub const Checker = struct {
                             const param_node = self.ast_ref.nodeData(an).lhs;
                             if (param_node != .none and infer_count.* < infer_keys.len) {
                                 const elems = self.store.idsOf(cht.list_data);
-                                infer_keys[infer_count.*] = self.ast_ref.tokenText(
-                                    self.ast_ref.nodeMainToken(param_node));
+                                infer_keys[infer_count.*] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(param_node));
                                 infer_vals[infer_count.*] = if (elems.len > 0) elems[0] else tymod.ID_UNKNOWN;
                                 infer_count.* += 1;
                             }
@@ -15063,8 +15427,7 @@ pub const Checker = struct {
                             const param_node = self.ast_ref.nodeData(an).lhs;
                             if (param_node != .none and infer_count.* < infer_keys.len) {
                                 const check_args = self.store.idsOf(cht.list_data);
-                                infer_keys[infer_count.*] = self.ast_ref.tokenText(
-                                    self.ast_ref.nodeMainToken(param_node));
+                                infer_keys[infer_count.*] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(param_node));
                                 infer_vals[infer_count.*] = if (check_args.len > 0) check_args[0] else tymod.ID_UNKNOWN;
                                 infer_count.* += 1;
                             }
@@ -15080,7 +15443,7 @@ pub const Checker = struct {
             const cht = self.store.get(check_ty);
             if (cht.kind == .function_t) {
                 const d = self.ast_ref.nodeData(n);
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
                 if (fd.body != .none) {
                     var ret_n = fd.body;
                     while (self.ast_ref.nodeTag(ret_n) == .ts_parenthesized_type)
@@ -15089,8 +15452,7 @@ pub const Checker = struct {
                         const param_node = self.ast_ref.nodeData(ret_n).lhs;
                         if (param_node != .none and infer_count.* < infer_keys.len) {
                             const sigs = self.store.signaturesOf(cht.signatures);
-                            infer_keys[infer_count.*] = self.ast_ref.tokenText(
-                                self.ast_ref.nodeMainToken(param_node));
+                            infer_keys[infer_count.*] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(param_node));
                             infer_vals[infer_count.*] = if (sigs.len > 0) sigs[0].return_type else tymod.ID_UNKNOWN;
                             infer_count.* += 1;
                         }
@@ -15111,15 +15473,14 @@ pub const Checker = struct {
                 };
                 var all_infer = true;
                 for (slice, 0..) |raw, ei| {
-                    var elem_n: NodeIndex = @enumFromInt(raw);
+                    var elem_n: NodeIndex = @fromBackingInt(@intCast(raw));
                     while (self.ast_ref.nodeTag(elem_n) == .ts_parenthesized_type)
                         elem_n = self.ast_ref.nodeData(elem_n).lhs;
                     const elem_tag = self.ast_ref.nodeTag(elem_n);
                     if (elem_tag == .ts_infer_type) {
                         const param_node = self.ast_ref.nodeData(elem_n).lhs;
                         if (param_node != .none and infer_count.* < infer_keys.len) {
-                            infer_keys[infer_count.*] = self.ast_ref.tokenText(
-                                self.ast_ref.nodeMainToken(param_node));
+                            infer_keys[infer_count.*] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(param_node));
                             // Bind to check_ty element at same index, or ID_UNKNOWN for rest.
                             infer_vals[infer_count.*] = if (ei < check_elems.len)
                                 check_elems[ei]
@@ -15169,8 +15530,13 @@ pub const Checker = struct {
             var infer_count: usize = 0;
 
             const matched = self.matchConditionalExtends(
-                member_ty, extends_node, keys, vals,
-                &infer_keys_buf, &infer_vals_buf, &infer_count,
+                member_ty,
+                extends_node,
+                keys,
+                vals,
+                &infer_keys_buf,
+                &infer_vals_buf,
+                &infer_count,
             );
 
             const branch_ty: TypeId = switch (matched) {
@@ -15179,9 +15545,17 @@ pub const Checker = struct {
                     var mk: [8][]const u8 = undefined;
                     var mv: [8]TypeId = undefined;
                     var nm: usize = 0;
-                    for (keys, vals) |k, v| { if (nm >= mk.len) break; mk[nm] = k; mv[nm] = v; nm += 1; }
+                    for (keys, vals) |k, v| {
+                        if (nm >= mk.len) break;
+                        mk[nm] = k;
+                        mv[nm] = v;
+                        nm += 1;
+                    }
                     for (infer_keys_buf[0..infer_count], infer_vals_buf[0..infer_count]) |k, v| {
-                        if (nm >= mk.len) break; mk[nm] = k; mv[nm] = v; nm += 1;
+                        if (nm >= mk.len) break;
+                        mk[nm] = k;
+                        mv[nm] = v;
+                        nm += 1;
                     }
                     break :blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                 },
@@ -15194,9 +15568,17 @@ pub const Checker = struct {
                         var mk: [8][]const u8 = undefined;
                         var mv: [8]TypeId = undefined;
                         var nm: usize = 0;
-                        for (keys, vals) |k, v| { if (nm >= mk.len) break; mk[nm] = k; mv[nm] = v; nm += 1; }
+                        for (keys, vals) |k, v| {
+                            if (nm >= mk.len) break;
+                            mk[nm] = k;
+                            mv[nm] = v;
+                            nm += 1;
+                        }
                         for (infer_keys_buf[0..infer_count], infer_vals_buf[0..infer_count]) |k, v| {
-                            if (nm >= mk.len) break; mk[nm] = k; mv[nm] = v; nm += 1;
+                            if (nm >= mk.len) break;
+                            mk[nm] = k;
+                            mv[nm] = v;
+                            nm += 1;
                         }
                         break :a_blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                     };
@@ -15263,7 +15645,7 @@ pub const Checker = struct {
         if (self.ast_ref.nodeTag(decl) != .ts_type_alias_decl) return null;
         const d = self.ast_ref.nodeData(decl);
         if (d.lhs == .none) return null;
-        const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(d.lhs));
+        const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(d.lhs));
         if (!self.aliasBodyIsComputed(ad.type_node)) return null;
         if (ad.type_params_end <= ad.type_params or
             ad.type_params_end > self.ast_ref.extra_data.len) return null;
@@ -15274,7 +15656,7 @@ pub const Checker = struct {
         if (n == 0) return null;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[ad.type_params + i]);
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + i]));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) return null;
             keys_buf[i] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             vals_buf[i] = args[i];
@@ -15308,7 +15690,7 @@ pub const Checker = struct {
         if (ad.type_params_end <= ad.type_params) return null;
         const ref_rhs = self.ast_ref.nodeData(ref_node).rhs;
         if (ref_rhs == .none) return null;
-        const arg_range = self.ast_ref.extraData(ast.SubRange, @intFromEnum(ref_rhs));
+        const arg_range = self.ast_ref.extraData(ast.SubRange, @backingInt(ref_rhs));
         if (arg_range.end <= arg_range.start) return null;
         var keys_buf: [4][]const u8 = undefined;
         var vals_buf: [4]TypeId = undefined;
@@ -15318,8 +15700,8 @@ pub const Checker = struct {
         const n = @min(@min(tp_count, arg_count), keys_buf.len);
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[ad.type_params + i]);
-            const arg: NodeIndex = @enumFromInt(self.ast_ref.extra_data[arg_range.start + i]);
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + i]));
+            const arg: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[arg_range.start + i]));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
             keys_buf[nsub] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             // A free type parameter as the argument (e.g. `Extractor<D>` where D
@@ -15367,11 +15749,11 @@ pub const Checker = struct {
         }
         if (tag == .ts_union_type or tag == .ts_intersection_type) {
             const d = self.ast_ref.nodeData(n);
-            const s = @intFromEnum(d.lhs);
-            const e = @intFromEnum(d.rhs);
+            const s = @backingInt(d.lhs);
+            const e = @backingInt(d.rhs);
             if (e > s and e <= self.ast_ref.extra_data.len) {
                 for (self.ast_ref.extra_data[s..e]) |raw| {
-                    const m: NodeIndex = @enumFromInt(raw);
+                    const m: NodeIndex = @fromBackingInt(@intCast(raw));
                     if (typeNodeReferencesUnresolved(self, m)) return true;
                 }
             }
@@ -15396,8 +15778,15 @@ pub const Checker = struct {
         // Primitive kind match.
         if (s.kind == t.kind) {
             switch (s.kind) {
-                .number, .string, .boolean, .bigint, .symbol,
-                .null_t, .undefined_t, .void_t, .object_keyword,
+                .number,
+                .string,
+                .boolean,
+                .bigint,
+                .symbol,
+                .null_t,
+                .undefined_t,
+                .void_t,
+                .object_keyword,
                 => return .yes,
                 else => {},
             }
@@ -15448,8 +15837,15 @@ pub const Checker = struct {
 
     fn isScalarPrimKind(k: tymod.TypeKind) bool {
         return switch (k) {
-            .number, .string, .boolean, .bigint, .symbol,
-            .number_literal, .string_literal, .boolean_literal, .bigint_literal,
+            .number,
+            .string,
+            .boolean,
+            .bigint,
+            .symbol,
+            .number_literal,
+            .string_literal,
+            .boolean_literal,
+            .bigint_literal,
             => true,
             else => false,
         };
@@ -15523,7 +15919,9 @@ pub const Checker = struct {
         if (s.kind == .union_t) {
             var any_unknown = false;
             for (self.store.idsOf(s.list_data)) |m| switch (self.structuralAssignable(m, target, depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             };
             return if (any_unknown) .unknown else .yes;
         }
@@ -15531,7 +15929,9 @@ pub const Checker = struct {
         if (t.kind == .union_t) {
             var any_unknown = false;
             for (self.store.idsOf(t.list_data)) |m| switch (self.structuralAssignable(source, m, depth + 1)) {
-                .yes => return .yes, .unknown => any_unknown = true, .no => {},
+                .yes => return .yes,
+                .unknown => any_unknown = true,
+                .no => {},
             };
             return if (any_unknown) .unknown else .no;
         }
@@ -15539,7 +15939,9 @@ pub const Checker = struct {
         if (t.kind == .intersection_t) {
             var any_unknown = false;
             for (self.store.idsOf(t.list_data)) |m| switch (self.structuralAssignable(source, m, depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             };
             return if (any_unknown) .unknown else .yes;
         }
@@ -15547,14 +15949,23 @@ pub const Checker = struct {
         if (s.kind == .intersection_t) {
             var any_unknown = false;
             for (self.store.idsOf(s.list_data)) |m| switch (self.structuralAssignable(m, target, depth + 1)) {
-                .yes => return .yes, .unknown => any_unknown = true, .no => {},
+                .yes => return .yes,
+                .unknown => any_unknown = true,
+                .no => {},
             };
             return if (any_unknown) .unknown else .no;
         }
         // Same-kind primitives.
         if (s.kind == t.kind) switch (s.kind) {
-            .number, .string, .boolean, .bigint, .symbol,
-            .null_t, .undefined_t, .void_t, .object_keyword,
+            .number,
+            .string,
+            .boolean,
+            .bigint,
+            .symbol,
+            .null_t,
+            .undefined_t,
+            .void_t,
+            .object_keyword,
             => return .yes,
             else => {},
         };
@@ -15578,14 +15989,19 @@ pub const Checker = struct {
             var any_unknown = false;
             for (self.store.propsOf(t.object_props)) |tp| {
                 var sp_opt: ?tymod.ObjectProp = null;
-                for (s_props) |sp| if (std.mem.eql(u8, sp.name, tp.name)) { sp_opt = sp; break; };
+                for (s_props) |sp| if (std.mem.eql(u8, sp.name, tp.name)) {
+                    sp_opt = sp;
+                    break;
+                };
                 const sp = sp_opt orelse {
                     if (tp.optional) continue;
                     return .no; // missing required prop
                 };
                 if (sp.optional and !tp.optional) return .no;
                 switch (self.structuralAssignable(sp.type_id, tp.type_id, depth + 1)) {
-                    .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                    .yes => {},
+                    .no => return .no,
+                    .unknown => any_unknown = true,
                 }
             }
             return if (any_unknown) .unknown else .yes;
@@ -15618,7 +16034,9 @@ pub const Checker = struct {
             if (se.len != te.len) return .no;
             var any_unknown = false;
             for (se, te) |a, bb| switch (self.structuralAssignable(a, bb, depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             };
             return if (any_unknown) .unknown else .yes;
         }
@@ -15628,7 +16046,9 @@ pub const Checker = struct {
             if (te.len == 0) return .unknown;
             var any_unknown = false;
             for (se) |e| switch (self.structuralAssignable(e, te[0], depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             };
             return if (any_unknown) .unknown else .yes;
         }
@@ -15640,7 +16060,9 @@ pub const Checker = struct {
             if (sa.len != ta.len) return .unknown;
             var any_unknown = false;
             for (sa, ta) |a, bb| switch (self.structuralAssignable(a, bb, depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             };
             return if (any_unknown) .unknown else .yes;
         }
@@ -15659,10 +16081,14 @@ pub const Checker = struct {
             if (t_params.len > s_params.len) return .no;
             var any_unknown = false;
             for (t_params, 0..) |tp, i| switch (self.structuralAssignable(tp, s_params[i], depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             };
             switch (self.structuralAssignable(s_sigs[0].return_type, t_sigs[0].return_type, depth + 1)) {
-                .yes => {}, .no => return .no, .unknown => any_unknown = true,
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
             }
             return if (any_unknown) .unknown else .yes;
         }
@@ -15891,9 +16317,9 @@ pub const Checker = struct {
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
         // SubRange layout for ts_mapped_type: [key_param, constraint, as_type, value_type]
         if (slice.len < 4) return tymod.ID_UNKNOWN;
-        const constraint: NodeIndex = @enumFromInt(slice[1]);
-        const as_type: NodeIndex = @enumFromInt(slice[2]);
-        const value_type: NodeIndex = @enumFromInt(slice[3]);
+        const constraint: NodeIndex = @fromBackingInt(@intCast(slice[1]));
+        const as_type: NodeIndex = @fromBackingInt(@intCast(slice[2]));
+        const value_type: NodeIndex = @fromBackingInt(@intCast(slice[3]));
         if (constraint == .none or value_type == .none) return tymod.ID_UNKNOWN;
         // `as` clause: `as never` → empty object; `as Expr` → open sentinel.
         if (as_type != .none) {
@@ -15919,7 +16345,7 @@ pub const Checker = struct {
             const is_generic = ck.kind == .type_param or
                 (ck.kind == .type_ref and std.mem.startsWith(u8, ck.name, "keyof "));
             if (is_generic) {
-                const key_param: NodeIndex = @enumFromInt(slice[0]);
+                const key_param: NodeIndex = @fromBackingInt(@intCast(slice[0]));
                 if (self.mappedTypeDisplay(key_param, c_ty, value_type, mods)) |d| return d;
             }
         }
@@ -16009,10 +16435,10 @@ pub const Checker = struct {
         const data = self.ast_ref.nodeData(ty_node);
         const slice = self.directRange(data.lhs, data.rhs) orelse return null;
         if (slice.len < 4) return null;
-        const key_param: NodeIndex = @enumFromInt(slice[0]);
-        const constraint: NodeIndex = @enumFromInt(slice[1]);
-        const as_type: NodeIndex = @enumFromInt(slice[2]);
-        const value_type: NodeIndex = @enumFromInt(slice[3]);
+        const key_param: NodeIndex = @fromBackingInt(@intCast(slice[0]));
+        const constraint: NodeIndex = @fromBackingInt(@intCast(slice[1]));
+        const as_type: NodeIndex = @fromBackingInt(@intCast(slice[2]));
+        const value_type: NodeIndex = @fromBackingInt(@intCast(slice[3]));
         if (constraint == .none or value_type == .none) return null;
         if (as_type != .none) return null; // key remapping — defer
         const kp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key_param));
@@ -16118,7 +16544,7 @@ pub const Checker = struct {
             if (self.decl_index.primaryDecl(name)) |decl| {
                 if (self.ast_ref.nodeTag(decl) == .ts_type_alias_decl) {
                     const dd = self.ast_ref.nodeData(decl);
-                    const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                    const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
                     return self.collectStringLiteralKeys(ad.type_node, out, start);
                 }
                 return null;
@@ -16136,7 +16562,7 @@ pub const Checker = struct {
             const members = self.directRange(d.lhs, d.rhs) orelse return null;
             var pos = start;
             for (members) |raw_idx| {
-                const member: NodeIndex = @enumFromInt(raw_idx);
+                const member: NodeIndex = @fromBackingInt(@intCast(raw_idx));
                 pos = self.collectStringLiteralKeys(member, out, pos) orelse return null;
             }
             return pos;
@@ -16147,7 +16573,7 @@ pub const Checker = struct {
             const decl = self.decl_index.primaryDecl(name) orelse return null;
             if (self.ast_ref.nodeTag(decl) != .ts_type_alias_decl) return null;
             const dd = self.ast_ref.nodeData(decl);
-            const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+            const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
             return self.collectStringLiteralKeys(ad.type_node, out, start);
         }
         return null;
@@ -16281,14 +16707,15 @@ pub const Checker = struct {
         const void_fn = try h.fnType(tymod.ID_VOID);
         const rest_void_fn = try h.fnTypeRestAnyArray(tymod.ID_VOID);
         const console_methods_rest = [_][]const u8{
-            "log", "error", "warn", "info", "debug", "trace",
+            "log", "error",  "warn",  "info", "debug", "trace",
             "dir", "dirxml", "table",
         };
         const console_methods_void = [_][]const u8{
-            "group", "groupEnd", "groupCollapsed",
-            "time", "timeEnd", "timeLog",
-            "count", "countReset", "clear", "assert", "profile",
-            "profileEnd", "timeStamp",
+            "group",     "groupEnd",   "groupCollapsed",
+            "time",      "timeEnd",    "timeLog",
+            "count",     "countReset", "clear",
+            "assert",    "profile",    "profileEnd",
+            "timeStamp",
         };
         const console_method_count = console_methods_rest.len + console_methods_void.len;
         var console_props: [console_method_count]tymod.ObjectProp = undefined;
@@ -16318,11 +16745,12 @@ pub const Checker = struct {
         // () => number — random.
         const num_fn = try h.fnType(tymod.ID_NUMBER);
         const math_1arg = [_][]const u8{
-            "floor", "ceil", "round", "trunc", "abs",
-            "sign", "sqrt", "cbrt", "exp", "log", "log2", "log10",
-            "log1p", "expm1", "sin", "cos", "tan", "asin", "acos",
-            "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
-            "fround", "clz32",
+            "floor", "ceil",   "round", "trunc", "abs",
+            "sign",  "sqrt",   "cbrt",  "exp",   "log",
+            "log2",  "log10",  "log1p", "expm1", "sin",
+            "cos",   "tan",    "asin",  "acos",  "atan",
+            "sinh",  "cosh",   "tanh",  "asinh", "acosh",
+            "atanh", "fround", "clz32",
         };
         const math_2arg = [_][]const u8{ "pow", "atan2", "imul" };
         const math_variadic = [_][]const u8{ "min", "max", "hypot" };
@@ -16443,8 +16871,8 @@ pub const Checker = struct {
         // (tsc renders the constructor-interface name). `new Error()` resolves
         // name-based via classOrLibInstance, independent of this value type.
         for ([_][]const u8{
-            "Error", "TypeError", "RangeError", "SyntaxError",
-            "ReferenceError", "URIError", "EvalError", "AggregateError",
+            "Error",          "TypeError", "RangeError", "SyntaxError",
+            "ReferenceError", "URIError",  "EvalError",  "AggregateError",
         }) |ename| {
             const ctor_name = try std.fmt.allocPrint(self.gpa, "{s}Constructor", .{ename});
             const ctor_ty = self.pooledTypeRefOwned(ctor_name) orelse return error.OutOfMemory;
@@ -16453,21 +16881,21 @@ pub const Checker = struct {
 
         // Object — static namespace with commonly-needed methods.
         const object_props = [_]tymod.ObjectProp{
-            .{ .name = "keys",                     .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "values",                   .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "entries",                  .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "assign",                   .type_id = try h.fnType(tymod.ID_ANY) },
-            .{ .name = "freeze",                   .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "isFrozen",                 .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_BOOLEAN) },
-            .{ .name = "create",                   .type_id = try h.fnType(tymod.ID_ANY) },
-            .{ .name = "getPrototypeOf",           .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "setPrototypeOf",           .type_id = try h.fnType(tymod.ID_ANY) },
-            .{ .name = "defineProperty",           .type_id = try h.fnType(tymod.ID_ANY) },
-            .{ .name = "getOwnPropertyNames",      .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "keys", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "values", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "entries", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "assign", .type_id = try h.fnType(tymod.ID_ANY) },
+            .{ .name = "freeze", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "isFrozen", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_BOOLEAN) },
+            .{ .name = "create", .type_id = try h.fnType(tymod.ID_ANY) },
+            .{ .name = "getPrototypeOf", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "setPrototypeOf", .type_id = try h.fnType(tymod.ID_ANY) },
+            .{ .name = "defineProperty", .type_id = try h.fnType(tymod.ID_ANY) },
+            .{ .name = "getOwnPropertyNames", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
             .{ .name = "getOwnPropertyDescriptor", .type_id = try h.fnType(tymod.ID_ANY) },
-            .{ .name = "hasOwn",                   .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY, tymod.ID_STRING}, tymod.ID_BOOLEAN) },
-            .{ .name = "fromEntries",              .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "is",                       .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY, tymod.ID_ANY}, tymod.ID_BOOLEAN) },
+            .{ .name = "hasOwn", .type_id = try h.fnTypeWithParams(&.{ tymod.ID_ANY, tymod.ID_STRING }, tymod.ID_BOOLEAN) },
+            .{ .name = "fromEntries", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "is", .type_id = try h.fnTypeWithParams(&.{ tymod.ID_ANY, tymod.ID_ANY }, tymod.ID_BOOLEAN) },
         };
         const object_ty = try h.objType(&object_props);
         try self.global_value_types.put(self.gpa, "__Object_struct", object_ty);
@@ -16477,8 +16905,8 @@ pub const Checker = struct {
         // Array — static namespace (instance methods resolved per-expression).
         const array_props = [_]tymod.ObjectProp{
             .{ .name = "isArray", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_BOOLEAN) },
-            .{ .name = "from",    .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
-            .{ .name = "of",      .type_id = try h.fnType(tymod.ID_ANY) },
+            .{ .name = "from", .type_id = try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY) },
+            .{ .name = "of", .type_id = try h.fnType(tymod.ID_ANY) },
         };
         const array_ty = try h.objType(&array_props);
         try self.global_value_types.put(self.gpa, "__Array_struct", array_ty);
@@ -16486,37 +16914,37 @@ pub const Checker = struct {
         try self.natively_bound_type_ids.put(self.gpa, array_ty, {});
 
         // Collection constructors — named type refs so isBuiltinSymbolLike works.
-        try self.global_value_types.put(self.gpa, "Map",     try self.store.typeRef("MapConstructor",     &.{}));
-        try self.global_value_types.put(self.gpa, "Set",     try self.store.typeRef("SetConstructor",     &.{}));
+        try self.global_value_types.put(self.gpa, "Map", try self.store.typeRef("MapConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "Set", try self.store.typeRef("SetConstructor", &.{}));
         try self.global_value_types.put(self.gpa, "WeakMap", try self.store.typeRef("WeakMapConstructor", &.{}));
         try self.global_value_types.put(self.gpa, "WeakSet", try self.store.typeRef("WeakSetConstructor", &.{}));
         try self.global_value_types.put(self.gpa, "WeakRef", try self.store.typeRef("WeakRefConstructor", &.{}));
         try self.global_value_types.put(self.gpa, "FinalizationRegistry", try self.store.typeRef("FinalizationRegistry", &.{}));
-        try self.global_value_types.put(self.gpa, "Symbol",  try self.store.typeRef("SymbolConstructor",  &.{}));
-        try self.global_value_types.put(self.gpa, "Proxy",   try self.store.typeRef("ProxyConstructor",   &.{}));
-        try self.global_value_types.put(self.gpa, "Reflect", try self.store.typeRef("typeof Reflect",      &.{}));
-        try self.global_value_types.put(self.gpa, "Date",    try self.store.typeRef("DateConstructor",    &.{}));
-        try self.global_value_types.put(self.gpa, "RegExp",  try self.store.typeRef("RegExpConstructor",  &.{}));
-        try self.global_value_types.put(self.gpa, "URL",     try self.store.typeRef("URLConstructor",     &.{}));
-        try self.global_value_types.put(self.gpa, "URLSearchParams",     try self.store.typeRef("URLSearchParamsConstructor", &.{}));
-        try self.global_value_types.put(self.gpa, "AbortController",     try self.store.typeRef("AbortController",            &.{}));
-        try self.global_value_types.put(self.gpa, "AbortSignal",         try self.store.typeRef("AbortSignal",                &.{}));
-        try self.global_value_types.put(self.gpa, "TextEncoder",         try self.store.typeRef("TextEncoder",                &.{}));
-        try self.global_value_types.put(self.gpa, "TextDecoder",         try self.store.typeRef("TextDecoder",                &.{}));
-        try self.global_value_types.put(self.gpa, "SharedArrayBuffer",   try self.store.typeRef("SharedArrayBuffer",          &.{}));
-        try self.global_value_types.put(self.gpa, "Atomics",             try self.store.typeRef("Atomics",                    &.{}));
-        try self.global_value_types.put(self.gpa, "Buffer",              try self.store.typeRef("BufferConstructor",          &.{}));
+        try self.global_value_types.put(self.gpa, "Symbol", try self.store.typeRef("SymbolConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "Proxy", try self.store.typeRef("ProxyConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "Reflect", try self.store.typeRef("typeof Reflect", &.{}));
+        try self.global_value_types.put(self.gpa, "Date", try self.store.typeRef("DateConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "RegExp", try self.store.typeRef("RegExpConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "URL", try self.store.typeRef("URLConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "URLSearchParams", try self.store.typeRef("URLSearchParamsConstructor", &.{}));
+        try self.global_value_types.put(self.gpa, "AbortController", try self.store.typeRef("AbortController", &.{}));
+        try self.global_value_types.put(self.gpa, "AbortSignal", try self.store.typeRef("AbortSignal", &.{}));
+        try self.global_value_types.put(self.gpa, "TextEncoder", try self.store.typeRef("TextEncoder", &.{}));
+        try self.global_value_types.put(self.gpa, "TextDecoder", try self.store.typeRef("TextDecoder", &.{}));
+        try self.global_value_types.put(self.gpa, "SharedArrayBuffer", try self.store.typeRef("SharedArrayBuffer", &.{}));
+        try self.global_value_types.put(self.gpa, "Atomics", try self.store.typeRef("Atomics", &.{}));
+        try self.global_value_types.put(self.gpa, "Buffer", try self.store.typeRef("BufferConstructor", &.{}));
 
         // Timer functions.
-        try self.global_value_types.put(self.gpa, "setTimeout",            try h.fnTypeWithParams(&.{tymod.ID_ANY, tymod.ID_NUMBER}, tymod.ID_NUMBER));
-        try self.global_value_types.put(self.gpa, "setInterval",           try h.fnTypeWithParams(&.{tymod.ID_ANY, tymod.ID_NUMBER}, tymod.ID_NUMBER));
-        try self.global_value_types.put(self.gpa, "clearTimeout",          try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
-        try self.global_value_types.put(self.gpa, "clearInterval",         try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
-        try self.global_value_types.put(self.gpa, "queueMicrotask",        try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_VOID));
-        try self.global_value_types.put(self.gpa, "setImmediate",          try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_NUMBER));
-        try self.global_value_types.put(self.gpa, "clearImmediate",        try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
+        try self.global_value_types.put(self.gpa, "setTimeout", try h.fnTypeWithParams(&.{ tymod.ID_ANY, tymod.ID_NUMBER }, tymod.ID_NUMBER));
+        try self.global_value_types.put(self.gpa, "setInterval", try h.fnTypeWithParams(&.{ tymod.ID_ANY, tymod.ID_NUMBER }, tymod.ID_NUMBER));
+        try self.global_value_types.put(self.gpa, "clearTimeout", try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
+        try self.global_value_types.put(self.gpa, "clearInterval", try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
+        try self.global_value_types.put(self.gpa, "queueMicrotask", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_VOID));
+        try self.global_value_types.put(self.gpa, "setImmediate", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_NUMBER));
+        try self.global_value_types.put(self.gpa, "clearImmediate", try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
         try self.global_value_types.put(self.gpa, "requestAnimationFrame", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_NUMBER));
-        try self.global_value_types.put(self.gpa, "cancelAnimationFrame",  try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
+        try self.global_value_types.put(self.gpa, "cancelAnimationFrame", try h.fnTypeWithParams(&.{tymod.ID_NUMBER}, tymod.ID_VOID));
 
         // Fetch API — `fetch(…)` → `Promise<Response>`, built lazily in
         // inferCallReturn (setup-time typeRefs hit the intern-rehash hazard).
@@ -16525,8 +16953,8 @@ pub const Checker = struct {
         // URI encoding / decoding.
         try self.global_value_types.put(self.gpa, "encodeURIComponent", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_STRING));
         try self.global_value_types.put(self.gpa, "decodeURIComponent", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_STRING));
-        try self.global_value_types.put(self.gpa, "encodeURI",          try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_STRING));
-        try self.global_value_types.put(self.gpa, "decodeURI",          try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_STRING));
+        try self.global_value_types.put(self.gpa, "encodeURI", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_STRING));
+        try self.global_value_types.put(self.gpa, "decodeURI", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_STRING));
 
         // Base64.
         try self.global_value_types.put(self.gpa, "atob", try h.fnTypeWithParams(&.{tymod.ID_STRING}, tymod.ID_STRING));
@@ -16534,7 +16962,7 @@ pub const Checker = struct {
 
         // Miscellaneous.
         try self.global_value_types.put(self.gpa, "structuredClone", try h.fnTypeWithParams(&.{tymod.ID_ANY}, tymod.ID_ANY));
-        try self.global_value_types.put(self.gpa, "eval",             try h.fnTypeNamed(&.{tymod.ID_STRING}, &.{"x"}, tymod.ID_ANY));
+        try self.global_value_types.put(self.gpa, "eval", try h.fnTypeNamed(&.{tymod.ID_STRING}, &.{"x"}, tymod.ID_ANY));
 
         // Temporal (lib.esnext): the namespace value renders `typeof Temporal`.
         try self.global_value_types.put(self.gpa, "Temporal", try self.store.typeRef("typeof Temporal", &.{}));
@@ -16550,8 +16978,8 @@ pub const Checker = struct {
             // they're lib-target-dependent (esnext/es2020+), so tsc types them
             // `any` in the many corpus cases compiled against older libs.
             const typed_arrays = [_][]const u8{
-                "Int8Array",  "Uint8Array",  "Uint8ClampedArray",
-                "Int16Array", "Uint16Array", "Int32Array",
+                "Int8Array",   "Uint8Array",   "Uint8ClampedArray",
+                "Int16Array",  "Uint16Array",  "Int32Array",
                 "Uint32Array", "Float32Array", "Float64Array",
                 "ArrayBuffer", "DataView",
             };
@@ -16560,7 +16988,7 @@ pub const Checker = struct {
             }
             // BigInt64Array / BigUint64Array — lib.es2020+; older targets lack
             // them (tsc types the bare global `any`).
-            if (@intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2020)) {
+            if (@backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2020)) {
                 inline for (.{ "BigInt64Array", "BigUint64Array" }) |ta| {
                     try self.global_value_types.put(self.gpa, ta, try self.store.typeRef(ta ++ "Constructor", &.{}));
                 }
@@ -16570,16 +16998,16 @@ pub const Checker = struct {
         // DOM singleton globals (lib.dom.d.ts) — named type_refs so member
         // access resolves through libTypeRefProperty / the facade.  Only the
         // bare singleton value is typed; structural members stay lazy.
-        try self.global_value_types.put(self.gpa, "document",    try self.store.typeRef("Document",    &.{}));
+        try self.global_value_types.put(self.gpa, "document", try self.store.typeRef("Document", &.{}));
         try self.global_value_types.put(self.gpa, "performance", try self.store.typeRef("Performance", &.{}));
-        try self.global_value_types.put(self.gpa, "navigator",   try self.store.typeRef("Navigator",   &.{}));
+        try self.global_value_types.put(self.gpa, "navigator", try self.store.typeRef("Navigator", &.{}));
 
         // Node.js globals.
-        try self.global_value_types.put(self.gpa, "__dirname",  tymod.ID_STRING);
+        try self.global_value_types.put(self.gpa, "__dirname", tymod.ID_STRING);
         try self.global_value_types.put(self.gpa, "__filename", tymod.ID_STRING);
-        try self.global_value_types.put(self.gpa, "require",    tymod.ID_ANY);
-        try self.global_value_types.put(self.gpa, "module",     tymod.ID_ANY);
-        try self.global_value_types.put(self.gpa, "exports",    tymod.ID_ANY);
+        try self.global_value_types.put(self.gpa, "require", tymod.ID_ANY);
+        try self.global_value_types.put(self.gpa, "module", tymod.ID_ANY);
+        try self.global_value_types.put(self.gpa, "exports", tymod.ID_ANY);
     }
 
     /// Append `node` to the value-declaration index under `name`.
@@ -16591,45 +17019,37 @@ pub const Checker = struct {
 
     fn buildKnownTypeNames(self: *Checker) !void {
         const lib_types = [_][]const u8{
-            "Array", "ReadonlyArray", "Promise", "Map", "Set", "WeakMap", "WeakSet",
-            "Date", "RegExp", "Error", "TypeError", "RangeError", "SyntaxError",
-            "ReferenceError", "URIError", "EvalError", "AggregateError",
-            "Function", "Object", "Symbol", "BigInt", "JSON", "Math",
+            "Array",             "ReadonlyArray",         "Promise",               "Map",                  "Set",                   "WeakMap",       "WeakSet",
+            "Date",              "RegExp",                "Error",                 "TypeError",            "RangeError",            "SyntaxError",   "ReferenceError",
+            "URIError",          "EvalError",             "AggregateError",        "Function",             "Object",                "Symbol",        "BigInt",
+            "JSON",              "Math",
             // Wrapper-object types for primitives — type-annotation
             // positions like `foo: Number` should resolve to a
             // `type_ref` named after the wrapper rather than the
             // `error_t` fallback that would suppress rule analysis.
-            "Number", "String", "Boolean",
-            "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray",
-            "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
-            "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
-            "Iterable", "AsyncIterable", "IterableIterator", "AsyncIterator",
-            "Iterator", "Generator", "AsyncGenerator", "AsyncIterableIterator",
-            "Record", "Partial", "Required", "Readonly", "Pick", "Omit",
-            "Exclude", "Extract", "Parameters", "ReturnType",
-            "ConstructorParameters", "InstanceType", "NonNullable", "Awaited",
-            "ThisType", "NoInfer", "ThisParameterType", "OmitThisParameter",
-            "Uppercase", "Lowercase", "Capitalize", "Uncapitalize",
-            "ArrayLike", "PropertyKey", "PropertyDescriptor", "PropertyDescriptorMap",
-            "TemplateStringsArray", "Buffer", "URL", "URLSearchParams",
-            "Element", "HTMLElement", "Node", "Event", "Window", "Document",
-            "console", "process",
-            "WeakRef", "FinalizationRegistry",
-            "AbortController", "AbortSignal",
-            "TextEncoder", "TextDecoder",
-            "SharedArrayBuffer", "Atomics", "Reflect",
+                             "Number",                "String",               "Boolean",               "ArrayBuffer",   "DataView",
+            "Int8Array",         "Uint8Array",            "Uint8ClampedArray",     "Int16Array",           "Uint16Array",           "Int32Array",    "Uint32Array",
+            "Float32Array",      "Float64Array",          "BigInt64Array",         "BigUint64Array",       "Iterable",              "AsyncIterable", "IterableIterator",
+            "AsyncIterator",     "Iterator",              "Generator",             "AsyncGenerator",       "AsyncIterableIterator", "Record",        "Partial",
+            "Required",          "Readonly",              "Pick",                  "Omit",                 "Exclude",               "Extract",       "Parameters",
+            "ReturnType",        "ConstructorParameters", "InstanceType",          "NonNullable",          "Awaited",               "ThisType",      "NoInfer",
+            "ThisParameterType", "OmitThisParameter",     "Uppercase",             "Lowercase",            "Capitalize",            "Uncapitalize",  "ArrayLike",
+            "PropertyKey",       "PropertyDescriptor",    "PropertyDescriptorMap", "TemplateStringsArray", "Buffer",                "URL",           "URLSearchParams",
+            "Element",           "HTMLElement",           "Node",                  "Event",                "Window",                "Document",      "console",
+            "process",           "WeakRef",               "FinalizationRegistry",  "AbortController",      "AbortSignal",           "TextEncoder",   "TextDecoder",
+            "SharedArrayBuffer", "Atomics",               "Reflect",
         };
         for (lib_types) |name| try self.known_type_names.put(self.gpa, name, {});
 
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const tag = self.ast_ref.nodeTag(ni);
             const data = self.ast_ref.nodeData(ni);
             switch (tag) {
                 .ts_type_alias_decl => {
-                    const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
+                    const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(data.lhs));
                     const name = self.ast_ref.tokenText(ad.name);
                     try self.known_type_names.put(self.gpa, name, {});
                     // type_decl_nodes (primary) is derived later from
@@ -16637,13 +17057,13 @@ pub const Checker = struct {
                     self.registerScopedDecl(name, ni);
                 },
                 .ts_interface_decl => {
-                    const id = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(data.lhs));
+                    const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs));
                     const name = self.ast_ref.tokenText(id.name);
                     try self.known_type_names.put(self.gpa, name, {});
                     self.registerScopedDecl(name, ni);
                 },
                 .ts_enum_decl => {
-                    const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(data.lhs));
+                    const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(data.lhs));
                     const enum_name = self.ast_ref.tokenText(ed.name);
                     try self.known_type_names.put(self.gpa, enum_name, {});
                     self.registerScopedDecl(enum_name, ni);
@@ -16654,7 +17074,7 @@ pub const Checker = struct {
                     // AFTER derivation, not inline during this scan.
                 },
                 .class_decl => {
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
                     if (cd.name != .none) {
                         const tok = self.ast_ref.nodeMainToken(cd.name);
                         const name = self.ast_ref.tokenText(tok);
@@ -16683,10 +17103,9 @@ pub const Checker = struct {
                         try self.appendValueDecl(self.ast_ref.tokenText(self.ast_ref.nodeMainToken(data.lhs)), ni);
                     }
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .ts_declare_function => {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {
                     if (data.lhs != .none) {
-                        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                         if (fd.name != .none) {
                             try self.appendValueDecl(self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name)), ni);
                         }
@@ -16712,7 +17131,7 @@ pub const Checker = struct {
                                     }
                                     // The call's first argument is the lone
                                     // string_literal child created before it.
-                                    const arg_node: NodeIndex = @enumFromInt(data.rhs.toInt() - 1);
+                                    const arg_node: NodeIndex = @fromBackingInt(@intCast(data.rhs.toInt() - 1));
                                     if (self.ast_ref.nodeTag(arg_node) == .string_literal) {
                                         const raw_arg = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(arg_node));
                                         if (raw_arg.len >= 2 and (raw_arg[0] == '\'' or raw_arg[0] == '"'))
@@ -16746,7 +17165,7 @@ pub const Checker = struct {
                         }
                         continue;
                     }
-                    const idata = self.ast_ref.extraData(ast.ImportData, @intFromEnum(data.lhs));
+                    const idata = self.ast_ref.extraData(ast.ImportData, @backingInt(data.lhs));
                     // Get unquoted module specifier from the string_literal source node.
                     const raw_module = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(idata.source));
                     const module_spec: []const u8 = if (raw_module.len >= 2 and
@@ -16756,7 +17175,7 @@ pub const Checker = struct {
                         raw_module;
                     if (idata.specifiers_end > idata.specifiers_start) {
                         for (self.ast_ref.extra_data[idata.specifiers_start..idata.specifiers_end]) |raw_idx| {
-                            const spec_node: NodeIndex = @enumFromInt(raw_idx);
+                            const spec_node: NodeIndex = @fromBackingInt(@intCast(raw_idx));
                             const spec_tag = self.ast_ref.nodeTag(spec_node);
                             const spec_d = self.ast_ref.nodeData(spec_node);
                             switch (spec_tag) {
@@ -16833,8 +17252,7 @@ pub const Checker = struct {
                 switch (self.ast_ref.nodeTag(ni)) {
                     .ts_type_alias_decl => primary = ni,
                     .ts_interface_decl => {
-                        if (primary == .none) primary = ni
-                        else try self.decl_index.merged_iface_extra.append(self.gpa, .{ .name = name, .node = ni });
+                        if (primary == .none) primary = ni else try self.decl_index.merged_iface_extra.append(self.gpa, .{ .name = name, .node = ni });
                     },
                     .ts_enum_decl => {
                         // Two-block enum merge only within ONE physical container
@@ -16851,8 +17269,7 @@ pub const Checker = struct {
                         primary = ni;
                     },
                     .ts_namespace_decl, .ts_module_decl => {
-                        if (primary == .none) primary = ni
-                        else try self.decl_index.merged_ns_extra.append(self.gpa, .{ .name = name, .node = ni });
+                        if (primary == .none) primary = ni else try self.decl_index.merged_ns_extra.append(self.gpa, .{ .name = name, .node = ni });
                     },
                     else => {},
                 }
@@ -16870,11 +17287,11 @@ pub const Checker = struct {
         const enum_total: u32 = @intCast(self.ast_ref.nodes.len);
         var ei: u32 = 0;
         while (ei < enum_total) : (ei += 1) {
-            const en: NodeIndex = @enumFromInt(ei);
+            const en: NodeIndex = @fromBackingInt(@intCast(ei));
             if (self.ast_ref.nodeTag(en) != .ts_enum_decl) continue;
             const data = self.ast_ref.nodeData(en);
             if (data.lhs == .none) continue;
-            const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(data.lhs));
+            const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(data.lhs));
             const ename = self.ast_ref.tokenText(ed.name);
             if (self.decl_index.enumKind(ename) != null) continue; // first concrete kind wins
             if (self.computeEnumKind(en)) |k| try self.decl_index.enum_kinds.put(self.gpa, ename, k);
@@ -16894,20 +17311,26 @@ pub const Checker = struct {
     /// initializers, so requires type_decl_nodes to be populated.
     fn computeEnumKind(self: *Checker, enum_node: NodeIndex) ?EnumKind {
         const data = self.ast_ref.nodeData(enum_node);
-        const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(data.lhs));
+        const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(data.lhs));
         var saw_number = false;
         var saw_string = false;
         if (ed.members_start < ed.members_end and ed.members_end <= self.ast_ref.extra_data.len) {
             for (self.ast_ref.extra_data[ed.members_start..ed.members_end]) |raw| {
-                const m: NodeIndex = @enumFromInt(raw);
+                const m: NodeIndex = @fromBackingInt(@intCast(raw));
                 if (self.ast_ref.nodeTag(m) != .ts_enum_member) continue;
                 const md = self.ast_ref.nodeData(m);
                 if (md.rhs == .none) {
                     saw_number = true; // auto-increment is numeric
                     continue;
                 }
-                if (self.enumMemberKindIsString(md.rhs)) { saw_string = true; continue; }
-                if (self.enumMemberKindIsNumber(md.rhs)) { saw_number = true; continue; }
+                if (self.enumMemberKindIsString(md.rhs)) {
+                    saw_string = true;
+                    continue;
+                }
+                if (self.enumMemberKindIsNumber(md.rhs)) {
+                    saw_number = true;
+                    continue;
+                }
             }
         }
         return if (saw_string and saw_number) .mixed else if (saw_string) .string else if (saw_number) .number else null;
@@ -16918,16 +17341,21 @@ pub const Checker = struct {
     /// an LHS is an "expando function" — tsc types it as `typeof funcName`
     /// rather than the raw function signature.
     fn buildExpandoFns(self: *Checker) !void {
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const ntag = self.ast_ref.nodeTag(ni);
             if (self.checker_opts.is_js_file and !self.file_is_es_module) {
                 switch (ntag) {
-                    .import_decl, .export_named, .export_named_from, .export_all,
-                    .export_default_expr, .export_default_fn, .export_default_class,
+                    .import_decl,
+                    .export_named,
+                    .export_named_from,
+                    .export_all,
+                    .export_default_expr,
+                    .export_default_fn,
+                    .export_default_class,
                     => self.file_is_es_module = true,
                     else => {},
                 }
@@ -16973,8 +17401,7 @@ pub const Checker = struct {
                         if (self.decl_index.valueDecls(name)) |decls| {
                             for (decls.items) |decl_node| {
                                 switch (self.ast_ref.nodeTag(decl_node)) {
-                                    .fn_decl, .async_fn_decl,
-                                    .generator_fn_decl, .async_generator_fn_decl => {
+                                    .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl => {
                                         const gop = try self.expando_fns.getOrPut(self.gpa, name);
                                         if (!gop.found_existing) gop.value_ptr.* = .empty;
                                         if (direct_prop) |pn| {
@@ -16993,8 +17420,7 @@ pub const Checker = struct {
                                         // which is JS-only.
                                         const ddf = self.ast_ref.nodeData(decl_node);
                                         switch (self.ast_ref.nodeTag(ddf.rhs)) {
-                                            .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr,
-                                            .generator_fn_expr, .async_generator_fn_expr => {
+                                            .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                                                 // TypeScript only grants expando properties to a
                                                 // CONST binding — `var f = function(){}; f.p = 1`
                                                 // is an error there and keeps the bare signature
@@ -17032,8 +17458,7 @@ pub const Checker = struct {
                     break;
                 }
                 switch (obj_tag) {
-                    .member_expr, .optional_member_expr,
-                    .computed_member_expr, .optional_computed_member_expr => {
+                    .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr => {
                         const od = self.ast_ref.nodeData(obj);
                         if (od.lhs == .none or od.lhs.toInt() == NONE) break;
                         obj = od.lhs;
@@ -17114,7 +17539,7 @@ pub const Checker = struct {
         const argc = @min(arg_nodes.len, arg_buf.len);
         var changed = false;
         for (arg_nodes[0..argc], 0..) |raw, i| {
-            const an: NodeIndex = @enumFromInt(raw);
+            const an: NodeIndex = @fromBackingInt(@intCast(raw));
             const subst = self.resolveTypeNodeWithSubst(an, keys, vals);
             arg_buf[i] = subst;
             if (!subst.eq(self.resolveTypeNode(an))) changed = true;
@@ -17130,13 +17555,13 @@ pub const Checker = struct {
         if (pn == 0) return null;
         var i: u32 = 0;
         while (i < pn) : (i += 1) {
-            const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[tpr.start + i]);
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[tpr.start + i]));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) return null;
             pk[i] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             pv[i] = arg_buf[i];
         }
         if (dtag == .ts_type_alias_decl) {
-            const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(self.ast_ref.nodeData(decl).lhs));
+            const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(self.ast_ref.nodeData(decl).lhs));
             const body = self.resolveTypeNodeWithSubst(ad.type_node, pk[0..pn], pv[0..pn]);
             if (self.aliasBodyIsComputed(ad.type_node)) {
                 // A MAPPED alias keeps its display name (`Fields<{…}>`, `Proxify<Shape>`)
@@ -17160,7 +17585,6 @@ pub const Checker = struct {
         }
         return null;
     }
-
 
     /// A type declaration named `type_name` whose innermost enclosing namespace
     /// is `ns_name` — i.e. `ns_name.type_name` is a real local namespace type.
@@ -17226,7 +17650,9 @@ pub const Checker = struct {
                         if (next_text[next_text.len - 1] == 'n') {
                             // Compose "-2" for the bigint payload.
                             const composed = std.fmt.allocPrint(
-                                self.gpa, "-{s}", .{next_text[0 .. next_text.len - 1]},
+                                self.gpa,
+                                "-{s}",
+                                .{next_text[0 .. next_text.len - 1]},
                             ) catch return tymod.ID_BIGINT;
                             return self.store.add(.{
                                 .kind = .bigint_literal,
@@ -17254,7 +17680,7 @@ pub const Checker = struct {
         // `new` form infers `<ArrayBuffer>` separately (classOrLibInstance).
         if (eqAny(name, &.{ "BigInt64Array", "BigUint64Array" }) and
             !self.decl_index.hasType(name) and
-            @intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2020))
+            @backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2020))
         {
             var ta_buf: [8]TypeId = undefined;
             const ta = self.collectTypeArgs(ty_node, &ta_buf);
@@ -17313,7 +17739,7 @@ pub const Checker = struct {
         // intersection that includes the class's instance type.
         if (std.mem.eql(u8, name, "this")) {
             const parents = self.semantic.parent_indices;
-            const NONE: u32 = @intFromEnum(NodeIndex.none);
+            const NONE: u32 = @backingInt(NodeIndex.none);
             var p = if (ty_node.toInt() < parents.len) parents[ty_node.toInt()] else NONE;
             var guard: u8 = 0;
             // Track whether `this` sits inside a CALL SIGNATURE (param/return of a
@@ -17323,7 +17749,7 @@ pub const Checker = struct {
             // is an error-position that widens to `any`.
             var in_sig = false;
             while (p != NONE and guard < 32) : (guard += 1) {
-                const pn: NodeIndex = @enumFromInt(p);
+                const pn: NodeIndex = @fromBackingInt(@intCast(p));
                 switch (self.ast_ref.nodeTag(pn)) {
                     .ts_function_type, .ts_constructor_type => in_sig = true,
                     else => {},
@@ -17331,7 +17757,7 @@ pub const Checker = struct {
                 if (self.ast_ref.nodeTag(pn) == .class_decl) {
                     const pd = self.ast_ref.nodeData(pn);
                     if (pd.lhs != .none) {
-                        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pd.lhs));
+                        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(pd.lhs));
                         const cname = if (cd.name != .none) self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name)) else "";
                         return self.buildClassInstanceType(pn, cname, null);
                     }
@@ -17348,7 +17774,7 @@ pub const Checker = struct {
                         self.store.typeRef("this", &.{}) catch tymod.ID_ANY
                     else
                         tymod.ID_ANY;
-                p = if (@intFromEnum(pn) < parents.len) parents[@intFromEnum(pn)] else NONE;
+                p = if (@backingInt(pn) < parents.len) parents[@backingInt(pn)] else NONE;
             }
             // `this` outside class/interface context → `any`.
             return tymod.ID_ANY;
@@ -17375,9 +17801,9 @@ pub const Checker = struct {
             // semantics elsewhere (await unwrapping, spread, iteration) —
             // leaving them as a bare typeRef would block those, so keep `any`.
             const unmodeled_lib_generic = for ([_][]const u8{
-                "Promise", "PromiseLike", "Awaited", "Iterable", "AsyncIterable",
-                "Iterator", "AsyncIterator", "IterableIterator", "ArrayLike",
-                "Generator", "AsyncGenerator", "ThisType",
+                "Promise",        "PromiseLike",   "Awaited",          "Iterable",  "AsyncIterable",
+                "Iterator",       "AsyncIterator", "IterableIterator", "ArrayLike", "Generator",
+                "AsyncGenerator", "ThisType",
             }) |g| {
                 if (std.mem.eql(u8, name, g)) break true;
             } else false;
@@ -17635,7 +18061,7 @@ pub const Checker = struct {
             if (decl_opt) |decl| {
                 if (self.ast_ref.nodeTag(decl) == .ts_type_alias_decl) {
                     const ta_dd = self.ast_ref.nodeData(decl);
-                    const ta_ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(ta_dd.lhs));
+                    const ta_ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(ta_dd.lhs));
                     var result = resolved;
                     if (self.isConditionalBody(ta_ad.type_node)) {
                         if (self.resolveConditionalAliasWithArgs(decl, ty_node, ta_ad)) |inst| result = inst;
@@ -17661,8 +18087,7 @@ pub const Checker = struct {
                             .union_t => for (self.store.idsOf(rt.list_data)) |m| {
                                 const mk = self.store.get(m).kind;
                                 switch (mk) {
-                                    .type_ref, .object_t, .function_t, .intersection_t,
-                                    .array_t, .readonly_array_t, .tuple_t, .type_param => break true,
+                                    .type_ref, .object_t, .function_t, .intersection_t, .array_t, .readonly_array_t, .tuple_t, .type_param => break true,
                                     else => {},
                                 }
                             } else false,
@@ -17855,7 +18280,7 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const tni = ty_node.toInt();
         if (tni >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         // Collect ancestors in a buffer for cheap containment checks.
         var anc_buf: [16]u32 = undefined;
         var nanc: usize = 0;
@@ -17893,7 +18318,7 @@ pub const Checker = struct {
             // doubles as the is_scope filter.
             var in_scope = false;
             for (anc_buf[0..nanc]) |anc_idx| {
-                const anc: NodeIndex = @enumFromInt(anc_idx);
+                const anc: NodeIndex = @fromBackingInt(@intCast(anc_idx));
                 const range = self.typeParamsRangeOf(anc) orelse continue;
                 if (range.start >= range.end or range.end > tree.extra_data.len) continue;
                 for (tree.extra_data[range.start..range.end]) |raw| {
@@ -17930,17 +18355,12 @@ pub const Checker = struct {
             self.tp_owner_built = true;
             const parents = self.semantic.parent_indices;
             for (self.type_param_nodes.items) |ni| {
-                var p: u32 = if (ni.toInt() < parents.len) parents[ni.toInt()] else @intFromEnum(NodeIndex.none);
+                var p: u32 = if (ni.toInt() < parents.len) parents[ni.toInt()] else @backingInt(NodeIndex.none);
                 var guard: u8 = 0;
                 var owner: u32 = ni.toInt();
-                while (p != @intFromEnum(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 8) : (guard += 1) {
-                    switch (self.ast_ref.nodeTag(@as(NodeIndex, @enumFromInt(p)))) {
-                        .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                        .ts_declare_function, .fn_expr, .async_fn_expr, .generator_fn_expr,
-                        .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .method_def,
-                        .computed_method_def, .class_decl, .class_expr, .ts_type_alias_decl,
-                        .ts_interface_decl, .ts_function_type, .ts_constructor_type,
-                        .ts_call_signature, .ts_construct_signature, .ts_method_signature => {
+                while (p != @backingInt(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 8) : (guard += 1) {
+                    switch (self.ast_ref.nodeTag(@as(NodeIndex, @fromBackingInt(@intCast(p))))) {
+                        .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .arrow_fn, .async_arrow_fn, .method_def, .computed_method_def, .class_decl, .class_expr, .ts_type_alias_decl, .ts_interface_decl, .ts_function_type, .ts_constructor_type, .ts_call_signature, .ts_construct_signature, .ts_method_signature => {
                             owner = p;
                             break;
                         },
@@ -17990,9 +18410,9 @@ pub const Checker = struct {
         // Excluded: Exclude/Extract/NonNullable/ReturnType/Parameters which
         // can produce primitive types and must stay structural.
         const is_structural_util = for ([_][]const u8{
-            "Readonly", "Partial", "Required", "Pick", "Omit",
-            "Promise", "Set", "ReadonlySet", "Map", "ReadonlyMap",
-            "Record", "Awaited",
+            "Readonly", "Partial", "Required",    "Pick", "Omit",
+            "Promise",  "Set",     "ReadonlySet", "Map",  "ReadonlyMap",
+            "Record",   "Awaited",
         }) |n| {
             if (std.mem.eql(u8, name, n)) break true;
         } else false;
@@ -18127,7 +18547,7 @@ pub const Checker = struct {
         const data = self.ast_ref.nodeData(ref_node);
         const range = self.safeSubRange(data.rhs) orelse return null;
         if (range.start >= range.end) return null;
-        const arg_node: NodeIndex = @enumFromInt(self.ast_ref.extra_data[range.start]);
+        const arg_node: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[range.start]));
         if (self.ast_ref.nodeTag(arg_node) != .ts_typeof_type) return null;
         var inner = self.ast_ref.nodeData(arg_node).lhs;
         while (inner != .none and self.ast_ref.nodeTag(inner) == .grouping_expr)
@@ -18145,12 +18565,12 @@ pub const Checker = struct {
     /// "constructor" for an implemented ctor, or a `constructor_def`), or null.
     fn classConstructorMethodData(self: *Checker, decl: NodeIndex) ?ast.MethodData {
         const data = self.ast_ref.nodeData(decl);
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
         if (cd.body == .none) return null;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return null;
         for (slice) |raw| {
-            const member: NodeIndex = @enumFromInt(raw);
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
             const mtag = self.ast_ref.nodeTag(member);
             if (mtag != .method_def and mtag != .constructor_def) continue;
             const mdata = self.ast_ref.nodeData(member);
@@ -18161,7 +18581,7 @@ pub const Checker = struct {
                 if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs)), "constructor")) continue;
             }
             if (mdata.rhs == .none) continue;
-            return self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+            return self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
         }
         return null;
     }
@@ -18217,7 +18637,10 @@ pub const Checker = struct {
         for (self.store.idsOf(t.list_data)) |m| {
             const mt = self.store.get(m);
             if (mt.kind == .null_t or mt.kind == .undefined_t) continue;
-            if (n < buf.len) { buf[n] = m; n += 1; }
+            if (n < buf.len) {
+                buf[n] = m;
+                n += 1;
+            }
         }
         if (n == 0) return tymod.ID_NEVER;
         if (n == 1) return buf[0];
@@ -18235,7 +18658,10 @@ pub const Checker = struct {
             var n: usize = 0;
             for (self.store.idsOf(t.list_data)) |m| {
                 const a = self.resolveAwaited(m);
-                if (n < buf.len) { buf[n] = a; n += 1; }
+                if (n < buf.len) {
+                    buf[n] = a;
+                    n += 1;
+                }
             }
             if (n == 0) return id;
             return self.store.unionOf(buf[0..n]) catch id;
@@ -18300,9 +18726,15 @@ pub const Checker = struct {
         for (sigs, 0..) |sg, ix| {
             var guard_shaped = false;
             for (self.store.signatureParamsOf(sg)) |pp| {
-                if (self.sigParamIsTypeGuard(pp)) { guard_shaped = true; break; }
+                if (self.sigParamIsTypeGuard(pp)) {
+                    guard_shaped = true;
+                    break;
+                }
             }
-            if (!guard_shaped) { fb = ix; break; }
+            if (!guard_shaped) {
+                fb = ix;
+                break;
+            }
         }
         // Return null only when the chosen signature can't accommodate the actual
         // arg count — there, returning its return type would be actively wrong.
@@ -18322,7 +18754,10 @@ pub const Checker = struct {
             var n: usize = 0;
             for (self.store.idsOf(t.list_data)) |m| {
                 const r = self.resolveReturnType(m);
-                if (!r.eq(tymod.ID_UNKNOWN) and n < buf.len) { buf[n] = r; n += 1; }
+                if (!r.eq(tymod.ID_UNKNOWN) and n < buf.len) {
+                    buf[n] = r;
+                    n += 1;
+                }
             }
             if (n == 1) return buf[0];
             if (n > 1) return self.store.unionOf(buf[0..n]) catch id;
@@ -18392,7 +18827,10 @@ pub const Checker = struct {
         var n: usize = 0;
         for (self.store.idsOf(t.list_data)) |m| {
             if (self.simpleAssignable(m, exclude_id) != .yes) {
-                if (n < buf.len) { buf[n] = m; n += 1; }
+                if (n < buf.len) {
+                    buf[n] = m;
+                    n += 1;
+                }
             }
         }
         if (n == 0) return tymod.ID_NEVER;
@@ -18410,7 +18848,10 @@ pub const Checker = struct {
         var n: usize = 0;
         for (self.store.idsOf(t.list_data)) |m| {
             if (self.simpleAssignable(m, extract_id) == .yes) {
-                if (n < buf.len) { buf[n] = m; n += 1; }
+                if (n < buf.len) {
+                    buf[n] = m;
+                    n += 1;
+                }
             }
         }
         if (n == 0) return tymod.ID_NEVER;
@@ -18594,18 +19035,18 @@ pub const Checker = struct {
         // covers the main token, not the subtree.
         const parents = self.semantic.parent_indices;
         if (parents.len == 0) return false;
-        const target_idx = @intFromEnum(ty_node);
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const target_idx = @backingInt(ty_node);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (ni == ty_node) continue;
             if (self.ast_ref.nodeTag(ni) != .ts_type_reference) continue;
             const tok = self.ast_ref.nodeMainToken(ni);
             if (!std.mem.eql(u8, self.ast_ref.tokenText(tok), name)) continue;
             // Walk up parents looking for ty_node.
-            var p = parents[@intFromEnum(ni)];
+            var p = parents[@backingInt(ni)];
             while (p != NONE) : (p = parents[p]) {
                 if (p == target_idx) return true;
             }
@@ -18633,8 +19074,7 @@ pub const Checker = struct {
         if (self.decl_index.primaryDecl(name)) |d| return d;
         if (self.decl_index.valueDecls(name)) |list| {
             for (list.items) |ni| switch (self.ast_ref.nodeTag(ni)) {
-                .fn_decl, .async_fn_decl, .generator_fn_decl,
-                .async_generator_fn_decl, .ts_declare_function => return ni,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => return ni,
                 else => {},
             };
         }
@@ -18649,41 +19089,39 @@ pub const Checker = struct {
     fn typeParamsRangeOf(self: *Checker, decl: NodeIndex) ?struct { start: u32, end: u32 } {
         const data = self.ast_ref.nodeData(decl);
         return switch (self.ast_ref.nodeTag(decl)) {
-            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-            .ts_declare_function, .fn_expr, .async_fn_expr, .generator_fn_expr,
-            .async_generator_fn_expr, .ts_function_type, .ts_constructor_type => blk: {
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .ts_function_type, .ts_constructor_type => blk: {
                 if (data.lhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+                const d = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             .arrow_fn, .async_arrow_fn => blk: {
                 if (data.lhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(data.lhs));
+                const d = self.ast_ref.extraData(ast.ArrowData, @backingInt(data.lhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             .method_def, .computed_method_def => blk: {
                 if (data.rhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.MethodData, @intFromEnum(data.rhs));
+                const d = self.ast_ref.extraData(ast.MethodData, @backingInt(data.rhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             .class_decl, .class_expr => blk: {
                 if (data.lhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+                const d = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             .ts_interface_decl => blk: {
                 if (data.lhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(data.lhs));
+                const d = self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             .ts_type_alias_decl => blk: {
                 if (data.lhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(data.lhs));
+                const d = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(data.lhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             .ts_call_signature, .ts_construct_signature, .ts_method_signature => blk: {
                 if (data.lhs == .none) break :blk null;
-                const d = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(data.lhs));
+                const d = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(data.lhs));
                 break :blk .{ .start = d.type_params, .end = d.type_params_end };
             },
             else => null,
@@ -18698,7 +19136,7 @@ pub const Checker = struct {
         const range = self.typeParamsRangeOf(decl) orelse return null;
         if (range.start >= range.end or range.end > self.ast_ref.extra_data.len) return null;
         for (self.ast_ref.extra_data[range.start..range.end]) |raw| {
-            const tp: NodeIndex = @enumFromInt(raw);
+            const tp: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
             if (std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp)), name)) return tp;
         }
@@ -18737,7 +19175,7 @@ pub const Checker = struct {
         if (range.start >= range.end) return null;
         if (index >= range.end - range.start) return null;
         if (range.end > self.ast_ref.extra_data.len) return null;
-        const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[range.start + index]);
+        const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[range.start + index]));
         if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) return null;
         const def = self.ast_ref.nodeData(tp).rhs;
         if (def == .none) return null;
@@ -18798,7 +19236,7 @@ pub const Checker = struct {
         const tag = self.ast_ref.nodeTag(decl);
         if (tag == .class_decl) {
             const data = self.ast_ref.nodeData(decl);
-            const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+            const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
             if (cd.super_class == .none) return false;
             var sc = cd.super_class;
             // Peel ts_instantiation_expr (`extends Promise<number>`) and
@@ -18822,7 +19260,7 @@ pub const Checker = struct {
         }
         if (tag == .ts_interface_decl) {
             const data = self.ast_ref.nodeData(decl);
-            const id_data = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(data.lhs));
+            const id_data = self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs));
             if (id_data.extends_end <= id_data.extends_start) return false;
             const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
             if (id_data.extends_end > ext_len) return false;
@@ -18830,7 +19268,7 @@ pub const Checker = struct {
             // `extends Foo<...>` type reference).  Walk each, peeling
             // ts_instantiation_expr / grouping, and read the name token.
             for (self.ast_ref.extra_data[id_data.extends_start..id_data.extends_end]) |raw| {
-                var ext_node: NodeIndex = @enumFromInt(raw);
+                var ext_node: NodeIndex = @fromBackingInt(@intCast(raw));
                 while (true) {
                     const t = self.ast_ref.nodeTag(ext_node);
                     if (t == .grouping_expr or t == .ts_instantiation_expr) {
@@ -19030,7 +19468,7 @@ pub const Checker = struct {
                 // We keep (and cache) the partially-resolved result so
                 // consumers get a usable structural shape rather than null.
                 const dd = self.ast_ref.nodeData(decl);
-                const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(dd.lhs));
+                const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
                 const r = self.resolveTypeNode(ad.type_node);
                 break :blk r;
             },
@@ -19282,11 +19720,11 @@ pub const Checker = struct {
         const body = nd.rhs;
         if (body == .none or self.ast_ref.nodeTag(body) != .block_stmt) return false;
         const bd = self.ast_ref.nodeData(body);
-        const start = @intFromEnum(bd.lhs);
-        const end = @intFromEnum(bd.rhs);
+        const start = @backingInt(bd.lhs);
+        const end = @backingInt(bd.rhs);
         if (start >= end or end > self.ast_ref.extra_data.len) return false;
         for (self.ast_ref.extra_data[start..end]) |raw| {
-            var stmt: NodeIndex = @enumFromInt(raw);
+            var stmt: NodeIndex = @fromBackingInt(@intCast(raw));
             switch (self.ast_ref.nodeTag(stmt)) {
                 .export_named, .export_default_fn, .export_default_class => {
                     const inner = self.ast_ref.nodeData(stmt).lhs;
@@ -19436,7 +19874,10 @@ pub const Checker = struct {
         // Unambiguous when every decl shares one scope — delegate.
         var multi = false;
         for (keys[1..count]) |k| {
-            if (!std.mem.eql(u8, k, keys[0])) { multi = true; break; }
+            if (!std.mem.eql(u8, k, keys[0])) {
+                multi = true;
+                break;
+            }
         }
         if (!multi) return null;
 
@@ -19468,8 +19909,14 @@ pub const Checker = struct {
         var primary: NodeIndex = .none;
         for (group.items) |d| {
             switch (self.ast_ref.nodeTag(d)) {
-                .ts_interface_decl => { if (primary == .none) primary = d; n_iface += 1; },
-                .class_decl => { if (n_class == 0) primary = d; n_class += 1; },
+                .ts_interface_decl => {
+                    if (primary == .none) primary = d;
+                    n_iface += 1;
+                },
+                .class_decl => {
+                    if (n_class == 0) primary = d;
+                    n_class += 1;
+                },
                 else => n_other += 1,
             }
         }
@@ -19509,11 +19956,11 @@ pub const Checker = struct {
         if (body == .none) return;
         if (self.ast_ref.nodeTag(body) != .block_stmt) return;
         const bd = self.ast_ref.nodeData(body);
-        const start = @intFromEnum(bd.lhs);
-        const end = @intFromEnum(bd.rhs);
+        const start = @backingInt(bd.lhs);
+        const end = @backingInt(bd.rhs);
         if (start >= end or end > self.ast_ref.extra_data.len) return;
         for (self.ast_ref.extra_data[start..end]) |raw| {
-            const stmt: NodeIndex = @enumFromInt(raw);
+            const stmt: NodeIndex = @fromBackingInt(@intCast(raw));
             self.collectNamespaceMemberProp(stmt, props);
         }
     }
@@ -19521,23 +19968,22 @@ pub const Checker = struct {
     fn collectNamespaceMemberProp(self: *Checker, stmt: NodeIndex, props: *std.ArrayList(tymod.ObjectProp)) void {
         const stmt_tag = self.ast_ref.nodeTag(stmt);
         switch (stmt_tag) {
-            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-            .ts_declare_function => {
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(self.ast_ref.nodeData(stmt).lhs));
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function => {
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(stmt).lhs));
                 if (fd.name == .none) return;
                 const fn_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name));
                 const fn_ty = self.typeOf(stmt);
                 props.append(self.gpa, .{ .name = fn_name, .type_id = fn_ty, .is_method = true }) catch {};
             },
             .class_decl => {
-                const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(self.ast_ref.nodeData(stmt).lhs));
+                const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(self.ast_ref.nodeData(stmt).lhs));
                 if (cd.name == .none) return;
                 const cls_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 const cls_ty = self.buildClassInstanceType(stmt, cls_name, null);
                 props.append(self.gpa, .{ .name = cls_name, .type_id = cls_ty }) catch {};
             },
             .ts_enum_decl => {
-                const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(self.ast_ref.nodeData(stmt).lhs));
+                const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(self.ast_ref.nodeData(stmt).lhs));
                 const enum_name = self.ast_ref.tokenText(ed.name);
                 const enum_ty = self.store.typeRef(enum_name, &.{}) catch tymod.ID_UNKNOWN;
                 props.append(self.gpa, .{ .name = enum_name, .type_id = enum_ty }) catch {};
@@ -19549,8 +19995,7 @@ pub const Checker = struct {
                 const ns_ty = self.resolveDeclaredType(ns_name) orelse tymod.ID_UNKNOWN;
                 props.append(self.gpa, .{ .name = ns_name, .type_id = ns_ty }) catch {};
             },
-            .var_decl, .let_decl, .const_decl,
-            .export_named, .export_default_fn, .export_default_class => {
+            .var_decl, .let_decl, .const_decl, .export_named, .export_default_fn, .export_default_class => {
                 self.collectNamespaceDeclProps(stmt, props);
             },
             else => {},
@@ -19574,7 +20019,7 @@ pub const Checker = struct {
         const d = self.ast_ref.nodeData(stmt);
         const range = self.safeSubRange(d.lhs) orelse return;
         for (self.ast_ref.extra_data[range.start..range.end]) |raw| {
-            const decl_node: NodeIndex = @enumFromInt(raw);
+            const decl_node: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(decl_node) != .declarator) continue;
             const dd = self.ast_ref.nodeData(decl_node);
             if (dd.lhs == .none or self.ast_ref.nodeTag(dd.lhs) != .identifier) continue;
@@ -19708,7 +20153,7 @@ pub const Checker = struct {
     /// homonyms. The `decl` being built is always excluded from its own merge.
     fn buildInterfaceType(self: *Checker, decl: NodeIndex, scope_filter: ?[]const u8) TypeId {
         const data = self.ast_ref.nodeData(decl);
-        const id = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(data.lhs));
+        const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs));
         var props: std.ArrayList(tymod.ObjectProp) = .empty;
         defer props.deinit(self.gpa);
         // Direct base types (the `extends` clause) recorded as type_refs so the
@@ -19722,7 +20167,7 @@ pub const Checker = struct {
             var seen_n: u8 = 0;
             const extends = self.ast_ref.extra_data[id.extends_start..id.extends_end];
             for (extends) |raw| {
-                var ext_node: NodeIndex = @enumFromInt(raw);
+                var ext_node: NodeIndex = @fromBackingInt(@intCast(raw));
                 while (true) {
                     const t_tag = self.ast_ref.nodeTag(ext_node);
                     if (t_tag == .grouping_expr or t_tag == .ts_instantiation_expr) {
@@ -19765,12 +20210,12 @@ pub const Checker = struct {
         if (id.body_end > id.body_start) {
             const body = self.ast_ref.extra_data[id.body_start..id.body_end];
             for (body) |raw| {
-                const member: NodeIndex = @enumFromInt(raw);
+                const member: NodeIndex = @fromBackingInt(@intCast(raw));
                 const mtag = self.ast_ref.nodeTag(member);
                 if (mtag == .ts_call_signature or mtag == .ts_construct_signature) {
                     const mdata = self.ast_ref.nodeData(member);
                     if (mdata.lhs == .none) continue;
-                    const sd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(mdata.lhs));
+                    const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
                     if (self.buildSignatureRaw(sd.params_start, sd.params_end, sd.return_type, .none, false, false)) |raw_sig| {
                         if (sig_n < sig_buf.len) {
                             var sig = raw_sig;
@@ -19835,11 +20280,11 @@ pub const Checker = struct {
             // Genuine same-scope merging keeps duplicate overloads verbatim.
             const cross_scope = !self.sameEnclosingScope(decl, entry.node);
             const extra_data = self.ast_ref.nodeData(entry.node);
-            const extra_id = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(extra_data.lhs));
+            const extra_id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(extra_data.lhs));
             if (extra_id.body_end > extra_id.body_start) {
                 const extra_body = self.ast_ref.extra_data[extra_id.body_start..extra_id.body_end];
                 for (extra_body) |raw| {
-                    const member: NodeIndex = @enumFromInt(raw);
+                    const member: NodeIndex = @fromBackingInt(@intCast(raw));
                     const mtag = self.ast_ref.nodeTag(member);
                     // Call/construct signatures from merged declarations must be
                     // carried too (no-misused-promises reads all overloads to
@@ -19847,7 +20292,7 @@ pub const Checker = struct {
                     if (mtag == .ts_call_signature or mtag == .ts_construct_signature) {
                         const mdata = self.ast_ref.nodeData(member);
                         if (mdata.lhs == .none) continue;
-                        const sd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(mdata.lhs));
+                        const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
                         if (self.buildSignatureRaw(sd.params_start, sd.params_end, sd.return_type, .none, false, false)) |raw_sig| {
                             if (extra_sig_n < extra_sig_buf.len) {
                                 var sig = raw_sig;
@@ -19941,13 +20386,22 @@ pub const Checker = struct {
             var all_count: usize = 0;
             const all_opt = idx_gen_opt or idx_low_opt or idx_up_opt;
             for (idx_gen_buf[0..idx_gen_count]) |tid| {
-                if (all_count < all_buf.len) { all_buf[all_count] = tid; all_count += 1; }
+                if (all_count < all_buf.len) {
+                    all_buf[all_count] = tid;
+                    all_count += 1;
+                }
             }
             for (idx_low_buf[0..idx_low_count]) |tid| {
-                if (all_count < all_buf.len) { all_buf[all_count] = tid; all_count += 1; }
+                if (all_count < all_buf.len) {
+                    all_buf[all_count] = tid;
+                    all_count += 1;
+                }
             }
             for (idx_up_buf[0..idx_up_count]) |tid| {
-                if (all_count < all_buf.len) { all_buf[all_count] = tid; all_count += 1; }
+                if (all_count < all_buf.len) {
+                    all_buf[all_count] = tid;
+                    all_count += 1;
+                }
             }
             if (all_count == 1) {
                 props.append(self.gpa, .{ .name = "[]", .type_id = all_buf[0], .optional = all_opt }) catch {};
@@ -19966,10 +20420,16 @@ pub const Checker = struct {
         var all_sig_buf: [16]tymod.Signature = undefined;
         var all_sig_n: usize = 0;
         for (extra_sig_buf[0..extra_sig_n]) |s| {
-            if (all_sig_n < all_sig_buf.len) { all_sig_buf[all_sig_n] = s; all_sig_n += 1; }
+            if (all_sig_n < all_sig_buf.len) {
+                all_sig_buf[all_sig_n] = s;
+                all_sig_n += 1;
+            }
         }
         for (sig_buf[0..sig_n]) |s| {
-            if (all_sig_n < all_sig_buf.len) { all_sig_buf[all_sig_n] = s; all_sig_n += 1; }
+            if (all_sig_n < all_sig_buf.len) {
+                all_sig_buf[all_sig_n] = s;
+                all_sig_n += 1;
+            }
         }
         const sig_list = if (all_sig_n == 0) tymod.SignatureList.empty else (self.store.appendSignatures(all_sig_buf[0..all_sig_n]) catch tymod.SignatureList.empty);
         return self.store.add(.{ .kind = .object_t, .object_props = list, .name = iface_name, .list_data = base_list, .signatures = sig_list }) catch tymod.ID_UNKNOWN;
@@ -19987,11 +20447,11 @@ pub const Checker = struct {
     fn displayQualifiedName(self: *Checker, use_site: NodeIndex, qual: []const u8) []const u8 {
         var result = qual;
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (use_site.toInt() < parents.len) parents[use_site.toInt()] else NONE;
         var depth: u16 = 0;
         while (p != NONE and depth < 64) : (depth += 1) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             if (tag == .ts_namespace_decl or tag == .ts_module_decl) {
                 const nd = self.ast_ref.nodeData(pn);
@@ -20070,9 +20530,9 @@ pub const Checker = struct {
         const type_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(name_node));
         if (!std.mem.eql(u8, type_name, "Lowercase") and !std.mem.eql(u8, type_name, "Uppercase")) return "[]";
         if (kt_data.rhs == .none) return "[]";
-        const sr = self.ast_ref.extraData(SubRange, @intFromEnum(kt_data.rhs));
+        const sr = self.ast_ref.extraData(SubRange, @backingInt(kt_data.rhs));
         if (sr.end != sr.start + 1 or sr.start >= self.ast_ref.extra_data.len) return "[]";
-        const arg: NodeIndex = @enumFromInt(self.ast_ref.extra_data[sr.start]);
+        const arg: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[sr.start]));
         if (self.ast_ref.nodeTag(arg) != .ts_type_reference) return "[]";
         const arg_name_nd = self.ast_ref.nodeData(arg).lhs;
         if (arg_name_nd == .none or self.ast_ref.nodeTag(arg_name_nd) != .identifier) return "[]";
@@ -20105,7 +20565,7 @@ pub const Checker = struct {
                 return .{ .name = name, .type_id = ty, .optional = optional, .readonly = is_readonly };
             },
             .ts_method_signature => {
-                const sig_data = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(data.lhs));
+                const sig_data = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(data.lhs));
                 if (sig_data.key == .none) return null;
                 const name_tok = self.ast_ref.nodeMainToken(sig_data.key);
                 const name = self.ast_ref.tokenText(name_tok);
@@ -20212,7 +20672,10 @@ pub const Checker = struct {
             if (dedup) {
                 var is_dup = false;
                 for (sig_buf[0..n]) |kept| {
-                    if (self.signaturesStructurallyEqual(kept, s)) { is_dup = true; break; }
+                    if (self.signaturesStructurallyEqual(kept, s)) {
+                        is_dup = true;
+                        break;
+                    }
                 }
                 if (is_dup) continue;
             }
@@ -20283,7 +20746,7 @@ pub const Checker = struct {
         defer self.building_n -= 1;
 
         const data = self.ast_ref.nodeData(decl);
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
         var props: std.ArrayList(tymod.ObjectProp) = .empty;
         defer props.deinit(self.gpa);
         // Direct base type — the `extends` superclass, recorded as a type_ref so
@@ -20335,19 +20798,22 @@ pub const Checker = struct {
         var overload_names_buf: [16][]const u8 = undefined;
         var overload_count: usize = 0;
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .method_def) continue;
             if (self.classMemberIsStatic(m)) continue;
             const mdata = self.ast_ref.nodeData(m);
             if (mdata.lhs == .none or mdata.rhs == .none) continue;
             const ktag = self.ast_ref.nodeTag(mdata.lhs);
             if (ktag != .identifier and ktag != .property_ident) continue;
-            const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+            const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
             if (md.body != .none) continue;
             const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
             var already = false;
             for (overload_names_buf[0..overload_count]) |n| {
-                if (std.mem.eql(u8, n, key)) { already = true; break; }
+                if (std.mem.eql(u8, n, key)) {
+                    already = true;
+                    break;
+                }
             }
             if (!already and overload_count < overload_names_buf.len) {
                 overload_names_buf[overload_count] = key;
@@ -20355,7 +20821,7 @@ pub const Checker = struct {
             }
         }
         for (slice) |raw| {
-            const member: NodeIndex = @enumFromInt(raw);
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
             const mtag = self.ast_ref.nodeTag(member);
             // For method_def with overloads: merge no-body sigs, skip implementation.
             if (mtag == .method_def and !self.classMemberIsStatic(member)) {
@@ -20364,14 +20830,17 @@ pub const Checker = struct {
                     const ktag = self.ast_ref.nodeTag(mdata.lhs);
                     if (ktag == .identifier or ktag == .property_ident) {
                         const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
-                        const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+                        const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
                         var has_overloads = false;
                         for (overload_names_buf[0..overload_count]) |n| {
-                            if (std.mem.eql(u8, n, key)) { has_overloads = true; break; }
+                            if (std.mem.eql(u8, n, key)) {
+                                has_overloads = true;
+                                break;
+                            }
                         }
                         if (has_overloads) {
                             if (md.body != .none) continue; // implementation hidden by overloads
-                            const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                            const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                             const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                             const new_ty = self.buildFunctionTypeG(md.params_start, md.params_end, md.return_type, .none, is_async, is_generator, md.type_params, md.type_params_end);
                             var found_existing = false;
@@ -20409,7 +20878,7 @@ pub const Checker = struct {
         // Note: a constructor WITH a body is emitted as method_def (key = "constructor"),
         // not constructor_def (which is for declare/overload-only constructors).
         for (slice) |raw| {
-            const member: NodeIndex = @enumFromInt(raw);
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
             const mtag = self.ast_ref.nodeTag(member);
             if (mtag != .method_def and mtag != .constructor_def) continue;
             const ctor_data = self.ast_ref.nodeData(member);
@@ -20423,12 +20892,12 @@ pub const Checker = struct {
                 if (!std.mem.eql(u8, key_name, "constructor")) continue;
             }
             if (ctor_data.rhs == .none) continue;
-            const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(ctor_data.rhs));
+            const md = self.ast_ref.extraData(ast.MethodData, @backingInt(ctor_data.rhs));
             if (md.params_start >= md.params_end) continue;
             const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
             if (md.params_end > ext_len) continue;
             for (self.ast_ref.extra_data[md.params_start..md.params_end]) |param_raw| {
-                const param: NodeIndex = @enumFromInt(param_raw);
+                const param: NodeIndex = @fromBackingInt(@intCast(param_raw));
                 if (self.ast_ref.nodeTag(param) != .ts_parameter_property) continue;
                 var binding = self.ast_ref.nodeData(param).lhs;
                 if (binding == .none) continue;
@@ -20446,7 +20915,10 @@ pub const Checker = struct {
                 // Only add if not already present (explicit property_def takes precedence).
                 var already = false;
                 for (props.items) |existing| {
-                    if (std.mem.eql(u8, existing.name, prop_name)) { already = true; break; }
+                    if (std.mem.eql(u8, existing.name, prop_name)) {
+                        already = true;
+                        break;
+                    }
                 }
                 if (!already) props.append(self.gpa, .{ .name = prop_name, .type_id = prop_ty, .optional = is_optional }) catch {};
             }
@@ -20463,11 +20935,11 @@ pub const Checker = struct {
                 if (!std.mem.eql(u8, self.scope_tree.namespaceScopeKey(entry.node, &eb), sf)) continue;
             }
             const extra_data = self.ast_ref.nodeData(entry.node);
-            const extra_id = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(extra_data.lhs));
+            const extra_id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(extra_data.lhs));
             if (extra_id.body_end > extra_id.body_start) {
                 const extra_body = self.ast_ref.extra_data[extra_id.body_start..extra_id.body_end];
                 for (extra_body) |raw| {
-                    const member: NodeIndex = @enumFromInt(raw);
+                    const member: NodeIndex = @fromBackingInt(@intCast(raw));
                     if (self.interfaceMemberToProp(member)) |p| {
                         props.append(self.gpa, p) catch {};
                     }
@@ -20494,8 +20966,7 @@ pub const Checker = struct {
             switch (token_tags[i]) {
                 .kw_static => return true,
                 // Other leading member modifiers — keep scanning past them.
-                .kw_async, .asterisk, .kw_readonly, .kw_override, .kw_abstract,
-                .kw_declare, .kw_get, .kw_set => continue,
+                .kw_async, .asterisk, .kw_readonly, .kw_override, .kw_abstract, .kw_declare, .kw_get, .kw_set => continue,
                 // TS accessibility / accessor modifiers tokenize as identifiers.
                 .identifier => {
                     const txt = self.ast_ref.tokenText(@intCast(i));
@@ -20531,7 +21002,7 @@ pub const Checker = struct {
         defer self.building_n -= 1;
 
         const data = self.ast_ref.nodeData(decl);
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(data.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
         if (cd.body == .none) return tymod.ID_UNKNOWN;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return tymod.ID_UNKNOWN;
@@ -20541,19 +21012,22 @@ pub const Checker = struct {
         var st_overload_names_buf: [16][]const u8 = undefined;
         var st_overload_count: usize = 0;
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .method_def) continue;
             if (!self.classMemberIsStatic(m)) continue;
             const mdata = self.ast_ref.nodeData(m);
             if (mdata.lhs == .none or mdata.rhs == .none) continue;
             const ktag = self.ast_ref.nodeTag(mdata.lhs);
             if (ktag != .identifier and ktag != .property_ident) continue;
-            const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+            const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
             if (md.body != .none) continue;
             const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
             var already = false;
             for (st_overload_names_buf[0..st_overload_count]) |n| {
-                if (std.mem.eql(u8, n, key)) { already = true; break; }
+                if (std.mem.eql(u8, n, key)) {
+                    already = true;
+                    break;
+                }
             }
             if (!already and st_overload_count < st_overload_names_buf.len) {
                 st_overload_names_buf[st_overload_count] = key;
@@ -20561,7 +21035,7 @@ pub const Checker = struct {
             }
         }
         for (slice) |raw| {
-            const member: NodeIndex = @enumFromInt(raw);
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
             const mtag = self.ast_ref.nodeTag(member);
             if (mtag == .method_def and self.classMemberIsStatic(member)) {
                 const mdata = self.ast_ref.nodeData(member);
@@ -20569,14 +21043,17 @@ pub const Checker = struct {
                     const ktag = self.ast_ref.nodeTag(mdata.lhs);
                     if (ktag == .identifier or ktag == .property_ident) {
                         const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
-                        const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(mdata.rhs));
+                        const md = self.ast_ref.extraData(ast.MethodData, @backingInt(mdata.rhs));
                         var has_overloads = false;
                         for (st_overload_names_buf[0..st_overload_count]) |n| {
-                            if (std.mem.eql(u8, n, key)) { has_overloads = true; break; }
+                            if (std.mem.eql(u8, n, key)) {
+                                has_overloads = true;
+                                break;
+                            }
                         }
                         if (has_overloads) {
                             if (md.body != .none) continue;
-                            const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                            const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                             const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                             const new_ty = self.buildFunctionTypeG(md.params_start, md.params_end, md.return_type, .none, is_async, is_generator, md.type_params, md.type_params_end);
                             var found_existing = false;
@@ -20652,7 +21129,7 @@ pub const Checker = struct {
                     self.extractPropName(raw_name_pd)
                 else
                     raw_name_pd;
-                const pd = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(data.rhs));
+                const pd = self.ast_ref.extraData(ast.PropertyData, @backingInt(data.rhs));
                 var ty: TypeId = tymod.ID_UNKNOWN;
                 if (pd.type_annotation != .none and
                     self.ast_ref.nodeTag(pd.type_annotation) == .ts_type_annotation)
@@ -20674,7 +21151,7 @@ pub const Checker = struct {
                     };
                     if (is_readonly or is_as_const2) {
                         ty = raw;
-                    // Enum members widen to the enum type (`p1 = E.B` → E).
+                        // Enum members widen to the enum type (`p1 = E.B` → E).
                     } else if (t.enum_name.len > 0 and self.enumInitIsFresh(pd.value, 0)) {
                         ty = self.buildEnumUnionType(t.enum_name) orelse raw;
                     } else ty = switch (t.kind) {
@@ -20702,8 +21179,8 @@ pub const Checker = struct {
                 if (self.ast_ref.nodeTag(data.lhs) != .identifier and
                     self.ast_ref.nodeTag(data.lhs) != .property_ident) return null;
                 const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(data.lhs));
-                const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(data.rhs));
-                const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                const md = self.ast_ref.extraData(ast.MethodData, @backingInt(data.rhs));
+                const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                 const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                 // Get/set accessors carry a context-dependent type: tsc shows the
                 // getter (READ) type on plain references and the setter (WRITE)
@@ -20735,7 +21212,7 @@ pub const Checker = struct {
                     var write_ty: ?TypeId = null;
                     const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
                     if (md.params_start < md.params_end and md.params_end <= ext_len) {
-                        const param: NodeIndex = @enumFromInt(self.ast_ref.extra_data[md.params_start]);
+                        const param: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[md.params_start]));
                         if (self.paramHasAnnotation(param)) {
                             const pty = self.paramDeclaredType(param);
                             if (!pty.eq(tymod.ID_UNKNOWN)) write_ty = pty;
@@ -20783,18 +21260,18 @@ pub const Checker = struct {
                 if (self.safeSubRange(data.rhs)) |range| {
                     if (range.end > self.ast_ref.extra_data.len) return true;
                     for (self.ast_ref.extra_data[range.start..range.end]) |raw| {
-                        if (self.typeNodeMentionsName(@enumFromInt(raw), names, depth + 1)) return true;
+                        if (self.typeNodeMentionsName(@fromBackingInt(@intCast(raw)), names, depth + 1)) return true;
                     }
                 }
                 return false;
             },
             .ts_parenthesized_type, .ts_array_type => return self.typeNodeMentionsName(data.lhs, names, depth + 1),
             .ts_union_type, .ts_intersection_type, .ts_tuple_type => {
-                const start = @intFromEnum(data.lhs);
-                const end = @intFromEnum(data.rhs);
+                const start = @backingInt(data.lhs);
+                const end = @backingInt(data.rhs);
                 if (start > end or end > self.ast_ref.extra_data.len) return true;
                 for (self.ast_ref.extra_data[start..end]) |raw| {
-                    if (self.typeNodeMentionsName(@enumFromInt(raw), names, depth + 1)) return true;
+                    if (self.typeNodeMentionsName(@fromBackingInt(@intCast(raw)), names, depth + 1)) return true;
                 }
                 return false;
             },
@@ -20812,11 +21289,11 @@ pub const Checker = struct {
         if (self.ast_ref.nodeTag(n) != .ts_function_type) return false;
         const d = self.ast_ref.nodeData(n);
         if (d.lhs == .none) return false;
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
         if (fd.params_end > self.ast_ref.extra_data.len or fd.params > fd.params_end) return false;
         // A zero-parameter callback has nothing to be sensitive to.
         for (self.ast_ref.extra_data[fd.params..fd.params_end]) |raw| {
-            const param: NodeIndex = @enumFromInt(raw);
+            const param: NodeIndex = @fromBackingInt(@intCast(raw));
             const ann = self.paramAnnotationNode(param) orelse return false; // unannotated → cannot verify
             if (self.typeNodeMentionsName(ann, names, 0)) return false;
         }
@@ -20828,7 +21305,7 @@ pub const Checker = struct {
         const range = self.safeSubRange(data.rhs) orelse return .none;
         if (range.end <= range.start) return .none;
         const idx = self.ast_ref.extra_data[range.start];
-        return @enumFromInt(idx);
+        return @fromBackingInt(@intCast(idx));
     }
 
     fn collectTypeArgs(self: *Checker, ref_node: NodeIndex, buf: []TypeId) []TypeId {
@@ -20838,7 +21315,7 @@ pub const Checker = struct {
         const n = @min(slice.len, buf.len);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const arg_node: NodeIndex = @enumFromInt(slice[i]);
+            const arg_node: NodeIndex = @fromBackingInt(@intCast(slice[i]));
             buf[i] = self.resolveTypeNode(arg_node);
         }
         return buf[0..n];
@@ -20853,7 +21330,7 @@ pub const Checker = struct {
         const n = @min(slice.len, buf.len);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const arg_node: NodeIndex = @enumFromInt(slice[i]);
+            const arg_node: NodeIndex = @fromBackingInt(@intCast(slice[i]));
             buf[i] = self.resolveTypeNodeParamAware(arg_node);
         }
         return buf[0..n];
@@ -20867,7 +21344,7 @@ pub const Checker = struct {
         const limit = @min(slice.len, buf.len);
         var i: usize = 0;
         while (i < limit) : (i += 1) {
-            const m: NodeIndex = @enumFromInt(slice[i]);
+            const m: NodeIndex = @fromBackingInt(@intCast(slice[i]));
             buf[n] = self.resolveTypeNode(m);
             n += 1;
         }
@@ -20896,7 +21373,7 @@ pub const Checker = struct {
         buf.append(self.gpa, '[') catch return null;
         for (elems, 0..) |raw, i| {
             if (i > 0) buf.appendSlice(self.gpa, ", ") catch return null;
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             switch (self.ast_ref.nodeTag(m)) {
                 .ts_named_tuple_member => {
                     const md = self.ast_ref.nodeData(m);
@@ -20933,7 +21410,7 @@ pub const Checker = struct {
         // renders the labels.  Our tuple_t can't carry element names, so emit the
         // labeled form as an opaque type_ref.
         for (slice) |raw| {
-            if (self.ast_ref.nodeTag(@enumFromInt(raw)) == .ts_named_tuple_member) {
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(raw))) == .ts_named_tuple_member) {
                 if (self.namedTupleDisplay(slice)) |d| return d;
                 break;
             }
@@ -20942,7 +21419,7 @@ pub const Checker = struct {
         const n = @min(slice.len, buf.len);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const m: NodeIndex = @enumFromInt(slice[i]);
+            const m: NodeIndex = @fromBackingInt(@intCast(slice[i]));
             if (self.ast_ref.nodeTag(m) == .spread_element) {
                 // Rest element in tuple type: `...T[]` — resolve inner type and wrap.
                 const inner = self.resolveTypeNode(self.ast_ref.nodeData(m).lhs);
@@ -20978,7 +21455,7 @@ pub const Checker = struct {
         const n = @min(slice.len, buf.len);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const m: NodeIndex = @enumFromInt(slice[i]);
+            const m: NodeIndex = @fromBackingInt(@intCast(slice[i]));
             buf[i] = self.resolveTypeNode(m);
         }
         // Incompatible primitive intersection → never (`string & number`); a
@@ -21117,7 +21594,7 @@ pub const Checker = struct {
             var n: usize = 0;
             for (slice) |raw| {
                 if (n >= buf.len) break;
-                const elem: NodeIndex = @enumFromInt(raw);
+                const elem: NodeIndex = @fromBackingInt(@intCast(raw));
                 if (elem == .none) {
                     buf[n] = tymod.ID_UNDEFINED;
                     n += 1;
@@ -21159,7 +21636,7 @@ pub const Checker = struct {
             var n: usize = 0;
             for (slice) |raw| {
                 if (n >= props_buf.len) break;
-                const p: NodeIndex = @enumFromInt(raw);
+                const p: NodeIndex = @fromBackingInt(@intCast(raw));
                 const pt = self.ast_ref.nodeTag(p);
                 switch (pt) {
                     .property => {
@@ -21209,7 +21686,10 @@ pub const Checker = struct {
                     const mk = self.store.get(m).kind;
                     if (mk == .null_t) continue;
                     if (mk == .undefined_t and !in_opt_chain) continue;
-                    if (n < buf.len) { buf[n] = m; n += 1; }
+                    if (n < buf.len) {
+                        buf[n] = m;
+                        n += 1;
+                    }
                 }
                 if (n == 0) return tymod.ID_NEVER;
                 if (n == 1) return buf[0];
@@ -21227,9 +21707,7 @@ pub const Checker = struct {
         while (cur != .none) {
             const tag = self.ast_ref.nodeTag(cur);
             switch (tag) {
-                .optional_member_expr,
-                .optional_computed_member_expr,
-                .optional_call_expr => return true,
+                .optional_member_expr, .optional_computed_member_expr, .optional_call_expr => return true,
                 .member_expr, .computed_member_expr, .call_expr, .grouping_expr => {
                     cur = self.ast_ref.nodeData(cur).lhs;
                 },
@@ -21246,13 +21724,13 @@ pub const Checker = struct {
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_ANY;
         if (slice.len == 0) return tymod.ID_ANY;
         const last_raw = slice[slice.len - 1]; // zbc-disable-line: index-minus-one-without-zero-guard
-        if (last_raw == @intFromEnum(NodeIndex.none)) return tymod.ID_ANY;
-        return self.typeOf(@enumFromInt(last_raw));
+        if (last_raw == @backingInt(NodeIndex.none)) return tymod.ID_ANY;
+        return self.typeOf(@fromBackingInt(@intCast(last_raw)));
     }
 
     fn inferConditional(self: *Checker, node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(node);
-        const cond_data = self.ast_ref.extraData(ast.Conditional, @intFromEnum(data.rhs));
+        const cond_data = self.ast_ref.extraData(ast.Conditional, @backingInt(data.rhs));
         const a = self.typeOf(cond_data.consequent);
         const b = self.typeOf(cond_data.alternate);
         // tsc normalizes ternary result unions: null/undefined go at the end.
@@ -21279,13 +21757,19 @@ pub const Checker = struct {
         if (t.kind != .union_t) return ty;
         const members = self.store.idsOf(t.list_data);
         var has_void = false;
-        for (members) |m| if (m.eq(tymod.ID_VOID)) { has_void = true; break; };
+        for (members) |m| if (m.eq(tymod.ID_VOID)) {
+            has_void = true;
+            break;
+        };
         if (!has_void) return ty;
         var buf: [32]TypeId = undefined;
         var n: usize = 0;
         for (members) |m| {
             if (m.eq(tymod.ID_UNDEFINED)) continue;
-            if (n < buf.len) { buf[n] = m; n += 1; }
+            if (n < buf.len) {
+                buf[n] = m;
+                n += 1;
+            }
         }
         if (n == 0) return tymod.ID_VOID;
         if (n == 1) return buf[0];
@@ -21301,8 +21785,14 @@ pub const Checker = struct {
         var dropped = false;
         for (members) |m| {
             const mk = self.store.get(m).kind;
-            if (mk == .null_t or mk == .undefined_t) { dropped = true; continue; }
-            if (n < buf.len) { buf[n] = m; n += 1; }
+            if (mk == .null_t or mk == .undefined_t) {
+                dropped = true;
+                continue;
+            }
+            if (n < buf.len) {
+                buf[n] = m;
+                n += 1;
+            }
         }
         if (!dropped or n == 0) return ty; // nothing dropped, or only null/undefined
         if (n == 1) return buf[0];
@@ -21394,9 +21884,9 @@ pub const Checker = struct {
     fn falsyRepresentative(self: *Checker, ty: TypeId) TypeId {
         const t = self.store.get(ty);
         switch (t.kind) {
-            .number   => return self.store.numberLiteral(0) catch tymod.ID_NUMBER,
-            .string   => return self.store.stringLiteral("") catch tymod.ID_STRING,
-            .boolean  => return self.store.booleanLiteral(false) catch tymod.ID_BOOLEAN,
+            .number => return self.store.numberLiteral(0) catch tymod.ID_NUMBER,
+            .string => return self.store.stringLiteral("") catch tymod.ID_STRING,
+            .boolean => return self.store.booleanLiteral(false) catch tymod.ID_BOOLEAN,
             .null_t, .undefined_t, .void_t => return ty,
             .number_literal => {
                 const is_zero = t.literal_value == .number and t.literal_value.number == 0;
@@ -21413,16 +21903,20 @@ pub const Checker = struct {
                 return if (!t.literal_value.boolean) ty else tymod.ID_NEVER;
             },
             // Function types, object types, and arrays are always truthy in JS.
-            .function_t, .object_t, .array_t, .readonly_array_t, .tuple_t, .intersection_t,
-            .type_ref => return tymod.ID_NEVER,
+            .function_t, .object_t, .array_t, .readonly_array_t, .tuple_t, .intersection_t, .type_ref => return tymod.ID_NEVER,
             .union_t => {
                 var buf: [16]TypeId = undefined;
                 var n: usize = 0;
                 for (self.store.idsOf(t.list_data)) |m| {
                     const fp = self.falsyRepresentative(m);
                     if (fp.eq(tymod.ID_NEVER)) continue; // always-truthy member
-                    const already = for (buf[0..n]) |b| { if (b.eq(fp)) break true; } else false;
-                    if (!already and n < buf.len) { buf[n] = fp; n += 1; }
+                    const already = for (buf[0..n]) |b| {
+                        if (b.eq(fp)) break true;
+                    } else false;
+                    if (!already and n < buf.len) {
+                        buf[n] = fp;
+                        n += 1;
+                    }
                 }
                 if (n == 0) return tymod.ID_NEVER; // all members always truthy
                 if (n == 1) return buf[0];
@@ -21743,8 +22237,8 @@ pub const Checker = struct {
         if (!std.mem.eql(u8, prop, "from") and !std.mem.eql(u8, prop, "of")) return null;
         const recv = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.lhs));
         if (!eqAny(recv, &.{
-            "Int8Array",  "Uint8Array",  "Uint8ClampedArray",
-            "Int16Array", "Uint16Array", "Int32Array",
+            "Int8Array",   "Uint8Array",   "Uint8ClampedArray",
+            "Int16Array",  "Uint16Array",  "Int32Array",
             "Uint32Array", "Float32Array", "Float64Array",
         })) return null;
         if (self.decl_index.hasType(recv)) return null;
@@ -21842,7 +22336,7 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(node) == .new_expr) {
                 const parents = self.semantic.parent_indices;
                 if (node.toInt() < parents.len) {
-                    const par: NodeIndex = @enumFromInt(parents[node.toInt()]);
+                    const par: NodeIndex = @fromBackingInt(@intCast(parents[node.toInt()]));
                     if (par != .none and self.ast_ref.nodeTag(par) == .ts_instantiation_expr)
                         inst_callee = par;
                 }
@@ -21890,7 +22384,7 @@ pub const Checker = struct {
                     var argc: usize = 0;
                     for (args_slice) |raw| {
                         if (argc >= arg_types_buf.len) break;
-                        arg_types_buf[argc] = self.typeOf(@enumFromInt(raw));
+                        arg_types_buf[argc] = self.typeOf(@fromBackingInt(@intCast(raw)));
                         argc += 1;
                     }
                     // Re-fetch sigs after typeOf calls that may have reallocated the pool.
@@ -22008,7 +22502,7 @@ pub const Checker = struct {
         if (!eqAny(method, &.{ "defineProperty", "defineProperties", "setPrototypeOf" })) return null;
         const args = self.safeSubRange(self.ast_ref.nodeData(node).rhs) orelse return null;
         if (args.start >= args.end or args.end > self.ast_ref.extra_data.len) return null;
-        const arg0: NodeIndex = @enumFromInt(self.ast_ref.extra_data[args.start]);
+        const arg0: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[args.start]));
         return self.typeOf(arg0);
     }
 
@@ -22036,8 +22530,8 @@ pub const Checker = struct {
         const args = self.safeSubRange(data.rhs) orelse return tymod.ID_VOID;
         if (args.end <= args.start or args.end > self.ast_ref.extra_data.len) return tymod.ID_VOID;
         const first_raw = self.ast_ref.extra_data[args.start];
-        if (first_raw == @intFromEnum(NodeIndex.none)) return tymod.ID_UNKNOWN;
-        const arg_ty = self.typeOf(@enumFromInt(first_raw));
+        if (first_raw == @backingInt(NodeIndex.none)) return tymod.ID_UNKNOWN;
+        const arg_ty = self.typeOf(@fromBackingInt(@intCast(first_raw)));
         // `Promise.resolve(promise)` flattens — use Awaited<T>.
         const unwrapped = self.resolveAwaited(arg_ty);
         return switch (self.store.get(unwrapped).kind) {
@@ -22056,9 +22550,9 @@ pub const Checker = struct {
             const d = self.ast_ref.nodeData(c);
             c = d.lhs;
             if (d.rhs != .none) {
-                const sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(d.rhs));
+                const sr = self.ast_ref.extraData(ast.SubRange, @backingInt(d.rhs));
                 if (sr.start < sr.end and sr.end <= self.ast_ref.extra_data.len)
-                    type_arg = @enumFromInt(self.ast_ref.extra_data[sr.start]);
+                    type_arg = @fromBackingInt(@intCast(self.ast_ref.extra_data[sr.start]));
             }
         }
         while (self.ast_ref.nodeTag(c) == .grouping_expr) c = self.ast_ref.nodeData(c).lhs;
@@ -22133,12 +22627,12 @@ pub const Checker = struct {
         if (is_then) {
             // TResult1 = onFulfilled return, or T if omitted/null/undefined.
             const tresult1: TypeId = if (args.len > 0)
-                (self.callbackReturnInner(@enumFromInt(args[0])) orelse T)
+                (self.callbackReturnInner(@fromBackingInt(@intCast(args[0]))) orelse T)
             else
                 T;
             // TResult2 = onRejected return, or never if omitted.
             const tresult2: TypeId = if (args.len > 1)
-                (self.callbackReturnInner(@enumFromInt(args[1])) orelse tymod.ID_NEVER)
+                (self.callbackReturnInner(@fromBackingInt(@intCast(args[1]))) orelse tymod.ID_NEVER)
             else
                 tymod.ID_NEVER;
 
@@ -22153,7 +22647,7 @@ pub const Checker = struct {
 
         // .catch(onR?) — TResult = onRejected return, or never if omitted.
         const tresult: TypeId = if (args.len > 0)
-            (self.callbackReturnInner(@enumFromInt(args[0])) orelse tymod.ID_NEVER)
+            (self.callbackReturnInner(@fromBackingInt(@intCast(args[0]))) orelse tymod.ID_NEVER)
         else
             tymod.ID_NEVER;
 
@@ -22235,8 +22729,7 @@ pub const Checker = struct {
     fn isLiteralOrPrimitiveType(self: *Checker, ty: TypeId) bool {
         const t = self.store.get(ty);
         return switch (t.kind) {
-            .string_literal, .number_literal, .boolean_literal, .bigint_literal,
-            .string, .number, .boolean, .bigint => true,
+            .string_literal, .number_literal, .boolean_literal, .bigint_literal, .string, .number, .boolean, .bigint => true,
             .union_t => blk: {
                 for (self.store.idsOf(t.list_data)) |m| {
                     if (!self.isLiteralOrPrimitiveType(m)) break :blk false;
@@ -22270,7 +22763,7 @@ pub const Checker = struct {
         if (fd.tp_end <= ext_len) {
             for (self.ast_ref.extra_data[fd.tp_start..fd.tp_end]) |raw| {
                 if (tp_count >= names.len) break;
-                const tp_node: NodeIndex = @enumFromInt(raw);
+                const tp_node: NodeIndex = @fromBackingInt(@intCast(raw));
                 if (self.ast_ref.nodeTag(tp_node) != .ts_type_parameter) continue;
                 names[tp_count] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node));
                 const_mask[tp_count] = self.typeParamIsConst(tp_node);
@@ -22297,11 +22790,11 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(c) == .ts_instantiation_expr) {
                 const inst_d = self.ast_ref.nodeData(c);
                 if (inst_d.rhs != .none) {
-                    const sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(inst_d.rhs));
+                    const sr = self.ast_ref.extraData(ast.SubRange, @backingInt(inst_d.rhs));
                     if (sr.end <= ext_len) {
                         for (self.ast_ref.extra_data[sr.start..sr.end], 0..) |raw, ti| {
                             if (ti >= tp_count) break;
-                            bindings[ti] = self.resolveTypeNode(@enumFromInt(raw));
+                            bindings[ti] = self.resolveTypeNode(@fromBackingInt(@intCast(raw)));
                         }
                     }
                 }
@@ -22312,7 +22805,7 @@ pub const Checker = struct {
         // Detect a trailing rest parameter (peel default/parameter-property).
         var rest_pi: usize = std.math.maxInt(usize);
         if (params.len > 0) {
-            var pn: NodeIndex = @enumFromInt(params[params.len - 1]);
+            var pn: NodeIndex = @fromBackingInt(@intCast(params[params.len - 1]));
             if (self.ast_ref.nodeTag(pn) == .assignment_pattern) pn = self.ast_ref.nodeData(pn).lhs;
             if (self.ast_ref.nodeTag(pn) == .ts_parameter_property) pn = self.ast_ref.nodeData(pn).lhs;
             if (self.ast_ref.nodeTag(pn) == .rest_element) rest_pi = params.len - 1;
@@ -22327,7 +22820,7 @@ pub const Checker = struct {
         // `readonly [1, "b", { readonly a: 1 }]`).  Spread args are deferred.
         rest_const: {
             if (rest_pi == std.math.maxInt(usize) or rest_pi >= params.len) break :rest_const;
-            const rest_param: NodeIndex = @enumFromInt(params[rest_pi]);
+            const rest_param: NodeIndex = @fromBackingInt(@intCast(params[rest_pi]));
             var rtn = self.paramAnnotationNode(rest_param) orelse break :rest_const;
             while (self.ast_ref.nodeTag(rtn) == .ts_parenthesized_type) rtn = self.ast_ref.nodeData(rtn).lhs;
             if (self.ast_ref.nodeTag(rtn) != .ts_type_reference) break :rest_const;
@@ -22335,7 +22828,10 @@ pub const Checker = struct {
             const rname = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(rtn));
             var ci: usize = tp_count;
             for (names[0..tp_count], 0..) |nm, i| {
-                if (const_mask[i] and std.mem.eql(u8, nm, rname)) { ci = i; break; }
+                if (const_mask[i] and std.mem.eql(u8, nm, rname)) {
+                    ci = i;
+                    break;
+                }
             }
             if (ci == tp_count or arg_nodes.len <= rest_pi) break :rest_const;
             // Mutable-array constraint: stripping `readonly` would need to recurse
@@ -22347,7 +22843,7 @@ pub const Checker = struct {
             var tn: usize = 0;
             for (arg_nodes[rest_pi..]) |raw| {
                 if (tn >= tbuf.len) break :rest_const;
-                const an: NodeIndex = @enumFromInt(raw);
+                const an: NodeIndex = @fromBackingInt(@intCast(raw));
                 if (self.ast_ref.nodeTag(an) == .spread_element) break :rest_const; // defer spreads
                 const cf = self.inferAsConst(an);
                 if (cf.eq(tymod.ID_UNKNOWN)) break :rest_const;
@@ -22368,9 +22864,9 @@ pub const Checker = struct {
         for (arg_nodes, 0..) |arg_raw, ai| {
             const pidx = if (ai < params.len) ai else rest_pi;
             if (pidx == std.math.maxInt(usize) or pidx >= params.len) continue;
-            const param: NodeIndex = @enumFromInt(params[pidx]);
+            const param: NodeIndex = @fromBackingInt(@intCast(params[pidx]));
             const param_ty_node = self.paramAnnotationNode(param) orelse continue;
-            if (self.argIsContextSensitiveFn(@enumFromInt(arg_raw))) {
+            if (self.argIsContextSensitiveFn(@fromBackingInt(@intCast(arg_raw)))) {
                 // ...unless the callback's PARAMETER ANNOTATIONS are free of the
                 // type params this call is inferring: then its parameter types
                 // come from the enclosing instantiation, the arrow types fully
@@ -22383,7 +22879,7 @@ pub const Checker = struct {
                 // perfectly "concrete" `(x: any) => any` that would pollute the
                 // binding via any-wins — the pollution this exclusion exists for.
                 if (self.fnTypeParamsIndependentOf(param_ty_node, names[0..tp_count])) {
-                    const cs_ty = self.typeOf(@enumFromInt(arg_raw));
+                    const cs_ty = self.typeOf(@fromBackingInt(@intCast(arg_raw)));
                     if (self.store.get(cs_ty).kind == .function_t) {
                         self.matchTypeParam(param_ty_node, cs_ty, names[0..tp_count], bindings[0..tp_count]);
                         continue;
@@ -22391,14 +22887,14 @@ pub const Checker = struct {
                 }
                 // Contribute only the arrow's annotated (param-independent)
                 // return; the rest is deferred to the backward / pass-2 steps.
-                if (self.arrowAnnotatedReturnType(@enumFromInt(arg_raw)) != null)
-                    self.matchContextSensitiveReturn(@enumFromInt(arg_raw), param_ty_node, names[0..tp_count], bindings[0..tp_count]);
+                if (self.arrowAnnotatedReturnType(@fromBackingInt(@intCast(arg_raw))) != null)
+                    self.matchContextSensitiveReturn(@fromBackingInt(@intCast(arg_raw)), param_ty_node, names[0..tp_count], bindings[0..tp_count]);
                 continue;
             }
             // Defer a call whose own args are context-sensitive (`arrayize(wrap(
             // s=>…))`) — typing it now (params still open) gives bare params; it's
             // re-typed in pass 2 under the fixed context.
-            if (self.argIsContextSensitiveCall(@enumFromInt(arg_raw), 0)) continue;
+            if (self.argIsContextSensitiveCall(@fromBackingInt(@intCast(arg_raw)), 0)) continue;
             // `<const T>` matched DIRECTLY by a bare `x: T`: bind T to the CONST FORM
             // of the arg (literals preserved + readonly) rather than the widened
             // type (`f<const T>({a:"x"})` → `{ readonly a: "x" }`, not `{ a: string }`).
@@ -22414,7 +22910,7 @@ pub const Checker = struct {
                 const pname = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ptn));
                 for (names[0..tp_count], 0..) |nm, i| {
                     if (!const_mask[i] or !std.mem.eql(u8, nm, pname)) continue;
-                    var cf = self.inferAsConst(@enumFromInt(arg_raw));
+                    var cf = self.inferAsConst(@fromBackingInt(@intCast(arg_raw)));
                     // Mutable-array constraint (`<const T extends unknown[]>`): drop
                     // the `readonly` from the tuple form → a MUTABLE tuple.
                     if (const_strip_ro[i]) {
@@ -22430,7 +22926,7 @@ pub const Checker = struct {
                 }
             }
             if (did_const_bind) continue;
-            const arg_ty = self.typeOf(@enumFromInt(arg_raw));
+            const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_raw)));
             // For the rest param each trailing arg matches the rest ELEMENT.
             const match_node = if (pidx == rest_pi) self.restElementMatchNode(param_ty_node) else param_ty_node;
             self.matchTypeParam(match_node, arg_ty, names[0..tp_count], bindings[0..tp_count]);
@@ -22446,7 +22942,10 @@ pub const Checker = struct {
         // inference from arguments takes precedence).
         var any_unbound = false;
         for (bindings[0..tp_count]) |b| {
-            if (b.eq(TypeId.none)) { any_unbound = true; break; }
+            if (b.eq(TypeId.none)) {
+                any_unbound = true;
+                break;
+            }
         }
         if (any_unbound and call_expected != null and fd.return_type != .none) {
             var ret_node = fd.return_type;
@@ -22502,7 +23001,7 @@ pub const Checker = struct {
             const single_name = names[i .. i + 1];
             var mentioned_directly = false;
             for (params) |praw| {
-                var pn: NodeIndex = @enumFromInt(praw);
+                var pn: NodeIndex = @fromBackingInt(@intCast(praw));
                 if (self.ast_ref.nodeTag(pn) == .ts_parameter_property) pn = self.ast_ref.nodeData(pn).lhs;
                 if (self.ast_ref.nodeTag(pn) == .assignment_pattern) pn = self.ast_ref.nodeData(pn).lhs;
                 if (self.ast_ref.nodeTag(pn) == .rest_element) pn = self.ast_ref.nodeData(pn).lhs;
@@ -22510,7 +23009,10 @@ pub const Checker = struct {
                 var an = ann;
                 while (self.ast_ref.nodeTag(an) == .ts_parenthesized_type) an = self.ast_ref.nodeData(an).lhs;
                 if (self.ast_ref.nodeTag(an) == .ts_function_type) continue; // callback — not "direct"
-                if (self.typeNodeMentionsName(an, single_name, 0)) { mentioned_directly = true; break; }
+                if (self.typeNodeMentionsName(an, single_name, 0)) {
+                    mentioned_directly = true;
+                    break;
+                }
             }
             if (mentioned_directly) continue;
             bindings[i] = resolved;
@@ -22554,14 +23056,14 @@ pub const Checker = struct {
                 for (arg_nodes, 0..) |arg_raw, ai| {
                     const pidx = if (ai < params.len) ai else rest_pi;
                     if (pidx == std.math.maxInt(usize) or pidx >= params.len) continue;
-                    const arg_node: NodeIndex = @enumFromInt(arg_raw);
+                    const arg_node: NodeIndex = @fromBackingInt(@intCast(arg_raw));
                     // Deferred context-sensitive arrows AND nested calls (re-typed
                     // under the now-fixed context so `arrayize(wrap(s=>…))`'s inner
                     // wrap sees the outer T=string).
                     const is_cs_fn = self.argIsContextSensitiveFn(arg_node) and
                         self.arrowAnnotatedReturnType(arg_node) == null;
                     if (!is_cs_fn and !self.argIsContextSensitiveCall(arg_node, 0)) continue;
-                    const param: NodeIndex = @enumFromInt(params[pidx]);
+                    const param: NodeIndex = @fromBackingInt(@intCast(params[pidx]));
                     const param_ty_node = self.paramAnnotationNode(param) orelse continue;
                     const arg_ty = self.typeOf(arg_node);
                     const match_node = if (pidx == rest_pi) self.restElementMatchNode(param_ty_node) else param_ty_node;
@@ -22584,17 +23086,20 @@ pub const Checker = struct {
         // by pass 1 / backward (regardless of argument order).
         var nothing_bound = true;
         for (bindings[0..tp_count]) |b| {
-            if (!b.eq(TypeId.none)) { nothing_bound = false; break; }
+            if (!b.eq(TypeId.none)) {
+                nothing_bound = false;
+                break;
+            }
         }
         if (nothing_bound) {
             for (arg_nodes, 0..) |arg_raw, ai| {
                 const pidx = if (ai < params.len) ai else rest_pi;
                 if (pidx == std.math.maxInt(usize) or pidx >= params.len) continue;
-                if (!self.argIsContextSensitiveFn(@enumFromInt(arg_raw))) continue;
-                if (self.arrowAnnotatedReturnType(@enumFromInt(arg_raw)) != null) continue;
-                const param: NodeIndex = @enumFromInt(params[pidx]);
+                if (!self.argIsContextSensitiveFn(@fromBackingInt(@intCast(arg_raw)))) continue;
+                if (self.arrowAnnotatedReturnType(@fromBackingInt(@intCast(arg_raw))) != null) continue;
+                const param: NodeIndex = @fromBackingInt(@intCast(params[pidx]));
                 const param_ty_node = self.paramAnnotationNode(param) orelse continue;
-                const arg_ty = self.typeOf(@enumFromInt(arg_raw));
+                const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_raw)));
                 const match_node = if (pidx == rest_pi) self.restElementMatchNode(param_ty_node) else param_ty_node;
                 self.matchTypeParam(match_node, arg_ty, names[0..tp_count], bindings[0..tp_count]);
             }
@@ -22620,7 +23125,7 @@ pub const Checker = struct {
         if (self.ast_ref.nodeTag(pn) != .ts_function_type) return;
         const pd = self.ast_ref.nodeData(pn);
         if (pd.lhs == .none) return;
-        const pfd = self.ast_ref.extraData(ast.FnData, @intFromEnum(pd.lhs));
+        const pfd = self.ast_ref.extraData(ast.FnData, @backingInt(pd.lhs));
         // A ts_function_type's return node lives in `body` (the parser reuses
         // the field for type position); fall back to return_type.
         const cb_ret_node = if (pfd.body != .none) pfd.body else pfd.return_type;
@@ -22637,9 +23142,8 @@ pub const Checker = struct {
         if (d.lhs == .none) return null;
         var rt: NodeIndex = .none;
         switch (self.ast_ref.nodeTag(arg)) {
-            .arrow_fn, .async_arrow_fn => rt = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(d.lhs)).return_type,
-            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr =>
-                rt = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs)).return_type,
+            .arrow_fn, .async_arrow_fn => rt = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs)).return_type,
+            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => rt = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs)).return_type,
             else => return null,
         }
         if (rt == .none) return null;
@@ -22673,7 +23177,7 @@ pub const Checker = struct {
             else => return false,
         }
         for (self.callArguments(arg)) |inner_raw| {
-            const inner: NodeIndex = @enumFromInt(inner_raw);
+            const inner: NodeIndex = @fromBackingInt(@intCast(inner_raw));
             if (self.argIsContextSensitiveFn(inner)) return true;
             if (self.argIsContextSensitiveCall(inner, depth + 1)) return true;
         }
@@ -22687,14 +23191,14 @@ pub const Checker = struct {
             .arrow_fn, .async_arrow_fn => {
                 const d = self.ast_ref.nodeData(arg);
                 if (d.lhs == .none) return false;
-                const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(d.lhs));
+                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
                 ps = ad.params_start;
                 pe = ad.params_end;
             },
             .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                 const d = self.ast_ref.nodeData(arg);
                 if (d.lhs == .none) return false;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
                 ps = fd.params;
                 pe = fd.params_end;
             },
@@ -22702,7 +23206,7 @@ pub const Checker = struct {
         }
         if (ps >= pe or pe > self.ast_ref.extra_data.len) return false;
         for (self.ast_ref.extra_data[ps..pe]) |raw| {
-            const p: NodeIndex = @enumFromInt(raw);
+            const p: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.paramAnnotationNode(p) == null) return true;
         }
         return false;
@@ -22728,13 +23232,13 @@ pub const Checker = struct {
     /// the `D` node), or null when it has no default.
     fn calleeTypeParamDefaultNode(self: *Checker, callee: NodeIndex, idx: usize) ?NodeIndex {
         const fn_decl = self.findCalleeFnDecl(callee) orelse return null;
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(self.ast_ref.nodeData(fn_decl).lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(fn_decl).lhs));
         if (fd.type_params_end <= fd.type_params) return null;
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (fd.type_params_end > ext_len) return null;
         var tp_i: usize = 0;
         for (self.ast_ref.extra_data[fd.type_params..fd.type_params_end]) |raw| {
-            const tp_node: NodeIndex = @enumFromInt(raw);
+            const tp_node: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp_node) != .ts_type_parameter) continue;
             if (tp_i == idx) {
                 const def = self.ast_ref.nodeData(tp_node).rhs; // rhs = default (or .none)
@@ -22807,12 +23311,12 @@ pub const Checker = struct {
         const callee = self.ast_ref.nodeData(call).lhs;
         if (callee == .none) return null;
         const fn_decl = self.findCalleeFnDecl(callee) orelse return null;
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(self.ast_ref.nodeData(fn_decl).lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(fn_decl).lhs));
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (fd.params_end > ext_len) return null;
         const params = self.ast_ref.extra_data[fd.params..fd.params_end];
         if (param_index >= params.len) return null;
-        const param: NodeIndex = @enumFromInt(params[param_index]);
+        const param: NodeIndex = @fromBackingInt(@intCast(params[param_index]));
         const param_ty_node = self.paramAnnotationNode(param) orelse return null;
         var names_buf: [8][]const u8 = undefined;
         var bindings_buf: [8]TypeId = undefined;
@@ -22827,7 +23331,7 @@ pub const Checker = struct {
     fn callArguments(self: *Checker, call: NodeIndex) []const u32 {
         const d = self.ast_ref.nodeData(call);
         if (d.rhs == .none) return &.{};
-        const sr = self.ast_ref.extraData(ast.SubRange, @intFromEnum(d.rhs));
+        const sr = self.ast_ref.extraData(ast.SubRange, @backingInt(d.rhs));
         if (sr.start >= sr.end or sr.end > self.ast_ref.extra_data.len) return &.{};
         return self.ast_ref.extra_data[sr.start..sr.end];
     }
@@ -22866,7 +23370,7 @@ pub const Checker = struct {
         if (self.alias_match_depth >= 4) return;
         const decl = self.decl_index.primaryDecl(tname) orelse return;
         if (self.ast_ref.nodeTag(decl) != .ts_type_alias_decl) return;
-        const ad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(self.ast_ref.nodeData(decl).lhs));
+        const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         if (ad.type_node == .none) return;
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (ad.type_params >= ad.type_params_end or ad.type_params_end > ext_len) return;
@@ -22874,7 +23378,7 @@ pub const Checker = struct {
         var an: usize = 0;
         for (self.ast_ref.extra_data[ad.type_params..ad.type_params_end]) |raw| {
             if (an >= alias_names.len) break;
-            const tp: NodeIndex = @enumFromInt(raw);
+            const tp: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
             alias_names[an] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             an += 1;
@@ -22893,7 +23397,7 @@ pub const Checker = struct {
         for (0..an) |i| {
             if (i >= ta_nodes.len) break;
             if (alias_binds[i].eq(TypeId.none)) continue;
-            self.matchTypeParam(@enumFromInt(ta_nodes[i]), alias_binds[i], names, bindings);
+            self.matchTypeParam(@fromBackingInt(@intCast(ta_nodes[i])), alias_binds[i], names, bindings);
         }
     }
 
@@ -22947,8 +23451,8 @@ pub const Checker = struct {
             // - generic `Foo<T>` matched against a type_ref with same outer name
             if ((std.mem.eql(u8, tname, "Array") or std.mem.eql(u8, tname, "ReadonlyArray")) and
                 (self.store.get(arg_ty).kind == .array_t or
-                 self.store.get(arg_ty).kind == .readonly_array_t or
-                 self.store.get(arg_ty).kind == .tuple_t))
+                    self.store.get(arg_ty).kind == .readonly_array_t or
+                    self.store.get(arg_ty).kind == .tuple_t))
             {
                 const elems = self.store.idsOf(self.store.get(arg_ty).list_data);
                 const first_ta = self.firstTypeArg(n);
@@ -22980,8 +23484,8 @@ pub const Checker = struct {
                             if (pc > 0) {
                                 const k_u = if (pc == 1) kbuf[0] else (self.store.unionOf(kbuf[0..pc]) catch kbuf[0]);
                                 const v_u = if (pc == 1) vbuf[0] else (self.store.unionOf(vbuf[0..pc]) catch vbuf[0]);
-                                self.matchTypeParam(@enumFromInt(ta_nodes[0]), k_u, names, bindings);
-                                self.matchTypeParam(@enumFromInt(ta_nodes[1]), v_u, names, bindings);
+                                self.matchTypeParam(@fromBackingInt(@intCast(ta_nodes[0])), k_u, names, bindings);
+                                self.matchTypeParam(@fromBackingInt(@intCast(ta_nodes[1])), v_u, names, bindings);
                             }
                         }
                     }
@@ -23009,7 +23513,7 @@ pub const Checker = struct {
                         if (std.mem.eql(u8, base, tname)) {
                             for (type_arg_nodes, 0..) |raw, ai| {
                                 if (ai >= aa.len) break;
-                                self.matchTypeParam(@enumFromInt(raw), aa[ai], names, bindings);
+                                self.matchTypeParam(@fromBackingInt(@intCast(raw)), aa[ai], names, bindings);
                             }
                             return;
                         }
@@ -23019,7 +23523,7 @@ pub const Checker = struct {
                     const arg_type_args = self.store.idsOf(arg_t.list_data);
                     for (type_arg_nodes, 0..) |raw, ai| {
                         if (ai >= arg_type_args.len) break;
-                        const ta_node: NodeIndex = @enumFromInt(raw);
+                        const ta_node: NodeIndex = @fromBackingInt(@intCast(raw));
                         self.matchTypeParam(ta_node, arg_type_args[ai], names, bindings);
                     }
                     return;
@@ -23059,11 +23563,11 @@ pub const Checker = struct {
         }
         if (tag == .ts_union_type or tag == .ts_intersection_type) {
             const d = self.ast_ref.nodeData(n);
-            const s = @intFromEnum(d.lhs);
-            const e = @intFromEnum(d.rhs);
+            const s = @backingInt(d.lhs);
+            const e = @backingInt(d.rhs);
             if (e > s and e <= self.ast_ref.extra_data.len) {
                 for (self.ast_ref.extra_data[s..e]) |raw| {
-                    const m: NodeIndex = @enumFromInt(raw);
+                    const m: NodeIndex = @fromBackingInt(@intCast(raw));
                     self.matchTypeParam(m, arg_ty, names, bindings);
                 }
             }
@@ -23082,13 +23586,13 @@ pub const Checker = struct {
             const ret_id = sigs[0].return_type;
             const fn_data = self.ast_ref.nodeData(n);
             if (fn_data.lhs == .none) return;
-            const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fn_data.lhs));
+            const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fn_data.lhs));
             // Match parameter type annotations against param types in the arg function_t.
             if (fd.params_end > fd.params and fd.params_end <= self.ast_ref.extra_data.len) {
                 const params = self.ast_ref.extra_data[fd.params..fd.params_end];
                 for (params, 0..) |raw, pi| {
                     if (pi >= param_type_ids.len) break;
-                    const param: NodeIndex = @enumFromInt(raw);
+                    const param: NodeIndex = @fromBackingInt(@intCast(raw));
                     const pty_node = self.paramAnnotationNode(param) orelse continue;
                     self.matchTypeParam(pty_node, param_type_ids[pi], names, bindings);
                 }
@@ -23119,7 +23623,7 @@ pub const Checker = struct {
             const slice = self.directRange(d.lhs, d.rhs) orelse return;
             for (slice, 0..) |raw, i| {
                 if (i >= elems.len) break;
-                self.matchTypeParam(@enumFromInt(raw), self.peelRestElem(elems[i]), names, bindings);
+                self.matchTypeParam(@fromBackingInt(@intCast(raw)), self.peelRestElem(elems[i]), names, bindings);
             }
             return;
         }
@@ -23130,7 +23634,7 @@ pub const Checker = struct {
             const d = self.ast_ref.nodeData(n);
             const slice = self.directRange(d.lhs, d.rhs) orelse return;
             for (slice) |raw| {
-                const member: NodeIndex = @enumFromInt(raw);
+                const member: NodeIndex = @fromBackingInt(@intCast(raw));
                 if (self.ast_ref.nodeTag(member) != .ts_property_signature) continue;
                 const mdata = self.ast_ref.nodeData(member);
                 if (mdata.lhs == .none or mdata.rhs == .none) continue;
@@ -23162,7 +23666,7 @@ pub const Checker = struct {
         const d = self.ast_ref.nodeData(decl);
         if (d.lhs == .none) return null;
         if (self.ast_ref.nodeTag(decl) == .ts_method_signature) {
-            const sd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(d.lhs));
+            const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(d.lhs));
             return .{
                 .tp_start = sd.type_params,
                 .tp_end = sd.type_params_end,
@@ -23171,7 +23675,7 @@ pub const Checker = struct {
                 .return_type = sd.return_type,
             };
         }
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
         return .{
             .tp_start = fd.type_params,
             .tp_end = fd.type_params_end,
@@ -23199,14 +23703,14 @@ pub const Checker = struct {
         if (tname.len == 0) return null;
         const decl = self.declAt(tname, callee) orelse return null;
         if (self.ast_ref.nodeTag(decl) != .ts_interface_decl) return null;
-        const idata = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(self.ast_ref.nodeData(decl).lhs));
+        const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         if (idata.body_end <= idata.body_start or idata.body_end > self.ast_ref.extra_data.len) return null;
         for (self.ast_ref.extra_data[idata.body_start..idata.body_end]) |raw| {
-            const member: NodeIndex = @enumFromInt(raw);
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(member) != .ts_method_signature) continue;
             const mdata = self.ast_ref.nodeData(member);
             if (mdata.lhs == .none) continue;
-            const sd = self.ast_ref.extraData(ast.InterfaceSigData, @intFromEnum(mdata.lhs));
+            const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
             if (sd.key == .none) continue;
             if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(sd.key)), prop)) continue;
             if (sd.type_params_end <= sd.type_params) continue; // not generic
@@ -23218,7 +23722,7 @@ pub const Checker = struct {
     fn findCalleeFnDecl(self: *Checker, callee: NodeIndex) ?NodeIndex {
         var c = callee;
         while (self.ast_ref.nodeTag(c) == .grouping_expr or
-               self.ast_ref.nodeTag(c) == .ts_instantiation_expr)
+            self.ast_ref.nodeTag(c) == .ts_instantiation_expr)
             c = self.ast_ref.nodeData(c).lhs;
         // `obj.method(…)` on an interface: infer the METHOD's own type params.
         if (self.ast_ref.nodeTag(c) == .member_expr) return self.findCalleeMethodSig(c);
@@ -23231,7 +23735,7 @@ pub const Checker = struct {
             if (t == .fn_decl or t == .async_fn_decl or t == .ts_declare_function or
                 t == .generator_fn_decl or t == .async_generator_fn_decl)
             {
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(self.ast_ref.nodeData(ni).lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(ni).lhs));
                 if (fd.name == .none) continue;
                 const dn = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name));
                 if (std.mem.eql(u8, dn, name)) return ni;
@@ -23252,7 +23756,7 @@ pub const Checker = struct {
                 // Only return if the function type is generic (has type params) —
                 // otherwise there is nothing to substitute.
                 const fn_d = self.ast_ref.nodeData(ann_inner);
-                const fn_fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fn_d.lhs));
+                const fn_fd = self.ast_ref.extraData(ast.FnData, @backingInt(fn_d.lhs));
                 if (fn_fd.type_params_end <= fn_fd.type_params) continue;
                 return ann_inner;
             }
@@ -23276,9 +23780,7 @@ pub const Checker = struct {
             }
             const tag = self.ast_ref.nodeTag(cur);
             switch (tag) {
-                .optional_member_expr,
-                .optional_computed_member_expr,
-                .optional_call_expr => break :walk true,
+                .optional_member_expr, .optional_computed_member_expr, .optional_call_expr => break :walk true,
                 .member_expr, .computed_member_expr, .call_expr => {
                     cur = self.ast_ref.nodeData(cur).lhs;
                 },
@@ -23312,8 +23814,14 @@ pub const Checker = struct {
         // `call_expr(new_expr(...))` for `new X<T>()` calls).
         while (true) {
             const tag = self.ast_ref.nodeTag(c);
-            if (tag == .grouping_expr) { c = self.ast_ref.nodeData(c).lhs; continue; }
-            if (tag == .new_expr) { c = self.ast_ref.nodeData(c).lhs; continue; }
+            if (tag == .grouping_expr) {
+                c = self.ast_ref.nodeData(c).lhs;
+                continue;
+            }
+            if (tag == .new_expr) {
+                c = self.ast_ref.nodeData(c).lhs;
+                continue;
+            }
             break;
         }
         var type_args_start: u32 = 0;
@@ -23385,7 +23893,7 @@ pub const Checker = struct {
             const n = @min(slice.len, args_buf.len);
             var i: usize = 0;
             while (i < n) : (i += 1) {
-                const arg_node: NodeIndex = @enumFromInt(slice[i]);
+                const arg_node: NodeIndex = @fromBackingInt(@intCast(slice[i]));
                 args_buf[i] = self.resolveTypeNode(arg_node);
             }
             break :blk n;
@@ -23406,7 +23914,7 @@ pub const Checker = struct {
             if (std.mem.eql(u8, nm, "Set") or std.mem.eql(u8, nm, "WeakSet")) {
                 const arg_nodes = self.callArguments(call_node);
                 if (arg_nodes.len > 0) {
-                    const arg_ty = self.typeOf(@enumFromInt(arg_nodes[0]));
+                    const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_nodes[0])));
                     if (self.elementTypeOf(arg_ty)) |elem_ty| {
                         args_buf[0] = switch (self.store.get(elem_ty).kind) {
                             .string_literal => tymod.ID_STRING,
@@ -23429,7 +23937,7 @@ pub const Checker = struct {
     fn findConstructorMember(self: *Checker, members: []const u32) NodeIndex {
         var fallback: NodeIndex = .none;
         for (members) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             const mtag = self.ast_ref.nodeTag(m);
             if (mtag == .method_def) {
                 const mdata = self.ast_ref.nodeData(m);
@@ -23458,8 +23966,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (decl_name.toInt() >= parents.len) return null;
         const pidx = parents[decl_name.toInt()];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const p: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const p: NodeIndex = @fromBackingInt(@intCast(pidx));
         if (self.ast_ref.nodeTag(p) != .class_decl) return null;
         return p;
     }
@@ -23472,7 +23980,7 @@ pub const Checker = struct {
     fn inferClassTypeArgs(self: *Checker, class_decl: NodeIndex, call_node: NodeIndex, out: *[8]TypeId) usize {
         const cdata = self.ast_ref.nodeData(class_decl);
         if (cdata.lhs == .none) return 0;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (cd.type_params_end <= cd.type_params or cd.type_params_end > ext_len) return 0;
         var names: [8][]const u8 = undefined;
@@ -23480,7 +23988,7 @@ pub const Checker = struct {
         var tp_count: usize = 0;
         for (self.ast_ref.extra_data[cd.type_params..cd.type_params_end]) |raw| {
             if (tp_count >= names.len) break;
-            const tp_node: NodeIndex = @enumFromInt(raw);
+            const tp_node: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp_node) != .ts_type_parameter) continue;
             names[tp_count] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node));
             tp_nodes[tp_count] = tp_node;
@@ -23496,13 +24004,13 @@ pub const Checker = struct {
             if (self.directRange(self.ast_ref.nodeData(cd.body).lhs, self.ast_ref.nodeData(cd.body).rhs)) |members| {
                 const ctor = self.findConstructorMember(members);
                 if (ctor != .none) {
-                    const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(self.ast_ref.nodeData(ctor).rhs));
+                    const md = self.ast_ref.extraData(ast.MethodData, @backingInt(self.ast_ref.nodeData(ctor).rhs));
                     if (md.params_end > md.params_start and md.params_end <= ext_len) {
                         const params = self.ast_ref.extra_data[md.params_start..md.params_end];
                         // Trailing rest parameter (peel default / parameter-property).
                         var rest_pi: usize = std.math.maxInt(usize);
                         {
-                            var pn: NodeIndex = @enumFromInt(params[params.len - 1]);
+                            var pn: NodeIndex = @fromBackingInt(@intCast(params[params.len - 1]));
                             if (self.ast_ref.nodeTag(pn) == .assignment_pattern) pn = self.ast_ref.nodeData(pn).lhs;
                             if (self.ast_ref.nodeTag(pn) == .ts_parameter_property) pn = self.ast_ref.nodeData(pn).lhs;
                             if (self.ast_ref.nodeTag(pn) == .rest_element) rest_pi = params.len - 1;
@@ -23511,9 +24019,9 @@ pub const Checker = struct {
                         for (arg_nodes, 0..) |arg_raw, ai| {
                             const pidx = if (ai < params.len) ai else rest_pi;
                             if (pidx == std.math.maxInt(usize) or pidx >= params.len) continue;
-                            const param: NodeIndex = @enumFromInt(params[pidx]);
+                            const param: NodeIndex = @fromBackingInt(@intCast(params[pidx]));
                             const param_ty_node = self.paramAnnotationNode(param) orelse continue;
-                            const arg_ty = self.typeOf(@enumFromInt(arg_raw));
+                            const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_raw)));
                             const match_node = if (pidx == rest_pi) self.restElementMatchNode(param_ty_node) else param_ty_node;
                             self.matchTypeParam(match_node, arg_ty, names[0..tp_count], out[0..tp_count]);
                         }
@@ -23576,12 +24084,12 @@ pub const Checker = struct {
         // intersection); BigInt64Array/BigUint64Array are es2020+ only (older
         // targets lack the lib → tsc types them `any`).
         const is_std_ta = eqAny(name, &.{
-            "Int8Array",  "Uint8Array",  "Uint8ClampedArray",
-            "Int16Array", "Uint16Array", "Int32Array",
+            "Int8Array",   "Uint8Array",   "Uint8ClampedArray",
+            "Int16Array",  "Uint16Array",  "Int32Array",
             "Uint32Array", "Float32Array", "Float64Array",
         });
         const is_bigint_ta = eqAny(name, &.{ "BigInt64Array", "BigUint64Array" }) and
-            @intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2020);
+            @backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2020);
         if ((is_std_ta or is_bigint_ta) and !self.decl_index.hasType(name)) {
             if (args.len >= 1) return self.store.typeRef(name, args) catch null;
             const ab = self.store.typeRef("ArrayBuffer", &.{}) catch return null;
@@ -23658,7 +24166,7 @@ pub const Checker = struct {
             if (fnode == .none) continue;
             const d = self.ast_ref.nodeData(fnode);
             if (d.lhs == .none) continue;
-            const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
+            const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
             if (!self.bodyAssignsThisProperty(fd.body)) continue;
             // Skip GENERIC JS constructors (JSDoc `@template`): tsc renders the
             // instance with type args (`new Cp(1)` → `Cp<number>`), which the
@@ -23763,7 +24271,7 @@ pub const Checker = struct {
     /// span that extends past extra_data.
     fn safeSubRange(self: *Checker, slot: NodeIndex) ?SubRange {
         if (slot == .none) return null;
-        const idx = @intFromEnum(slot);
+        const idx = @backingInt(slot);
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (idx + 1 >= ext_len) return null;
         const r = self.ast_ref.extraData(SubRange, idx);
@@ -23779,8 +24287,8 @@ pub const Checker = struct {
     /// is .none or the range extends past extra_data.
     fn directRange(self: *Checker, lhs: NodeIndex, rhs: NodeIndex) ?[]const u32 {
         if (lhs == .none or rhs == .none) return null;
-        const s = @intFromEnum(lhs);
-        const e = @intFromEnum(rhs);
+        const s = @backingInt(lhs);
+        const e = @backingInt(rhs);
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (s > e or e > ext_len) return null;
         return self.ast_ref.extra_data[s..e];
@@ -23796,8 +24304,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return false;
         const p = parents[node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none)) return false;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none)) return false;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         const ptag = self.ast_ref.nodeTag(pn);
         if (ptag == .declarator) {
             const pn_data = self.ast_ref.nodeData(pn);
@@ -23829,7 +24337,7 @@ pub const Checker = struct {
                 // A pattern consisting solely of a rest element like `[...r]`
                 // does not fix the tuple length; the default stays T[].
                 if (pat_slice.len == 1) {
-                    const e0: NodeIndex = @enumFromInt(pat_slice[0]);
+                    const e0: NodeIndex = @fromBackingInt(@intCast(pat_slice[0]));
                     if (e0 != .none and self.ast_ref.nodeTag(e0) == .rest_element) return false;
                 }
                 return true;
@@ -23837,8 +24345,8 @@ pub const Checker = struct {
             // Element default inside a pattern: `[a = [1, 2]]` — grandparent is the outer pattern.
             if (pn.toInt() >= parents.len) return false;
             const gp = parents[pn.toInt()];
-            if (gp == @intFromEnum(NodeIndex.none)) return false;
-            return switch (self.ast_ref.nodeTag(@enumFromInt(gp))) {
+            if (gp == @backingInt(NodeIndex.none)) return false;
+            return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(gp)))) {
                 .array_pattern, .object_pattern, .property => true,
                 else => false,
             };
@@ -23853,17 +24361,16 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return false;
         const p = parents[node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none)) return false;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none)) return false;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         if (self.ast_ref.nodeTag(pn) != .spread_element) return false;
         // Verify the spread_element itself is inside a call (not an array literal).
         if (pn.toInt() >= parents.len) return false;
         const gp_raw = parents[pn.toInt()];
-        if (gp_raw == @intFromEnum(NodeIndex.none)) return false;
-        const gp: NodeIndex = @enumFromInt(gp_raw);
+        if (gp_raw == @backingInt(NodeIndex.none)) return false;
+        const gp: NodeIndex = @fromBackingInt(@intCast(gp_raw));
         return switch (self.ast_ref.nodeTag(gp)) {
-            .call_expr, .optional_call_expr,
-            .new_expr, .tagged_template => true,
+            .call_expr, .optional_call_expr, .new_expr, .tagged_template => true,
             else => false,
         };
     }
@@ -23875,8 +24382,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return tymod.ID_NEVER;
         const p = parents[node.toInt()];
-        if (p == @intFromEnum(NodeIndex.none)) return tymod.ID_NEVER;
-        const pn: NodeIndex = @enumFromInt(p);
+        if (p == @backingInt(NodeIndex.none)) return tymod.ID_NEVER;
+        const pn: NodeIndex = @fromBackingInt(@intCast(p));
         const pn_tag = self.ast_ref.nodeTag(pn);
         // The array is the initializer of a `const`/`let`/`var` declarator or a
         // class property (`private x = []`) — both use evolving-array `any[]`.
@@ -23917,8 +24424,8 @@ pub const Checker = struct {
                 const ni = node.toInt();
                 if (ni >= parents.len) break :blk null;
                 const pidx = parents[ni];
-                if (pidx == @intFromEnum(NodeIndex.none)) break :blk null;
-                const pn: NodeIndex = @enumFromInt(pidx);
+                if (pidx == @backingInt(NodeIndex.none)) break :blk null;
+                const pn: NodeIndex = @fromBackingInt(@intCast(pidx));
                 const pn_data = self.ast_ref.nodeData(pn);
                 if (self.ast_ref.nodeTag(pn) != .assign) break :blk null;
                 if (pn_data.rhs != node) break :blk null;
@@ -23992,7 +24499,7 @@ pub const Checker = struct {
             var tup_buf: [32]TypeId = undefined;
             var i: usize = 0;
             while (i < slice.len) : (i += 1) {
-                const en: NodeIndex = @enumFromInt(slice[i]);
+                const en: NodeIndex = @fromBackingInt(@intCast(slice[i]));
                 if (en == .none or self.ast_ref.nodeTag(en) == .spread_element) break :tuple_blk;
                 const exp_el: TypeId = if (has_rest and i >= fixed)
                     rest_el
@@ -24020,7 +24527,7 @@ pub const Checker = struct {
         var pending_holes: usize = 0;
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const elem_node: NodeIndex = @enumFromInt(slice[i]);
+            const elem_node: NodeIndex = @fromBackingInt(@intCast(slice[i]));
             if (elem_node == .none) {
                 // With strictNullChecks, track leading holes too; without it, only
                 // holes after the first real element contribute undefined.
@@ -24032,7 +24539,10 @@ pub const Checker = struct {
             // Flush pending holes — they are now confirmed non-trailing holes.
             if (pending_holes > 0) {
                 const slots = @min(pending_holes, buf.len - n_used);
-                for (0..slots) |_| { buf[n_used] = tymod.ID_UNDEFINED; n_used += 1; }
+                for (0..slots) |_| {
+                    buf[n_used] = tymod.ID_UNDEFINED;
+                    n_used += 1;
+                }
                 pending_holes = 0;
             }
             has_real_elem = true;
@@ -24069,7 +24579,10 @@ pub const Checker = struct {
             var has_non_null = false;
             for (buf[0..n_used]) |m| {
                 const mk = self.store.get(m).kind;
-                if (mk != .null_t and mk != .undefined_t) { has_non_null = true; break; }
+                if (mk != .null_t and mk != .undefined_t) {
+                    has_non_null = true;
+                    break;
+                }
             }
             if (!has_non_null) break :non_strict_null_strip;
             var w: usize = 0;
@@ -24109,7 +24622,10 @@ pub const Checker = struct {
             // If ALL elements are `as const`, preserve the literal types.
             var all_as_const = true;
             for (0..n_used) |j| {
-                if (!is_const_elem[j]) { all_as_const = false; break; }
+                if (!is_const_elem[j]) {
+                    all_as_const = false;
+                    break;
+                }
             }
             if (all_as_const) {
                 // `["a" as const, "b" as const]` → `("a" | "b")[]`
@@ -24162,10 +24678,22 @@ pub const Checker = struct {
         for (0..n_used) |j| {
             const et = self.store.get(buf[j]);
             const w: TypeId = if (is_const_elem[j]) buf[j] else switch (et.kind) {
-                .string_literal => blk: { any_widened = true; break :blk tymod.ID_STRING; },
-                .number_literal => blk: { any_widened = true; break :blk tymod.ID_NUMBER; },
-                .bigint_literal => blk: { any_widened = true; break :blk tymod.ID_BIGINT; },
-                .boolean_literal => blk: { any_widened = true; break :blk tymod.ID_BOOLEAN; },
+                .string_literal => blk: {
+                    any_widened = true;
+                    break :blk tymod.ID_STRING;
+                },
+                .number_literal => blk: {
+                    any_widened = true;
+                    break :blk tymod.ID_NUMBER;
+                },
+                .bigint_literal => blk: {
+                    any_widened = true;
+                    break :blk tymod.ID_BIGINT;
+                },
+                .boolean_literal => blk: {
+                    any_widened = true;
+                    break :blk tymod.ID_BOOLEAN;
+                },
                 else => buf[j],
             };
             widened_elems_buf[j] = w;
@@ -24235,7 +24763,7 @@ pub const Checker = struct {
         if (params_end <= params_start) return false;
         if (params_end > self.ast_ref.extra_data.len) return false;
         const first_raw = self.ast_ref.extra_data[params_start];
-        const first: NodeIndex = @enumFromInt(first_raw);
+        const first: NodeIndex = @fromBackingInt(@intCast(first_raw));
         if (self.ast_ref.nodeTag(first) != .identifier) return false;
         const tok = self.ast_ref.nodeMainToken(first);
         if (!std.mem.eql(u8, self.ast_ref.tokenText(tok), "this")) return false;
@@ -24251,11 +24779,11 @@ pub const Checker = struct {
     fn fnFirstParamIsThisVoid(self: *Checker, fn_node: NodeIndex) bool {
         const data = self.ast_ref.nodeData(fn_node);
         if (data.lhs == .none) return false;
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
         if (fd.params_end <= fd.params) return false;
         if (fd.params_end > self.ast_ref.extra_data.len) return false;
         const first_raw = self.ast_ref.extra_data[fd.params];
-        const first: NodeIndex = @enumFromInt(first_raw);
+        const first: NodeIndex = @fromBackingInt(@intCast(first_raw));
         if (self.ast_ref.nodeTag(first) != .identifier) return false;
         const tok = self.ast_ref.nodeMainToken(first);
         if (!std.mem.eql(u8, self.ast_ref.tokenText(tok), "this")) return false;
@@ -24274,11 +24802,11 @@ pub const Checker = struct {
     /// widened `{ k: string; }`.
     fn nodeIsAsConstOperand(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const ni = @intFromEnum(node);
+        const ni = @backingInt(node);
         if (ni >= parents.len) return false;
         const pidx = parents[ni];
-        if (pidx == @intFromEnum(NodeIndex.none) or pidx >= self.ast_ref.nodes.len) return false;
-        const parent: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none) or pidx >= self.ast_ref.nodes.len) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
         const parent_tag = self.ast_ref.nodeTag(parent);
         const as_data = self.ast_ref.nodeData(parent);
         if (parent_tag == .ts_as_expr) {
@@ -24341,7 +24869,7 @@ pub const Checker = struct {
         var n: usize = 0;
         for (slice) |raw| {
             if (n >= buf.len) break;
-            const p: NodeIndex = @enumFromInt(raw);
+            const p: NodeIndex = @fromBackingInt(@intCast(raw));
             const pt = self.ast_ref.nodeTag(p);
             switch (pt) {
                 .property => {
@@ -24434,8 +24962,8 @@ pub const Checker = struct {
                     const pd = self.ast_ref.nodeData(p);
                     if (pd.lhs == .none or pd.rhs == .none) continue;
                     const key_name = self.staticPropertyKey(pd.lhs) orelse continue;
-                    const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pd.rhs));
-                    const is_async = (md.modifiers & ast.ModifierBit.@"async") != 0;
+                    const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pd.rhs));
+                    const is_async = (md.modifiers & ast.ModifierBit.async) != 0;
                     const is_generator = (md.modifiers & ast.ModifierBit.generator) != 0;
                     const fn_ty = self.buildFunctionTypeG(
                         md.params_start,
@@ -24472,7 +25000,7 @@ pub const Checker = struct {
                     // body depends on an unresolved `this` — bail rather than
                     // emit a guessed type.
                     if (key_name.len > 0 and key_name[0] == '#') return tymod.ID_UNKNOWN;
-                    const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pd.rhs));
+                    const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pd.rhs));
                     // Skip body inference when the getter is annotated — typing
                     // the body can re-enter the (in-progress) object literal via
                     // a self-reference (`get foo(): string { return a.foo }`).
@@ -24514,7 +25042,7 @@ pub const Checker = struct {
                     if (pd.lhs == .none or pd.rhs == .none) return tymod.ID_UNKNOWN;
                     const key_name = self.objectMemberKey(pd.lhs) orelse return tymod.ID_UNKNOWN;
                     if (key_name.len > 0 and key_name[0] == '#') return tymod.ID_UNKNOWN;
-                    const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(pd.rhs));
+                    const md = self.ast_ref.extraData(ast.MethodData, @backingInt(pd.rhs));
                     // Only the parameter type matters — skip body inference (it can
                     // re-enter the in-progress object via `a.foo = value`).
                     const fn_ty = self.buildFunctionType(md.params_start, md.params_end, md.return_type, NodeIndex.none, false, false);
@@ -24636,15 +25164,15 @@ pub const Checker = struct {
     /// the literal type rather than widening.
     fn computedPropInConstAssertion(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         const ni = node.toInt();
         if (ni >= parents.len) return false;
         const p = parents[ni]; // object_literal
         if (p == NONE or p >= parents.len) return false;
         const gp = parents[p]; // ts_as_expr?
         if (gp == NONE or gp >= self.ast_ref.nodes.len) return false;
-        if (self.ast_ref.nodeTag(@enumFromInt(gp)) != .ts_as_expr) return false;
-        const as_data = self.ast_ref.nodeData(@enumFromInt(gp));
+        if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(gp))) != .ts_as_expr) return false;
+        const as_data = self.ast_ref.nodeData(@fromBackingInt(@intCast(gp)));
         if (as_data.rhs == .none or self.ast_ref.nodeTag(as_data.rhs) != .ts_type_reference) return false;
         return std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(as_data.rhs)), "const");
     }
@@ -24725,11 +25253,11 @@ pub const Checker = struct {
         const root_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(data.lhs));
         if (self.namespaceImportSpecAt(root_name, data.lhs) == null) return null;
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (member_node.toInt() < parents.len) parents[member_node.toInt()] else NONE;
         var guard: u8 = 0;
         const in_typeof = while (p != NONE and p < parents.len and p < self.ast_ref.nodes.len and guard < 4) : (guard += 1) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(p))) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)))) {
                 .ts_typeof_type => break true,
                 .ts_type_reference, .member_expr, .grouping_expr => {},
                 else => break false,
@@ -25028,8 +25556,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (use_site == .none or use_site.toInt() >= parents.len) return false;
         const pi = parents[use_site.toInt()];
-        if (pi == @intFromEnum(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return false;
-        const member: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return false;
+        const member: NodeIndex = @fromBackingInt(@intCast(pi));
         switch (self.ast_ref.nodeTag(member)) {
             .member_expr, .optional_member_expr => {},
             else => return false,
@@ -25042,8 +25570,8 @@ pub const Checker = struct {
             const ni = n.toInt();
             if (ni >= parents.len) return false;
             const p2 = parents[ni];
-            if (p2 == @intFromEnum(NodeIndex.none) or p2 >= self.ast_ref.nodes.len) return false;
-            const pn: NodeIndex = @enumFromInt(p2);
+            if (p2 == @backingInt(NodeIndex.none) or p2 >= self.ast_ref.nodes.len) return false;
+            const pn: NodeIndex = @fromBackingInt(@intCast(p2));
             switch (self.ast_ref.nodeTag(pn)) {
                 .prefix_inc, .prefix_dec, .postfix_inc, .postfix_dec => return true,
                 .grouping_expr => n = pn,
@@ -25063,13 +25591,13 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const tag = self.ast_ref.nodeTag(ni);
             if (tag != .class_decl and tag != .ts_enum_decl and tag != .ts_namespace_decl) continue;
             const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
             if (off < rng[0] or off >= rng[1]) continue;
             const nm: []const u8 = if (tag == .class_decl) blk: {
-                const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(self.ast_ref.nodeData(ni).lhs));
+                const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(self.ast_ref.nodeData(ni).lhs));
                 if (cd.name == .none) break :blk "";
                 break :blk self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
             } else self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ni) + 1); // enum/namespace name follows the keyword
@@ -25086,7 +25614,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .ts_module_decl) continue;
             const raw = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ni) + 1);
             if (raw.len < 2 or (raw[0] != '\'' and raw[0] != '"')) continue;
@@ -25292,7 +25820,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
             const b = self.importDeclBinding(ni) orelse continue;
             if (!std.mem.eql(u8, b.name, alias)) continue;
@@ -25312,7 +25840,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
             const ioff = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
             if (ioff < cur.start or ioff >= cur.end) continue;
@@ -25350,10 +25878,10 @@ pub const Checker = struct {
     /// The name of the ambient `declare module "X"` enclosing `decl`, if any.
     fn ambientModuleNameOf(self: *Checker, decl: NodeIndex) ?[]const u8 {
         const parents = self.semantic.parent_indices;
-        var p: u32 = if (decl.toInt() < parents.len) parents[decl.toInt()] else @intFromEnum(NodeIndex.none);
+        var p: u32 = if (decl.toInt() < parents.len) parents[decl.toInt()] else @backingInt(NodeIndex.none);
         var guard: u8 = 0;
-        while (p != @intFromEnum(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 12) : (guard += 1) {
-            const pn: NodeIndex = @enumFromInt(p);
+        while (p != @backingInt(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 12) : (guard += 1) {
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             if (self.ast_ref.nodeTag(pn) == .ts_module_decl) {
                 const raw = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pn) + 1);
                 if (raw.len >= 2 and (raw[0] == '\'' or raw[0] == '"')) return raw[1 .. raw.len - 1];
@@ -25369,7 +25897,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
             const off = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(ni));
             if (off < sec.start or off >= sec.end) continue;
@@ -25380,10 +25908,10 @@ pub const Checker = struct {
                 }
                 continue;
             }
-            const idata = self.ast_ref.extraData(ast.ImportData, @intFromEnum(d.lhs));
+            const idata = self.ast_ref.extraData(ast.ImportData, @backingInt(d.lhs));
             if (idata.specifiers_end <= idata.specifiers_start) continue;
             for (self.ast_ref.extra_data[idata.specifiers_start..idata.specifiers_end]) |raw_idx| {
-                const sn: NodeIndex = @enumFromInt(raw_idx);
+                const sn: NodeIndex = @fromBackingInt(@intCast(raw_idx));
                 const sd = self.ast_ref.nodeData(sn);
                 const local: NodeIndex = switch (self.ast_ref.nodeTag(sn)) {
                     .import_specifier => sd.rhs,
@@ -25549,11 +26077,11 @@ pub const Checker = struct {
     /// True when `node` is lexically inside any `namespace`/`module` block.
     fn nodeInsideNamespace(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var depth: u16 = 0;
         while (p != NONE and depth < 128) : (depth += 1) {
-            const tag = self.ast_ref.nodeTag(@enumFromInt(p));
+            const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)));
             if (tag == .ts_namespace_decl or tag == .ts_module_decl) return true;
             p = parents[p];
         }
@@ -25564,11 +26092,11 @@ pub const Checker = struct {
     /// namespace/module (i.e. it is declared at the program top level).
     fn namespaceIsTopLevel(self: *Checker, decl: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (decl.toInt() < parents.len) parents[decl.toInt()] else NONE;
         var depth: u16 = 0;
         while (p != NONE and depth < 128) : (depth += 1) {
-            const tag = self.ast_ref.nodeTag(@enumFromInt(p));
+            const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)));
             if (tag == .ts_namespace_decl or tag == .ts_module_decl) return false;
             p = parents[p];
         }
@@ -25647,7 +26175,7 @@ pub const Checker = struct {
             const total: u32 = @intCast(self.ast_ref.nodes.len);
             var i: u32 = 1;
             while (i < total) : (i += 1) {
-                const ni: NodeIndex = @enumFromInt(i);
+                const ni: NodeIndex = @fromBackingInt(@intCast(i));
                 if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
                 const b = self.importDeclBinding(ni) orelse continue;
                 const src = self.resolvedModuleSpecSource(b.spec) orelse continue;
@@ -25671,7 +26199,7 @@ pub const Checker = struct {
             }
             i = 1;
             while (i < total) : (i += 1) {
-                const ni: NodeIndex = @enumFromInt(i);
+                const ni: NodeIndex = @fromBackingInt(@intCast(i));
                 if (self.ast_ref.nodeTag(ni) != .import_decl) continue;
                 const b = self.importDeclBinding(ni) orelse continue;
                 if (!b.is_require) continue;
@@ -25825,7 +26353,7 @@ pub const Checker = struct {
             if (alias.len == 0) return null;
             return .{ .name = alias, .spec = spec, .is_require = true };
         }
-        const idata = self.ast_ref.extraData(ast.ImportData, @intFromEnum(d.lhs));
+        const idata = self.ast_ref.extraData(ast.ImportData, @backingInt(d.lhs));
         const raw = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(idata.source));
         const spec: []const u8 = if (raw.len >= 2 and (raw[0] == '\'' or raw[0] == '"'))
             raw[1 .. raw.len - 1]
@@ -25833,7 +26361,7 @@ pub const Checker = struct {
             raw;
         if (idata.specifiers_end <= idata.specifiers_start) return null;
         for (self.ast_ref.extra_data[idata.specifiers_start..idata.specifiers_end]) |raw_idx| {
-            const sn: NodeIndex = @enumFromInt(raw_idx);
+            const sn: NodeIndex = @fromBackingInt(@intCast(raw_idx));
             if (self.ast_ref.nodeTag(sn) != .import_namespace_specifier) continue;
             const local = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(self.ast_ref.nodeData(sn).lhs));
             if (local.len == 0) continue;
@@ -25945,7 +26473,7 @@ pub const Checker = struct {
     fn requireCallSpec(self: *Checker, call: NodeIndex) ?[]const u8 {
         const args = self.callArguments(call);
         if (args.len != 1) return null;
-        const arg: NodeIndex = @enumFromInt(args[0]);
+        const arg: NodeIndex = @fromBackingInt(@intCast(args[0]));
         if (self.ast_ref.nodeTag(arg) != .string_literal) return null;
         const raw = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(arg));
         if (raw.len < 2) return null;
@@ -25966,7 +26494,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .ts_module_decl) continue;
             const raw = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ni) + 1);
             if (raw.len < 2 or (raw[0] != '\'' and raw[0] != '"')) continue;
@@ -26011,11 +26539,11 @@ pub const Checker = struct {
         const body = ns_data.rhs;
         if (body == .none or self.ast_ref.nodeTag(body) != .block_stmt) return null;
         const bd = self.ast_ref.nodeData(body);
-        const start = @intFromEnum(bd.lhs);
-        const end = @intFromEnum(bd.rhs);
+        const start = @backingInt(bd.lhs);
+        const end = @backingInt(bd.rhs);
         if (start >= end or end > self.ast_ref.extra_data.len) return null;
         for (self.ast_ref.extra_data[start..end]) |raw| {
-            const wrapper: NodeIndex = @enumFromInt(raw);
+            const wrapper: NodeIndex = @fromBackingInt(@intCast(raw));
             const wtag = self.ast_ref.nodeTag(wrapper);
             // Only EXPORTED members are accessible as `Ns.Member`; a bare
             // (non-exported) declaration is module-private and reads as `any`.
@@ -26026,12 +26554,12 @@ pub const Checker = struct {
             const tg = self.ast_ref.nodeTag(stmt);
             const decl_name: []const u8 = switch (tg) {
                 .class_decl => nm: {
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(self.ast_ref.nodeData(stmt).lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(self.ast_ref.nodeData(stmt).lhs));
                     if (cd.name == .none) break :nm "";
                     break :nm self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 },
                 .ts_enum_decl => nm: {
-                    const ed = self.ast_ref.extraData(ast.EnumData, @intFromEnum(self.ast_ref.nodeData(stmt).lhs));
+                    const ed = self.ast_ref.extraData(ast.EnumData, @backingInt(self.ast_ref.nodeData(stmt).lhs));
                     break :nm self.ast_ref.tokenText(ed.name);
                 },
                 .ts_namespace_decl, .ts_module_decl => nm: {
@@ -26244,7 +26772,7 @@ pub const Checker = struct {
     /// as the instance, so it is excluded.
     fn heritageBaseOwner(self: *Checker, node: NodeIndex) ?NodeIndex {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var cur = node;
         var guard: u8 = 0;
         while (guard < 6) : (guard += 1) {
@@ -26252,14 +26780,14 @@ pub const Checker = struct {
             if (ci >= parents.len) return null;
             const pi = parents[ci];
             if (pi == NONE or pi >= self.ast_ref.nodes.len) return null;
-            const parent: NodeIndex = @enumFromInt(pi);
+            const parent: NodeIndex = @fromBackingInt(@intCast(pi));
             switch (self.ast_ref.nodeTag(parent)) {
                 .member_expr, .grouping_expr => cur = parent,
                 .ts_instantiation_expr => return null,
                 .class_decl => {
                     const pd = self.ast_ref.nodeData(parent);
                     if (pd.lhs == .none) return null;
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pd.lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(pd.lhs));
                     return if (cd.super_class == cur) parent else null;
                 },
                 else => return null,
@@ -26284,7 +26812,7 @@ pub const Checker = struct {
         while (guard < 32) : (guard += 1) {
             const d = self.ast_ref.nodeData(cur);
             if (d.lhs == .none) return false;
-            const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(d.lhs));
+            const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(d.lhs));
             if (cd.super_class == .none) return false;
             const base_name = self.rightmostNameOf(cd.super_class) orelse return false;
             const next = self.declAt(base_name, class_decl) orelse return false;
@@ -26366,11 +26894,11 @@ pub const Checker = struct {
         var i: u32 = 1;
         var n: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .class_decl) continue;
             const d = self.ast_ref.nodeData(ni);
             if (d.lhs == .none) continue;
-            const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(d.lhs));
+            const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(d.lhs));
             if (cd.name == .none) continue;
             if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name)), name)) continue;
             n += 1;
@@ -26382,10 +26910,10 @@ pub const Checker = struct {
     /// The nearest namespace/module declaration containing `node`.
     fn enclosingNamespaceDecl(self: *Checker, node: NodeIndex) ?NodeIndex {
         const parents = self.semantic.parent_indices;
-        var p: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else @intFromEnum(NodeIndex.none);
+        var p: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else @backingInt(NodeIndex.none);
         var guard: u16 = 0;
-        while (p != @intFromEnum(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 128) : (guard += 1) {
-            const pn: NodeIndex = @enumFromInt(p);
+        while (p != @backingInt(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 128) : (guard += 1) {
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             if (tag == .ts_namespace_decl or tag == .ts_module_decl) return pn;
             if (p >= parents.len) break;
@@ -26396,15 +26924,20 @@ pub const Checker = struct {
 
     fn identifierInBareNamePosition(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var guard: u8 = 0;
         while (p != NONE and p < parents.len and p < self.ast_ref.nodes.len and guard < 6) : (guard += 1) {
-            switch (self.ast_ref.nodeTag(@enumFromInt(p))) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)))) {
                 .member_expr, .optional_member_expr, .identifier, .grouping_expr => {},
-                .class_decl, .ts_interface_decl,
-                .export_named, .export_specifier, .export_named_from,
-                .export_default_expr, .export_default_class, .export_default_fn,
+                .class_decl,
+                .ts_interface_decl,
+                .export_named,
+                .export_specifier,
+                .export_named_from,
+                .export_default_expr,
+                .export_default_class,
+                .export_default_fn,
                 => return true,
                 else => return false,
             }
@@ -26424,20 +26957,20 @@ pub const Checker = struct {
     /// counter-example).
     fn parentIsInstantiationExpr(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var guard: u8 = 0;
         var saw_instantiation = false;
         while (p != NONE and p < parents.len and p < self.ast_ref.nodes.len and guard < 6) : (guard += 1) {
-            const tag = self.ast_ref.nodeTag(@enumFromInt(p));
+            const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(p)));
             switch (tag) {
                 .member_expr, .optional_member_expr, .grouping_expr => {},
                 .ts_instantiation_expr => saw_instantiation = true,
                 .class_decl => {
                     if (!saw_instantiation) return false;
-                    const pd = self.ast_ref.nodeData(@enumFromInt(p));
+                    const pd = self.ast_ref.nodeData(@fromBackingInt(@intCast(p)));
                     if (pd.lhs == .none) return false;
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pd.lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(pd.lhs));
                     return cd.super_class.toInt() < parents.len and
                         self.nodeIsInside(node, cd.super_class);
                 },
@@ -26459,13 +26992,13 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return null;
         const pi = parents[node.toInt()];
-        if (pi == @intFromEnum(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return null;
-        const spec: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return null;
+        const spec: NodeIndex = @fromBackingInt(@intCast(pi));
         if (self.ast_ref.nodeTag(spec) != .export_specifier) return null;
         if (pi < parents.len) {
             const gp = parents[pi];
-            if (gp != @intFromEnum(NodeIndex.none) and gp < self.ast_ref.nodes.len and
-                self.ast_ref.nodeTag(@as(NodeIndex, @enumFromInt(gp))) == .export_named_from) return null;
+            if (gp != @backingInt(NodeIndex.none) and gp < self.ast_ref.nodes.len and
+                self.ast_ref.nodeTag(@as(NodeIndex, @fromBackingInt(@intCast(gp)))) == .export_named_from) return null;
         }
         const sd = self.ast_ref.nodeData(spec);
         if (sd.lhs == .none) return null;
@@ -26488,7 +27021,7 @@ pub const Checker = struct {
             const d = self.declAt(local, node) orelse return null;
             switch (self.ast_ref.nodeTag(d)) {
                 .class_decl => {
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(self.ast_ref.nodeData(d).lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(self.ast_ref.nodeData(d).lhs));
                     // A generic class prints with its parameters (`A<T>`), which
                     // this plain ref can't reproduce.
                     if (cd.type_params < cd.type_params_end) return null;
@@ -26509,8 +27042,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (spec.toInt() >= parents.len) return false;
         const pi = parents[spec.toInt()];
-        if (pi == @intFromEnum(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return false;
-        const pn: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return false;
+        const pn: NodeIndex = @fromBackingInt(@intCast(pi));
         return std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pn) + 1), "type");
     }
 
@@ -26544,7 +27077,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (self.ast_ref.nodeTag(ni) != .declarator) continue;
             const d = self.ast_ref.nodeData(ni);
             if (d.lhs == .none or self.ast_ref.nodeTag(d.lhs) != .identifier) continue;
@@ -26700,11 +27233,11 @@ pub const Checker = struct {
     /// binds no value, and tsc types it `any`.
     fn importDeclIsTypeOnly(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        var p: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else @intFromEnum(NodeIndex.none);
+        var p: u32 = if (node.toInt() < parents.len) parents[node.toInt()] else @backingInt(NodeIndex.none);
         var guard: u8 = 0;
         var seen_import = false;
-        while (p != @intFromEnum(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 12) : (guard += 1) {
-            const pn: NodeIndex = @enumFromInt(p);
+        while (p != @backingInt(NodeIndex.none) and p < self.ast_ref.nodes.len and guard < 12) : (guard += 1) {
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
                 .import_decl => {
                     if (std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pn) + 1), "type")) return true;
@@ -26734,8 +27267,8 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         if (node.toInt() >= parents.len) return null;
         const pi = parents[node.toInt()];
-        if (pi == @intFromEnum(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return null;
-        const parent: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none) or pi >= self.ast_ref.nodes.len) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pi));
         const pd = self.ast_ref.nodeData(parent);
         const kind: ImportBindingKind = switch (self.ast_ref.nodeTag(parent)) {
             .import_specifier => if (pd.lhs == node or pd.rhs == node) .entity else return null,
@@ -27330,7 +27863,7 @@ pub const Checker = struct {
     /// real method signatures, not a string index signature's value type.
     fn isObjectPrototypeName(name: []const u8) bool {
         const names = [_][]const u8{
-            "hasOwnProperty", "toString",         "toLocaleString", "valueOf",
+            "hasOwnProperty", "toString",             "toLocaleString", "valueOf",
             "isPrototypeOf",  "propertyIsEnumerable", "constructor",
         };
         for (names) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -27380,11 +27913,14 @@ pub const Checker = struct {
             const ni = n.toInt();
             if (ni >= self.semantic.parent_indices.len) return false;
             const pidx = self.semantic.parent_indices[ni];
-            if (pidx == @intFromEnum(NodeIndex.none)) return false;
-            const parent: NodeIndex = @enumFromInt(pidx);
+            if (pidx == @backingInt(NodeIndex.none)) return false;
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
             const ptag = self.ast_ref.nodeTag(parent);
-            if (isAssignTag(ptag)) return @intFromEnum(self.ast_ref.nodeData(parent).lhs) == ni;
-            if (ptag == .grouping_expr) { n = parent; continue; }
+            if (isAssignTag(ptag)) return @backingInt(self.ast_ref.nodeData(parent).lhs) == ni;
+            if (ptag == .grouping_expr) {
+                n = parent;
+                continue;
+            }
             return false;
         }
         return false;
@@ -27398,8 +27934,8 @@ pub const Checker = struct {
         const ni = node.toInt();
         if (ni >= parents.len) return false;
         const pi = parents[ni];
-        if (pi == @intFromEnum(NodeIndex.none)) return false;
-        const parent: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pi));
         if (self.ast_ref.nodeTag(parent) != .assign) return false;
         return self.ast_ref.nodeData(parent).lhs == node;
     }
@@ -27583,12 +28119,12 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const d = self.ast_ref.nodeData(ni);
             const dn: []const u8 = switch (self.ast_ref.nodeTag(ni)) {
                 .class_decl => blk: {
                     if (d.lhs == .none) break :blk "";
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(d.lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(d.lhs));
                     if (cd.name == .none) break :blk "";
                     break :blk self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 },
@@ -27662,7 +28198,7 @@ pub const Checker = struct {
             if (cur == ancestor.toInt()) return true;
             if (cur >= parents.len) return false;
             const p = parents[cur];
-            if (p == @intFromEnum(NodeIndex.none)) return false;
+            if (p == @backingInt(NodeIndex.none)) return false;
             cur = p;
         }
         return false;
@@ -27676,7 +28212,7 @@ pub const Checker = struct {
         const total: u32 = @intCast(self.ast_ref.nodes.len);
         var i: u32 = 1;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             const tag = self.ast_ref.nodeTag(ni);
             if (tag != .ts_namespace_decl and tag != .ts_module_decl) continue;
             const nn = self.ast_ref.nodeData(ni).lhs;
@@ -27692,11 +28228,11 @@ pub const Checker = struct {
         if (body == .none) return null;
         if (self.ast_ref.nodeTag(body) != .block_stmt) return null;
         const bd = self.ast_ref.nodeData(body);
-        const start = @intFromEnum(bd.lhs);
-        const end = @intFromEnum(bd.rhs);
+        const start = @backingInt(bd.lhs);
+        const end = @backingInt(bd.rhs);
         if (start >= end or end > self.ast_ref.extra_data.len) return null;
         for (self.ast_ref.extra_data[start..end]) |raw| {
-            const stmt: NodeIndex = @enumFromInt(raw);
+            const stmt: NodeIndex = @fromBackingInt(@intCast(raw));
             // Only consider exported declarations — non-exported namespace members
             // are invisible outside the namespace (M.x where x is not exported → any).
             if (self.ast_ref.nodeTag(stmt) != .export_named) continue;
@@ -27709,7 +28245,7 @@ pub const Checker = struct {
             if (stag == .fn_decl) {
                 const fdat = self.ast_ref.nodeData(inner_stmt);
                 if (fdat.lhs == .none) continue;
-                const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fdat.lhs));
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fdat.lhs));
                 if (fd.name == .none) continue;
                 if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(fd.name)), prop_name)) continue;
                 // A FUNDULE member (function + namespace of the same name) is
@@ -27731,7 +28267,7 @@ pub const Checker = struct {
             const d = self.ast_ref.nodeData(inner_stmt);
             const range = self.safeSubRange(d.lhs) orelse continue;
             for (self.ast_ref.extra_data[range.start..range.end]) |draw| {
-                const decl_node: NodeIndex = @enumFromInt(draw);
+                const decl_node: NodeIndex = @fromBackingInt(@intCast(draw));
                 if (self.ast_ref.nodeTag(decl_node) != .declarator) continue;
                 const dd = self.ast_ref.nodeData(decl_node);
                 if (dd.lhs == .none or self.ast_ref.nodeTag(dd.lhs) != .identifier) continue;
@@ -27770,9 +28306,19 @@ pub const Checker = struct {
                 // types that would conflict with tsc's `typeof X` rendering.
                 const vt = self.store.get(vty);
                 switch (vt.kind) {
-                    .number, .string, .boolean, .bigint, .symbol, .void_t,
-                    .number_literal, .string_literal, .boolean_literal, .bigint_literal,
-                    .null_t, .undefined_t, .never,
+                    .number,
+                    .string,
+                    .boolean,
+                    .bigint,
+                    .symbol,
+                    .void_t,
+                    .number_literal,
+                    .string_literal,
+                    .boolean_literal,
+                    .bigint_literal,
+                    .null_t,
+                    .undefined_t,
+                    .never,
                     => return vty,
                     .union_t => return vty,
                     else => return null,
@@ -27820,10 +28366,10 @@ pub const Checker = struct {
                 if (ret_name.len > 0) {
                     if (self.typeDeclAt(ret_name, use_site)) |ret_decl| {
                         const parents = self.semantic.parent_indices;
-                        const NONE: u32 = @intFromEnum(NodeIndex.none);
+                        const NONE: u32 = @backingInt(NodeIndex.none);
                         var p = if (ret_decl.toInt() < parents.len) parents[ret_decl.toInt()] else NONE;
                         while (p != NONE) : (p = if (p < parents.len) parents[p] else NONE) {
-                            const p_node: NodeIndex = @enumFromInt(p);
+                            const p_node: NodeIndex = @fromBackingInt(@intCast(p));
                             if (self.ast_ref.nodeTag(p_node) == .ts_module_decl) return null;
                         }
                     }
@@ -27844,9 +28390,9 @@ pub const Checker = struct {
         // Bind the interface's first type parameter to the element type.
         if (self.typeDeclAt(array_name, use_site)) |decl| {
             if (self.ast_ref.nodeTag(decl) == .ts_interface_decl) {
-                const idata = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(self.ast_ref.nodeData(decl).lhs));
+                const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
                 if (idata.type_params_end > idata.type_params) {
-                    const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[idata.type_params]);
+                    const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[idata.type_params]));
                     if (self.ast_ref.nodeTag(tp) == .ts_type_parameter) {
                         const tp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
                         return self.substituteTypeId(member_ty, &.{tp_name}, &.{elem});
@@ -28033,8 +28579,7 @@ pub const Checker = struct {
                         // a nested object literal is referenced by its path
                         // (`typeof Host.UserMetrics`).
                         switch (self.ast_ref.nodeTag(ep.value)) {
-                            .fn_expr, .async_fn_expr, .generator_fn_expr,
-                            .async_generator_fn_expr, .class_expr => {
+                            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .class_expr => {
                                 return self.pooledTypeRef("typeof {s}", .{prop_name}) orelse tymod.ID_ANY;
                             },
                             .object_literal => {
@@ -28181,7 +28726,7 @@ pub const Checker = struct {
         // absent, so `bigintVal.valueOf()`/`toString()`/`toLocaleString()` fall
         // back to the Object.prototype shapes — leave those to the normal path.
         if ((obj.kind == .bigint or obj.kind == .bigint_literal) and
-            @intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2020))
+            @backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2020))
         {
             if (self.bigintPrototypeProperty(prop_name)) |ty| return ty;
         }
@@ -28203,9 +28748,7 @@ pub const Checker = struct {
         // so they don't reach this point.)
         if (std.mem.eql(u8, prop_name, "constructor")) {
             switch (obj.kind) {
-                .string, .string_literal, .number, .number_literal,
-                .boolean, .boolean_literal, .bigint, .bigint_literal,
-                .symbol, .object_t => return self.store.typeRef("Function", &.{}) catch tymod.ID_ANY,
+                .string, .string_literal, .number, .number_literal, .boolean, .boolean_literal, .bigint, .bigint_literal, .symbol, .object_t => return self.store.typeRef("Function", &.{}) catch tymod.ID_ANY,
                 else => {},
             }
         }
@@ -28215,9 +28758,7 @@ pub const Checker = struct {
         // For primitives (string/number/boolean/etc.) whose prototype was fully
         // checked above, a missing property stays unknown.
         return switch (obj.kind) {
-            .string, .string_literal, .number, .number_literal,
-            .boolean, .boolean_literal, .null_t, .undefined_t,
-            .void_t, .bigint, .bigint_literal, .symbol => tymod.ID_UNKNOWN,
+            .string, .string_literal, .number, .number_literal, .boolean, .boolean_literal, .null_t, .undefined_t, .void_t, .bigint, .bigint_literal, .symbol => tymod.ID_UNKNOWN,
             // Property access on `never` (e.g. an exhausted else branch) is an
             // error tsc recovers to `any`.
             .never => tymod.ID_ANY,
@@ -28286,7 +28827,7 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const rni = ref_node.toInt();
         if (rni >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var anc_buf: [16]u32 = undefined;
         var nanc: usize = 0;
         var p = parents[rni];
@@ -28312,7 +28853,10 @@ pub const Checker = struct {
             var in_scope = false;
             while (tp_p != NONE and @as(usize, tp_p) < parents.len) : (tp_p = parents[tp_p]) {
                 for (anc_buf[0..nanc]) |anc| {
-                    if (anc == tp_p) { in_scope = true; break; }
+                    if (anc == tp_p) {
+                        in_scope = true;
+                        break;
+                    }
                 }
                 if (in_scope) break;
             }
@@ -28331,7 +28875,7 @@ pub const Checker = struct {
     /// use-site has no type args.  Otherwise returns the substituted
     /// TypeId (cloned through the type store).
     fn substituteAliasArgs(self: *Checker, decl: NodeIndex, ref_node: NodeIndex, alias_body: TypeId) ?TypeId {
-        const tad = self.ast_ref.extraData(ast.TypeAliasData, @intFromEnum(self.ast_ref.nodeData(decl).lhs));
+        const tad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         if (tad.type_params_end <= tad.type_params) return null;
         const ref_data = self.ast_ref.nodeData(ref_node);
         const arg_range = self.safeSubRange(ref_data.rhs) orelse return null;
@@ -28345,8 +28889,8 @@ pub const Checker = struct {
         const n = @min(@min(tp_count, arg_count), keys_buf.len);
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[tad.type_params + i]);
-            const arg: NodeIndex = @enumFromInt(self.ast_ref.extra_data[arg_range.start + i]);
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[tad.type_params + i]));
+            const arg: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[arg_range.start + i]));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
             keys_buf[nsub] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             vals_buf[nsub] = self.resolveTypeNode(arg);
@@ -28372,13 +28916,13 @@ pub const Checker = struct {
         switch (self.ast_ref.nodeTag(decl)) {
             .ts_interface_decl => {
                 const d = self.ast_ref.nodeData(decl);
-                const id = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(d.lhs));
+                const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(d.lhs));
                 tp_start = id.type_params;
                 tp_end = id.type_params_end;
             },
             .class_decl => {
                 const d = self.ast_ref.nodeData(decl);
-                const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(d.lhs));
+                const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(d.lhs));
                 tp_start = cd.type_params;
                 tp_end = cd.type_params_end;
             },
@@ -28397,7 +28941,7 @@ pub const Checker = struct {
         const n = @min(@min(tp_end - tp_start, @as(u32, @intCast(arg_count))), @as(u32, keys_buf.len));
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[tp_start + i]);
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[tp_start + i]));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
             keys_buf[nsub] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             vals_buf[nsub] = args_buf[i];
@@ -28734,19 +29278,25 @@ pub const Checker = struct {
             const i = n.toInt();
             if (i >= parents.len) return false;
             const p = parents[i];
-            if (p == @intFromEnum(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
-            const pn: NodeIndex = @enumFromInt(p);
+            if (p == @backingInt(NodeIndex.none) or p >= self.ast_ref.nodes.len) return false;
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const pd = self.ast_ref.nodeData(pn);
             var range: ?struct { s: u32, e: u32 } = null;
             switch (self.ast_ref.nodeTag(pn)) {
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
+                .fn_decl,
+                .async_fn_decl,
+                .generator_fn_decl,
+                .async_generator_fn_decl,
+                .fn_expr,
+                .async_fn_expr,
+                .generator_fn_expr,
+                .async_generator_fn_expr,
                 => {
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(pd.lhs));
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(pd.lhs));
                     range = .{ .s = fd.type_params, .e = fd.type_params_end };
                 },
                 .class_decl, .class_expr => {
-                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(pd.lhs));
+                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(pd.lhs));
                     range = .{ .s = cd.type_params, .e = cd.type_params_end };
                 },
                 else => {},
@@ -28754,7 +29304,7 @@ pub const Checker = struct {
             if (range) |r| {
                 var k = r.s;
                 while (k < r.e) : (k += 1) {
-                    const tp_node: NodeIndex = @enumFromInt(self.ast_ref.extra_data[k]);
+                    const tp_node: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[k]));
                     if (std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp_node)), "T")) return true;
                 }
             }
@@ -28771,18 +29321,16 @@ pub const Checker = struct {
         if (!std.mem.endsWith(u8, ctor_name, "ArrayConstructor")) return null;
         const elem_name = ctor_name[0 .. ctor_name.len - "Constructor".len];
         if (!eqAny(elem_name, &.{
-            "Int8Array",  "Uint8Array",  "Uint8ClampedArray",
-            "Int16Array", "Uint16Array", "Int32Array",
+            "Int8Array",   "Uint8Array",   "Uint8ClampedArray",
+            "Int16Array",  "Uint16Array",  "Int32Array",
             "Uint32Array", "Float32Array", "Float64Array",
         })) return null;
         const in_t = self.inScopeOfTypeParamNamedT(recv_node);
         const tp: []const u8 = if (in_t) "T_1" else "T";
-        const disp = std.fmt.allocPrint(self.gpa,
-            "{{ (arrayLike: ArrayLike<number>): {0s}<ArrayBuffer>; " ++
+        const disp = std.fmt.allocPrint(self.gpa, "{{ (arrayLike: ArrayLike<number>): {0s}<ArrayBuffer>; " ++
             "<{1s}>(arrayLike: ArrayLike<{1s}>, mapfn: (v: {1s}, k: number) => number, thisArg?: any): {0s}<ArrayBuffer>; " ++
             "(elements: Iterable<number>): {0s}<ArrayBuffer>; " ++
-            "<{1s}>(elements: Iterable<{1s}>, mapfn?: (v: {1s}, k: number) => number, thisArg?: any): {0s}<ArrayBuffer>; }}",
-            .{ elem_name, tp }) catch return null;
+            "<{1s}>(elements: Iterable<{1s}>, mapfn?: (v: {1s}, k: number) => number, thisArg?: any): {0s}<ArrayBuffer>; }}", .{ elem_name, tp }) catch return null;
         self.string_pool.append(self.gpa, disp) catch {
             self.gpa.free(disp);
             return null;
@@ -28854,7 +29402,7 @@ pub const Checker = struct {
         // WeakSet excluded: its element arg is under-resolved (symbol vs object).
         // Library availability gates on the effective @lib (not the emit target):
         // Map/Set exist from the es2015 lib onward.
-        const es2015 = @intFromEnum(self.checker_opts.lib) >= @intFromEnum(CheckerOpts.Target.es2015);
+        const es2015 = @backingInt(self.checker_opts.lib) >= @backingInt(CheckerOpts.Target.es2015);
         if (std.mem.eql(u8, ref_name, "Set") and args.len >= 1 and es2015 and !self.decl_index.hasType("Set")) {
             const elem = args[0];
             if (eqAny(name, &.{ "has", "delete" })) return self.makeNamedFn(&.{elem}, &.{"value"}, &.{false}, tymod.ID_BOOLEAN);
@@ -28902,10 +29450,10 @@ pub const Checker = struct {
         // Well-known symbols: `Symbol.iterator` etc. are `unique symbol`.
         if (std.mem.eql(u8, ref_name, "SymbolConstructor")) {
             const well_known = [_][]const u8{
-                "iterator",     "asyncIterator", "hasInstance",   "isConcatSpreadable",
-                "match",        "matchAll",      "replace",       "search",
-                "species",      "split",         "toPrimitive",   "toStringTag",
-                "unscopables",  "dispose",       "asyncDispose",  "metadata",
+                "iterator",    "asyncIterator", "hasInstance",  "isConcatSpreadable",
+                "match",       "matchAll",      "replace",      "search",
+                "species",     "split",         "toPrimitive",  "toStringTag",
+                "unscopables", "dispose",       "asyncDispose", "metadata",
             };
             for (well_known) |wk| {
                 if (std.mem.eql(u8, name, wk)) {
@@ -29105,8 +29653,8 @@ pub const Checker = struct {
         // BigInt64Array/BigUint64Array intentionally excluded: their lib availability
         // is target-dependent and tsc returns `any` for members when the lib is absent.
         if (eqAny(ref_name, &.{
-            "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
-            "Int32Array", "Uint32Array", "Float32Array", "Float64Array",
+            "Int8Array",  "Uint8Array",  "Uint8ClampedArray", "Int16Array",   "Uint16Array",
+            "Int32Array", "Uint32Array", "Float32Array",      "Float64Array",
         })) {
             if (std.mem.eql(u8, name, "toLocaleString")) {
                 const str_arr = self.store.arrayOf(tymod.ID_STRING) catch return self.makeNullaryFn(tymod.ID_STRING);
@@ -29133,7 +29681,7 @@ pub const Checker = struct {
             // standard typed array has number elements).  Older targets lack
             // `at`, so tsc types it `any` — leave those alone.
             if (std.mem.eql(u8, name, "at") and
-                @intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2022))
+                @backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2022))
             {
                 const ret = self.store.unionOf(&.{ tymod.ID_NUMBER, tymod.ID_UNDEFINED }) catch tymod.ID_NUMBER;
                 return self.makeNamedFn(&.{tymod.ID_NUMBER}, &.{"index"}, &.{false}, ret);
@@ -29142,7 +29690,7 @@ pub const Checker = struct {
         // BigInt64Array / BigUint64Array instances (lib.es2020+).  Element type
         // is bigint; toLocaleString is a single overload with optional locales.
         if (eqAny(ref_name, &.{ "BigInt64Array", "BigUint64Array" }) and
-            @intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2020))
+            @backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2020))
         {
             if (std.mem.eql(u8, name, "toLocaleString")) {
                 const str_arr = self.store.arrayOf(tymod.ID_STRING) catch return self.makeNullaryFn(tymod.ID_STRING);
@@ -29156,7 +29704,7 @@ pub const Checker = struct {
             }
             if (std.mem.eql(u8, name, "valueOf")) return self.makeNullaryFn(ref_ty);
             if (std.mem.eql(u8, name, "at") and
-                @intFromEnum(self.checker_opts.target) >= @intFromEnum(CheckerOpts.Target.es2022))
+                @backingInt(self.checker_opts.target) >= @backingInt(CheckerOpts.Target.es2022))
             {
                 const ret = self.store.unionOf(&.{ tymod.ID_BIGINT, tymod.ID_UNDEFINED }) catch tymod.ID_BIGINT;
                 return self.makeNamedFn(&.{tymod.ID_NUMBER}, &.{"index"}, &.{false}, ret);
@@ -29186,9 +29734,9 @@ pub const Checker = struct {
         // Bind the interface's own type parameter (`T`) to the receiver's type
         // argument.  A method that declares a type parameter of the SAME name
         // would have it captured by the substitution, so leave those alone.
-        const idata = self.ast_ref.extraData(ast.InterfaceData, @intFromEnum(self.ast_ref.nodeData(decl).lhs));
+        const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         if (idata.type_params_end > idata.type_params) {
-            const tp: NodeIndex = @enumFromInt(self.ast_ref.extra_data[idata.type_params]);
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[idata.type_params]));
             if (self.ast_ref.nodeTag(tp) == .ts_type_parameter) {
                 const tp_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
                 if (self.fn_type_params.get(member_ty)) |mprefix| {
@@ -29312,7 +29860,6 @@ pub const Checker = struct {
         return self.makeNamedFn(&.{onf}, &.{"onfinally"}, &.{true}, ret_promise);
     }
 
-
     // ── Temporal namespace (curated; matches tsc's lib.esnext surface) ──────
 
     fn tempRef(self: *Checker, name: []const u8) ?TypeId {
@@ -29358,8 +29905,9 @@ pub const Checker = struct {
         const auto_t = self.store.stringLiteral("auto") catch tymod.ID_STRING;
         const largest_t = self.store.unionOf(&.{ units_t, auto_t }) catch units_t;
         const rounding_mode_t = self.buildStrLitUnion(&.{
-            "ceil", "floor", "expand", "trunc",
-            "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven",
+            "ceil",     "floor",     "expand",     "trunc",
+            "halfCeil", "halfFloor", "halfExpand", "halfTrunc",
+            "halfEven",
         });
         const obj = self.store.objectOf(&.{
             .{ .name = "largestUnit", .type_id = largest_t, .optional = true },
@@ -29373,8 +29921,9 @@ pub const Checker = struct {
     /// Build `Temporal.RoundingOptions<UNITS>` (for `round` method — no largestUnit).
     fn buildTemporalRoundingOptions(self: *Checker, units_t: TypeId, display_name: []const u8) ?TypeId {
         const rounding_mode_t = self.buildStrLitUnion(&.{
-            "ceil", "floor", "expand", "trunc",
-            "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven",
+            "ceil",     "floor",     "expand",     "trunc",
+            "halfCeil", "halfFloor", "halfExpand", "halfTrunc",
+            "halfEven",
         });
         const obj = self.store.objectOf(&.{
             .{ .name = "smallestUnit", .type_id = units_t, .optional = false },
@@ -29538,14 +30087,14 @@ pub const Checker = struct {
     /// Date `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString` — a
     /// lib-gated overload set returning string (see call site).
     fn dateToLocaleFn(self: *Checker) ?TypeId {
-        const lib = @intFromEnum(self.checker_opts.lib);
-        if (lib < @intFromEnum(CheckerOpts.Target.es2015)) return self.makeNullaryFn(tymod.ID_STRING);
+        const lib = @backingInt(self.checker_opts.lib);
+        if (lib < @backingInt(CheckerOpts.Target.es2015)) return self.makeNullaryFn(tymod.ID_STRING);
         const str_arr = self.store.arrayOf(tymod.ID_STRING) catch return null;
         const locales1 = self.store.unionOf(&.{ tymod.ID_STRING, str_arr }) catch return null;
         const dtfo = self.store.typeRef("Intl.DateTimeFormatOptions", &.{}) catch return null;
         const p0 = self.store.appendSignatureParamsFull(&.{}, &.{}, &.{}) catch return null;
         const p1 = self.store.appendSignatureParamsFull(&.{ locales1, dtfo }, &.{ "locales", "options" }, &.{ true, true }) catch return null;
-        if (lib < @intFromEnum(CheckerOpts.Target.es2020)) {
+        if (lib < @backingInt(CheckerOpts.Target.es2020)) {
             const sigs = [_]tymod.Signature{
                 .{ .params_start = p0.start, .params_end = p0.end, .return_type = tymod.ID_STRING },
                 .{ .params_start = p1.start, .params_end = p1.end, .return_type = tymod.ID_STRING },
@@ -29623,9 +30172,9 @@ pub const Checker = struct {
         // <Opts> is DurationFormatOptions for Duration, DateTimeFormatOptions
         // for the date/time types.
         if (std.mem.eql(u8, name, "toLocaleString") and eqAny(owner, &.{
-            "Temporal.Instant",        "Temporal.ZonedDateTime", "Temporal.PlainDate",
-            "Temporal.PlainTime",      "Temporal.PlainDateTime",  "Temporal.PlainYearMonth",
-            "Temporal.PlainMonthDay",  "Temporal.Duration",
+            "Temporal.Instant",       "Temporal.ZonedDateTime", "Temporal.PlainDate",
+            "Temporal.PlainTime",     "Temporal.PlainDateTime", "Temporal.PlainYearMonth",
+            "Temporal.PlainMonthDay", "Temporal.Duration",
         })) {
             const opts_name: []const u8 = if (std.mem.eql(u8, owner, "Temporal.Duration"))
                 "Intl.DurationFormatOptions"
@@ -29731,8 +30280,11 @@ pub const Checker = struct {
             if (std.mem.eql(u8, name, "toJSON")) return self.makeNullaryFn(tymod.ID_STRING);
             if (std.mem.eql(u8, name, "total")) {
                 return self.temp2OverloadFn(
-                    "totalOf", "Temporal.PluralizeUnit<\"day\" | Temporal.TimeUnit>",
-                    "totalOf", "Temporal.DurationTotalOptions", tymod.ID_NUMBER,
+                    "totalOf",
+                    "Temporal.PluralizeUnit<\"day\" | Temporal.TimeUnit>",
+                    "totalOf",
+                    "Temporal.DurationTotalOptions",
+                    tymod.ID_NUMBER,
                 );
             }
             return null;
@@ -29764,8 +30316,11 @@ pub const Checker = struct {
             if (std.mem.eql(u8, name, "toZonedDateTime")) {
                 const ret = self.tempRef("Temporal.ZonedDateTime") orelse return null;
                 return self.temp2OverloadFn(
-                    "timeZone", "Temporal.TimeZoneLike",
-                    "item", "Temporal.PlainDateToZonedDateTimeOptions", ret,
+                    "timeZone",
+                    "Temporal.TimeZoneLike",
+                    "item",
+                    "Temporal.PlainDateToZonedDateTimeOptions",
+                    ret,
                 );
             }
             if (std.mem.eql(u8, name, "toPlainDateTime")) {
@@ -29841,8 +30396,11 @@ pub const Checker = struct {
                 const zdt = self.tempRef("Temporal.ZonedDateTime") orelse return null;
                 const ret = self.store.unionOf(&.{ zdt, tymod.ID_NULL }) catch return null;
                 return self.temp2OverloadFn(
-                    "direction", "\"next\" | \"previous\"",
-                    "direction", "Temporal.TransitionOptions", ret,
+                    "direction",
+                    "\"next\" | \"previous\"",
+                    "direction",
+                    "Temporal.TransitionOptions",
+                    ret,
                 );
             }
             return null;
@@ -29979,7 +30537,7 @@ pub const Checker = struct {
     /// later than the configured lib does not exist: tsc errors on it and types
     /// the whole reference `any`, so the curated shape must not be offered.
     fn libAtLeast(self: *Checker, level: CheckerOpts.Target) bool {
-        return @intFromEnum(self.checker_opts.lib) >= @intFromEnum(level);
+        return @backingInt(self.checker_opts.lib) >= @backingInt(level);
     }
 
     fn arrayPrototypeProperty(self: *Checker, name: []const u8, elem: TypeId) TypeId {
@@ -29993,7 +30551,7 @@ pub const Checker = struct {
         // at(index: number): T | undefined — lib.es2022+.  At older targets
         // `at` is absent, so the member stays `any` (the not-found sentinel).
         if (std.mem.eql(u8, name, "at")) {
-            if (@intFromEnum(self.checker_opts.target) < @intFromEnum(CheckerOpts.Target.es2022))
+            if (@backingInt(self.checker_opts.target) < @backingInt(CheckerOpts.Target.es2022))
                 return tymod.ID_ANY;
             const opt = self.store.unionOf(&.{ elem, tymod.ID_UNDEFINED }) catch return tymod.ID_ANY;
             return self.makeNamedFn(&.{tymod.ID_NUMBER}, &.{"index"}, &.{false}, opt) orelse tymod.ID_ANY;
@@ -30002,7 +30560,7 @@ pub const Checker = struct {
         // ArrayIterator<number>, values → ArrayIterator<T>, entries →
         // ArrayIterator<[number, T]>.  Below es2015 lib they're absent → `any`.
         if (eqAny(name, &.{ "keys", "values", "entries" })) {
-            if (@intFromEnum(self.checker_opts.lib) < @intFromEnum(CheckerOpts.Target.es2015)) return tymod.ID_ANY;
+            if (@backingInt(self.checker_opts.lib) < @backingInt(CheckerOpts.Target.es2015)) return tymod.ID_ANY;
             if (std.mem.eql(u8, name, "keys")) return self.makeNullaryFn(self.store.typeRef("ArrayIterator", &.{tymod.ID_NUMBER}) catch return tymod.ID_ANY);
             // values/entries carry the element type; skip when it's the
             // `undefined` sentinel of an empty/evolving array (tsc has `any`).
@@ -30202,7 +30760,7 @@ pub const Checker = struct {
             return named.one(self, N, "pos", false, self.store.unionOf(&.{ N, tymod.ID_UNDEFINED }) catch N);
         if (std.mem.eql(u8, name, "at")) {
             // lib.es2022+; older targets lack `String.prototype.at` → `any`.
-            if (@intFromEnum(self.checker_opts.target) < @intFromEnum(CheckerOpts.Target.es2022)) return null;
+            if (@backingInt(self.checker_opts.target) < @backingInt(CheckerOpts.Target.es2022)) return null;
             return named.one(self, N, "index", false, self.store.unionOf(&.{ S, tymod.ID_UNDEFINED }) catch S);
         }
         if (std.mem.eql(u8, name, "substring")) return named.two(self, N, "start", false, N, "end", true, S);
@@ -30305,10 +30863,7 @@ pub const Checker = struct {
     /// `typeof Class` / construct-signature receiver).
     fn functionBindCallApplyType(self: *Checker, name: []const u8, newable: bool) ?TypeId {
         const which: enum { apply, call, bind } =
-            if (std.mem.eql(u8, name, "apply")) .apply
-            else if (std.mem.eql(u8, name, "call")) .call
-            else if (std.mem.eql(u8, name, "bind")) .bind
-            else return null;
+            if (std.mem.eql(u8, name, "apply")) .apply else if (std.mem.eql(u8, name, "call")) .call else if (std.mem.eql(u8, name, "bind")) .bind else return null;
         const strict = self.checker_opts.strict_bind_call_apply;
         const s: []const u8 = switch (which) {
             .apply => if (!strict)
@@ -30361,7 +30916,7 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const rni = ref_node.toInt();
         if (rni >= parents.len) return false;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var anc_buf: [16]u32 = undefined;
         var nanc: usize = 0;
         var p = parents[rni];
@@ -30375,7 +30930,7 @@ pub const Checker = struct {
             const tp_pos = tree.tokenStart(tree.nodeMainToken(ni));
             if (tp_pos >= ref_pos) continue;
             for (anc_buf[0..nanc]) |anc_idx| {
-                const anc: NodeIndex = @enumFromInt(anc_idx);
+                const anc: NodeIndex = @fromBackingInt(@intCast(anc_idx));
                 const tag = tree.nodeTag(anc);
                 const is_scope = tag == .fn_decl or tag == .async_fn_decl or
                     tag == .generator_fn_decl or tag == .async_generator_fn_decl or
@@ -30516,12 +31071,16 @@ pub const Checker = struct {
         ) orelse return tymod.ID_ANY;
         // sig1: (callbackfn: cb_t) => T
         const pr1 = self.store.appendSignatureParamsFull(
-            &.{cb_t}, &.{"callbackfn"}, &.{false},
+            &.{cb_t},
+            &.{"callbackfn"},
+            &.{false},
         ) catch return tymod.ID_ANY;
         const sig1 = tymod.Signature{ .params_start = pr1.start, .params_end = pr1.end, .return_type = elem };
         // sig2: (callbackfn: cb_t, initialValue: T) => T
         const pr2 = self.store.appendSignatureParamsFull(
-            &.{ cb_t, elem }, &.{ "callbackfn", "initialValue" }, &.{ false, false },
+            &.{ cb_t, elem },
+            &.{ "callbackfn", "initialValue" },
+            &.{ false, false },
         ) catch return tymod.ID_ANY;
         const sig2 = tymod.Signature{ .params_start = pr2.start, .params_end = pr2.end, .return_type = elem };
         // sig3: <U>(callbackfn: (previousValue: U, currentValue: T, ...) => U, initialValue: U) => U
@@ -30533,7 +31092,9 @@ pub const Checker = struct {
             u_t,
         ) orelse return tymod.ID_ANY;
         const pr3 = self.store.appendSignatureParamsFull(
-            &.{ cb_u, u_t }, &.{ "callbackfn", "initialValue" }, &.{ false, false },
+            &.{ cb_u, u_t },
+            &.{ "callbackfn", "initialValue" },
+            &.{ false, false },
         ) catch return tymod.ID_ANY;
         var sig3 = tymod.Signature{ .params_start = pr3.start, .params_end = pr3.end, .return_type = u_t };
         sig3.type_param_fp = 0xDEAD_0001; // distinct fingerprint for the <U> sig
@@ -30558,9 +31119,9 @@ pub const Checker = struct {
     fn functionThisParamType(self: *Checker, fn_node: NodeIndex) ?TypeId {
         const data = self.ast_ref.nodeData(fn_node);
         if (data.lhs == .none) return null;
-        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(data.lhs));
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(data.lhs));
         if (fd.params >= fd.params_end or fd.params_end > self.ast_ref.extra_data.len) return null;
-        const first: NodeIndex = @enumFromInt(self.ast_ref.extra_data[fd.params]);
+        const first: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[fd.params]));
         if (self.ast_ref.nodeTag(first) != .identifier) return null;
         if (!std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(first)), "this")) return null;
         const bd = self.ast_ref.nodeData(first);
@@ -30572,14 +31133,14 @@ pub const Checker = struct {
     /// method / class body), or null when not inside a named class.
     fn enclosingClassTypeofType(self: *Checker, node: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var q: u32 = node.toInt();
         while (q < parents.len) {
-            const qt = self.ast_ref.nodeTag(@enumFromInt(q));
+            const qt = self.ast_ref.nodeTag(@fromBackingInt(@intCast(q)));
             if (qt == .class_decl or qt == .class_expr) {
-                const cdata = self.ast_ref.nodeData(@enumFromInt(q));
+                const cdata = self.ast_ref.nodeData(@fromBackingInt(@intCast(q)));
                 if (cdata.lhs == .none) return null;
-                const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+                const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
                 if (cd.name == .none) return null;
                 const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                 if (name.len == 0) return null;
@@ -30601,21 +31162,20 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         var p = parents[nidx];
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             switch (tag) {
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def, .constructor_def => {
+                .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def, .constructor_def => {
                     var q = parents[p];
                     while (q != NONE) : (q = parents[q]) {
-                        const qn: NodeIndex = @enumFromInt(q);
+                        const qn: NodeIndex = @fromBackingInt(@intCast(q));
                         const qtag = self.ast_ref.nodeTag(qn);
                         if (qtag == .class_decl or qtag == .class_expr) {
                             const cdata = self.ast_ref.nodeData(qn);
                             if (cdata.lhs == .none) return null;
-                            const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+                            const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
                             if (cd.name == .none) return null;
                             const qname = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                             if (qname.len == 0) return null;
@@ -30625,9 +31185,7 @@ pub const Checker = struct {
                     }
                     return null;
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl,
-                .async_generator_fn_decl, .fn_expr, .async_fn_expr,
-                .generator_fn_expr, .async_generator_fn_expr => return null,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => return null,
                 else => {},
             }
         }
@@ -30644,17 +31202,15 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
         var p = parents[nidx];
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var class_decl: NodeIndex = .none;
         outer: while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def, .constructor_def,
-                .property_def => {
+                .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def, .constructor_def, .property_def => {
                     var q = parents[p];
                     while (q != NONE) : (q = parents[q]) {
-                        const qn: NodeIndex = @enumFromInt(q);
+                        const qn: NodeIndex = @fromBackingInt(@intCast(q));
                         const qtag = self.ast_ref.nodeTag(qn);
                         if (qtag == .class_decl or qtag == .class_expr) {
                             class_decl = qn;
@@ -30664,21 +31220,19 @@ pub const Checker = struct {
                     }
                     break :outer;
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl,
-                .async_generator_fn_decl, .fn_expr, .async_fn_expr,
-                .generator_fn_expr, .async_generator_fn_expr => break,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => break,
                 else => {},
             }
         }
         if (class_decl == .none) return null;
         const cdata_node = self.ast_ref.nodeData(class_decl);
         if (cdata_node.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata_node.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata_node.lhs));
         if (cd.body != .none) {
             const body_data = self.ast_ref.nodeData(cd.body);
             if (self.directRange(body_data.lhs, body_data.rhs)) |slice| {
                 for (slice) |raw| {
-                    const m: NodeIndex = @enumFromInt(raw);
+                    const m: NodeIndex = @fromBackingInt(@intCast(raw));
                     if (self.ast_ref.nodeTag(m) != .property_def) continue;
                     if (self.classMemberIsStatic(m)) continue;
                     const mdata = self.ast_ref.nodeData(m);
@@ -30687,7 +31241,7 @@ pub const Checker = struct {
                     if (ktag != .identifier and ktag != .property_ident) continue;
                     const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
                     if (!std.mem.eql(u8, key, prop_name)) continue;
-                    const pd = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(mdata.rhs));
+                    const pd = self.ast_ref.extraData(ast.PropertyData, @backingInt(mdata.rhs));
                     // An OPTIONAL property reads as `T | undefined`, which this
                     // shortcut doesn't build (classUsedBeforeInitializedVariables).
                     if (pd.optional != 0) return null;
@@ -30754,12 +31308,12 @@ pub const Checker = struct {
         if (prop_name.len > 0 and prop_name[0] == '#') return null;
         const cdata_node = self.ast_ref.nodeData(class_decl);
         if (cdata_node.lhs == .none) return null;
-        const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata_node.lhs));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata_node.lhs));
         if (cd.body == .none) return null;
         const body_data = self.ast_ref.nodeData(cd.body);
         const slice = self.directRange(body_data.lhs, body_data.rhs) orelse return null;
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(m) != .property_def) continue;
             if (!self.classMemberIsStatic(m)) continue;
             const mdata = self.ast_ref.nodeData(m);
@@ -30768,7 +31322,7 @@ pub const Checker = struct {
             if (ktag != .identifier and ktag != .property_ident) continue;
             const key = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(mdata.lhs));
             if (!std.mem.eql(u8, key, prop_name)) continue;
-            const pd = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(mdata.rhs));
+            const pd = self.ast_ref.extraData(ast.PropertyData, @backingInt(mdata.rhs));
             if (pd.type_annotation != .none and
                 self.ast_ref.nodeTag(pd.type_annotation) == .ts_type_annotation)
             {
@@ -30820,20 +31374,18 @@ pub const Checker = struct {
         // `super.x` accesses the base instance → `A`.
         const is_call = blk: {
             const pi = parents[nidx];
-            if (pi == @intFromEnum(NodeIndex.none)) break :blk false;
-            const par: NodeIndex = @enumFromInt(pi);
+            if (pi == @backingInt(NodeIndex.none)) break :blk false;
+            const par: NodeIndex = @fromBackingInt(@intCast(pi));
             const pt = self.ast_ref.nodeTag(par);
             if (pt != .call_expr and pt != .optional_call_expr) break :blk false;
             break :blk self.ast_ref.nodeData(par).lhs == node;
         };
         var p = parents[nidx];
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def, .constructor_def,
-                .property_def => {
+                .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def, .constructor_def, .property_def => {
                     // super() in a non-constructor is invalid; tsc returns `any`.
                     // Note: parser tags constructor WITH body as method_def, so
                     // detect by key name rather than node tag.
@@ -30844,19 +31396,18 @@ pub const Checker = struct {
                         const key = self.ast_ref.nodeData(pn).lhs;
                         if (key == .none) break :blk false;
                         if (self.ast_ref.nodeTag(key) != .identifier) break :blk false;
-                        break :blk std.mem.eql(u8, self.ast_ref.tokenText(
-                            self.ast_ref.nodeMainToken(key)), "constructor");
+                        break :blk std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key)), "constructor");
                     };
                     if (is_call and !is_constructor) return tymod.ID_ANY;
                     const is_static = self.classMemberIsStatic(pn) or is_call;
                     var q = parents[p];
                     while (q != NONE) : (q = parents[q]) {
-                        const qn: NodeIndex = @enumFromInt(q);
+                        const qn: NodeIndex = @fromBackingInt(@intCast(q));
                         const qtag = self.ast_ref.nodeTag(qn);
                         if (qtag == .class_decl or qtag == .class_expr) {
                             const cdata = self.ast_ref.nodeData(qn);
                             if (cdata.lhs == .none) return tymod.ID_ANY;
-                            const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+                            const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
                             if (cd.super_class == .none) return tymod.ID_ANY;
                             var sc = cd.super_class;
                             while (true) {
@@ -30879,9 +31430,7 @@ pub const Checker = struct {
                     }
                     return tymod.ID_ANY;
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .class_decl, .class_expr => return tymod.ID_ANY,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .class_decl, .class_expr => return tymod.ID_ANY,
                 else => {},
             }
         }
@@ -30896,26 +31445,23 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const nidx = node.toInt();
         if (nidx >= parents.len) return null;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = parents[nidx];
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
                 // Arrow functions don't bind their own `this` — keep walking.
                 .arrow_fn, .async_arrow_fn => {},
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def => {
+                .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def => {
                     const cp = parents[p];
                     if (cp == NONE) return null;
-                    if (self.ast_ref.nodeTag(@as(NodeIndex, @enumFromInt(cp))) == .object_literal)
-                        return @enumFromInt(cp);
+                    if (self.ast_ref.nodeTag(@as(NodeIndex, @fromBackingInt(@intCast(cp)))) == .object_literal)
+                        return @fromBackingInt(@intCast(cp));
                     return null; // class member or other → not object-literal `this`
                 },
                 // A non-arrow function (incl. a `prop: function(){}` value) owns
                 // its own `this` binding — `this` does not reach the object.
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .property => return null,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .property => return null,
                 else => {},
             }
         }
@@ -30974,8 +31520,7 @@ pub const Checker = struct {
     fn typeExpectsLiteral(self: *Checker, target: TypeId, val_ty: TypeId) bool {
         const t = self.store.get(target);
         switch (t.kind) {
-            .string_literal, .number_literal, .boolean_literal =>
-                return tymod.isAssignableTo(&self.store, val_ty, target),
+            .string_literal, .number_literal, .boolean_literal => return tymod.isAssignableTo(&self.store, val_ty, target),
             // `boolean` is semantically `true | false` — preserve boolean literals
             // when the contextual property type is the base boolean type.
             .boolean => return self.store.get(val_ty).kind == .boolean_literal,
@@ -31000,7 +31545,7 @@ pub const Checker = struct {
                 // `tp_owner` (the enclosing generic declaration, set by
                 // buildTypeParam) plus this param's own name.
                 if (t.tp_owner != 0) {
-                    if (self.typeParamNodeByName(@enumFromInt(t.tp_owner), t.name)) |tp_node| {
+                    if (self.typeParamNodeByName(@fromBackingInt(@intCast(t.tp_owner)), t.name)) |tp_node| {
                         if (self.typeParamIsConst(tp_node)) {
                             return switch (self.store.get(val_ty).kind) {
                                 .string_literal, .number_literal, .boolean_literal, .bigint_literal => true,
@@ -31014,12 +31559,12 @@ pub const Checker = struct {
                 const constraint_kind = self.store.get(constraint_ids[0]).kind;
                 return constraint_kind == .string or constraint_kind == .string_literal or
                     (constraint_kind == .union_t and blk: {
-                    for (self.store.idsOf(self.store.get(constraint_ids[0]).list_data)) |m| {
-                        const mk = self.store.get(m).kind;
-                        if (mk != .string_literal and mk != .string) break :blk false;
-                    }
-                    break :blk true;
-                });
+                        for (self.store.idsOf(self.store.get(constraint_ids[0]).list_data)) |m| {
+                            const mk = self.store.get(m).kind;
+                            if (mk != .string_literal and mk != .string) break :blk false;
+                        }
+                        break :blk true;
+                    });
             },
             else => return false,
         }
@@ -31053,8 +31598,8 @@ pub const Checker = struct {
         const ni = node.toInt();
         if (ni >= parents.len) return null;
         const pidx = parents[ni];
-        if (pidx == @intFromEnum(NodeIndex.none)) return null;
-        const pn: NodeIndex = @enumFromInt(pidx);
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(pidx));
         switch (self.ast_ref.nodeTag(pn)) {
             .declarator => {
                 const dd = self.ast_ref.nodeData(pn);
@@ -31081,13 +31626,13 @@ pub const Checker = struct {
                     if (pat_idx2 < rhs_idx2 and rhs_idx2 <= self.ast_ref.nodes.len) {
                         var si2: u32 = pat_idx2 + 1;
                         while (si2 < rhs_idx2) : (si2 += 1) {
-                            if (self.ast_ref.nodeTag(@enumFromInt(si2)) == .ts_type_annotation) {
+                            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(si2))) == .ts_type_annotation) {
                                 const si2_pidx = if (si2 < self.semantic.parent_indices.len)
                                     self.semantic.parent_indices[si2]
                                 else
-                                    @intFromEnum(NodeIndex.none);
-                                if (si2_pidx == @intFromEnum(NodeIndex.none)) {
-                                    const ann_ty_node = self.ast_ref.nodeData(@enumFromInt(si2)).lhs;
+                                    @backingInt(NodeIndex.none);
+                                if (si2_pidx == @backingInt(NodeIndex.none)) {
+                                    const ann_ty_node = self.ast_ref.nodeData(@fromBackingInt(@intCast(si2))).lhs;
                                     return self.nonNullExpected(self.resolveTypeNode(ann_ty_node));
                                 }
                                 break;
@@ -31102,7 +31647,7 @@ pub const Checker = struct {
             .property_def, .computed_property_def => {
                 const pd = self.ast_ref.nodeData(pn);
                 if (pd.rhs == .none) return null;
-                const prop = self.ast_ref.extraData(ast.PropertyData, @intFromEnum(pd.rhs));
+                const prop = self.ast_ref.extraData(ast.PropertyData, @backingInt(pd.rhs));
                 if (prop.value != node) return null;
                 if (prop.type_annotation == .none or
                     self.ast_ref.nodeTag(prop.type_annotation) != .ts_type_annotation) return null;
@@ -31159,8 +31704,8 @@ pub const Checker = struct {
                 const ppi = pn.toInt();
                 if (ppi >= parents.len) return null;
                 const objp = parents[ppi];
-                if (objp == @intFromEnum(NodeIndex.none)) return null;
-                const obj_lit: NodeIndex = @enumFromInt(objp);
+                if (objp == @backingInt(NodeIndex.none)) return null;
+                const obj_lit: NodeIndex = @fromBackingInt(@intCast(objp));
                 if (self.ast_ref.nodeTag(obj_lit) != .object_literal) return null;
                 const obj_expected = self.expectedTypeOfD(obj_lit, depth + 1) orelse return null;
                 return self.objectPropExpectedType(obj_expected, key_name);
@@ -31175,8 +31720,7 @@ pub const Checker = struct {
             // resolve its key against the object's expected type.
             .object_literal => {
                 const key_node: NodeIndex = switch (self.ast_ref.nodeTag(node)) {
-                    .method_def, .computed_method_def, .getter_def, .setter_def =>
-                        self.ast_ref.nodeData(node).lhs,
+                    .method_def, .computed_method_def, .getter_def, .setter_def => self.ast_ref.nodeData(node).lhs,
                     else => return null,
                 };
                 if (key_node == .none) return null;
@@ -31191,8 +31735,8 @@ pub const Checker = struct {
                 const sp_ni = pn.toInt();
                 if (sp_ni >= parents.len) return null;
                 const sp_parent_idx = parents[sp_ni];
-                if (sp_parent_idx == @intFromEnum(NodeIndex.none)) return null;
-                const sp_parent: NodeIndex = @enumFromInt(sp_parent_idx);
+                if (sp_parent_idx == @backingInt(NodeIndex.none)) return null;
+                const sp_parent: NodeIndex = @fromBackingInt(@intCast(sp_parent_idx));
                 if (self.ast_ref.nodeTag(sp_parent) == .object_literal) {
                     return self.expectedTypeOfD(sp_parent, depth + 1);
                 }
@@ -31202,7 +31746,7 @@ pub const Checker = struct {
             // The expected type of `node` is the return type of outer's contextual type.
             // Handles `f(a => b => c)` where b's param types come from a's contextual return.
             .arrow_fn, .async_arrow_fn => {
-                const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(self.ast_ref.nodeData(pn).lhs));
+                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(self.ast_ref.nodeData(pn).lhs));
                 if (ad.body != node) return null;
                 const outer_exp = self.expectedTypeOfD(pn, depth + 1) orelse return null;
                 const outer_ft = self.store.get(outer_exp);
@@ -31225,25 +31769,29 @@ pub const Checker = struct {
     /// (`(function(x){}("!"))` vs `(function(x){})("!")`).
     fn iifeArgParamType(self: *Checker, param: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         // Find the enclosing fn-expr/arrow and the param's positional index.
         var p = if (param.toInt() < parents.len) parents[param.toInt()] else NONE;
         var fn_node: NodeIndex = .none;
         var ps: u32 = 0;
         var pe: u32 = 0;
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const d = self.ast_ref.nodeData(pn);
             switch (self.ast_ref.nodeTag(pn)) {
                 .arrow_fn, .async_arrow_fn => {
-                    const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(d.lhs));
-                    fn_node = pn; ps = ad.params_start; pe = ad.params_end;
+                    const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
+                    fn_node = pn;
+                    ps = ad.params_start;
+                    pe = ad.params_end;
                     break;
                 },
                 .fn_expr, .async_fn_expr => {
                     if (d.lhs == .none) return null;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
-                    fn_node = pn; ps = fd.params; pe = fd.params_end;
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                    fn_node = pn;
+                    ps = fd.params;
+                    pe = fd.params_end;
                     break;
                 },
                 .rest_element => {},
@@ -31261,7 +31809,7 @@ pub const Checker = struct {
                 param_is_rest = self.ast_ref.nodeTag(param) == .rest_element;
                 break;
             }
-            const rn: NodeIndex = @enumFromInt(raw);
+            const rn: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(rn) == .rest_element and self.ast_ref.nodeData(rn).lhs == param) {
                 idx = i;
                 param_is_rest = true;
@@ -31276,9 +31824,12 @@ pub const Checker = struct {
         while (guard < 8) : (guard += 1) {
             const cp = if (cur.toInt() < parents.len) parents[cur.toInt()] else NONE;
             if (cp == NONE) return null;
-            const cpn: NodeIndex = @enumFromInt(cp);
+            const cpn: NodeIndex = @fromBackingInt(@intCast(cp));
             const ctag = self.ast_ref.nodeTag(cpn);
-            if (ctag == .grouping_expr) { cur = cpn; continue; }
+            if (ctag == .grouping_expr) {
+                cur = cpn;
+                continue;
+            }
             if (ctag == .call_expr or ctag == .optional_call_expr) {
                 if (self.ast_ref.nodeData(cpn).lhs != cur) return null; // fn must be the callee
                 const args = self.callArguments(cpn);
@@ -31287,7 +31838,7 @@ pub const Checker = struct {
                     var tn: usize = 0;
                     for (args, 0..) |raw_arg, ai| {
                         if (ai < pidx) continue;
-                        const an: NodeIndex = @enumFromInt(raw_arg);
+                        const an: NodeIndex = @fromBackingInt(@intCast(raw_arg));
                         if (self.ast_ref.nodeTag(an) == .spread_element) return null;
                         if (tn >= tbuf.len) break;
                         tbuf[tn] = self.widenLiteralKind(self.typeOf(an));
@@ -31302,7 +31853,7 @@ pub const Checker = struct {
                 var eff: usize = 0;
                 var found: ?TypeId = null;
                 pos: for (args) |raw_arg| {
-                    const an: NodeIndex = @enumFromInt(raw_arg);
+                    const an: NodeIndex = @fromBackingInt(@intCast(raw_arg));
                     if (self.ast_ref.nodeTag(an) == .spread_element) {
                         const sty = self.store.get(self.typeOf(self.ast_ref.nodeData(an).lhs));
                         if (sty.kind == .tuple_t) {
@@ -31354,24 +31905,28 @@ pub const Checker = struct {
 
     fn contextualParamType(self: *Checker, param: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (param.toInt() < parents.len) parents[param.toInt()] else NONE;
         var fn_node: NodeIndex = .none;
         var ps: u32 = 0;
         var pe: u32 = 0;
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const d = self.ast_ref.nodeData(pn);
             switch (self.ast_ref.nodeTag(pn)) {
                 .arrow_fn, .async_arrow_fn => {
-                    const ad = self.ast_ref.extraData(ast.ArrowData, @intFromEnum(d.lhs));
-                    fn_node = pn; ps = ad.params_start; pe = ad.params_end;
+                    const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
+                    fn_node = pn;
+                    ps = ad.params_start;
+                    pe = ad.params_end;
                     break;
                 },
                 .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                     if (d.lhs == .none) return null;
-                    const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs));
-                    fn_node = pn; ps = fd.params; pe = fd.params_end;
+                    const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                    fn_node = pn;
+                    ps = fd.params;
+                    pe = fd.params_end;
                     break;
                 },
                 // Object-literal method shorthand (`{ f(m) {} }`) — params live
@@ -31379,8 +31934,10 @@ pub const Checker = struct {
                 // type via expectedTypeOf's object-literal-member case.
                 .method_def, .computed_method_def => {
                     if (d.rhs == .none) return null;
-                    const md = self.ast_ref.extraData(ast.MethodData, @intFromEnum(d.rhs));
-                    fn_node = pn; ps = md.params_start; pe = md.params_end;
+                    const md = self.ast_ref.extraData(ast.MethodData, @backingInt(d.rhs));
+                    fn_node = pn;
+                    ps = md.params_start;
+                    pe = md.params_end;
                     break;
                 },
                 else => {},
@@ -31391,7 +31948,10 @@ pub const Checker = struct {
         if (ps > pe or pe > ext.len) return null;
         var pi: ?usize = null;
         for (ext[ps..pe], 0..) |raw, i| {
-            if (raw == param.toInt()) { pi = i; break; }
+            if (raw == param.toInt()) {
+                pi = i;
+                break;
+            }
         }
         const idx = pi orelse return null;
         const exp = self.expectedTypeOf(fn_node) orelse return null;
@@ -31456,7 +32016,7 @@ pub const Checker = struct {
             const t_idx = cidx - rpi;
             const cb_rest = blk: {
                 const pp = parents[param.toInt()];
-                break :blk pp != NONE and self.ast_ref.nodeTag(@enumFromInt(pp)) == .rest_element;
+                break :blk pp != NONE and self.ast_ref.nodeTag(@fromBackingInt(@intCast(pp))) == .rest_element;
             };
             if (cb_rest) {
                 // `...x` captures the REMAINING tuple elements as a tuple (the
@@ -31519,7 +32079,10 @@ pub const Checker = struct {
         if (args_range.start > extra.len or args_range.end > extra.len) return null;
         var idx: ?usize = null;
         for (extra[args_range.start..args_range.end], 0..) |raw, i| {
-            if (raw == arg.toInt()) { idx = i; break; }
+            if (raw == arg.toInt()) {
+                idx = i;
+                break;
+            }
         }
         const ai = idx orelse return null;
         const ct = self.store.get(self.typeOf(cdata.lhs));
@@ -31611,21 +32174,20 @@ pub const Checker = struct {
     /// Return-type annotation of the function enclosing `from_node`.
     fn enclosingFnReturnType(self: *Checker, from_node: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (from_node.toInt() < parents.len) parents[from_node.toInt()] else NONE;
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const d = self.ast_ref.nodeData(pn);
             const rt: NodeIndex = switch (self.ast_ref.nodeTag(pn)) {
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => blk: {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => blk: {
                     if (d.lhs == .none) break :blk NodeIndex.none;
-                    break :blk self.ast_ref.extraData(ast.FnData, @intFromEnum(d.lhs)).return_type;
+                    break :blk self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs)).return_type;
                 },
-                .arrow_fn, .async_arrow_fn => self.ast_ref.extraData(ast.ArrowData, @intFromEnum(d.lhs)).return_type,
+                .arrow_fn, .async_arrow_fn => self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs)).return_type,
                 .method_def, .computed_method_def, .getter_def, .setter_def, .constructor_def => blk: {
                     if (d.rhs == .none) break :blk NodeIndex.none;
-                    break :blk self.ast_ref.extraData(ast.MethodData, @intFromEnum(d.rhs)).return_type;
+                    break :blk self.ast_ref.extraData(ast.MethodData, @backingInt(d.rhs)).return_type;
                 },
                 else => continue,
             };
@@ -31791,8 +32353,8 @@ pub const Checker = struct {
         const oidx = objlit.toInt();
         if (oidx >= parents.len) return null;
         const pi = parents[oidx];
-        if (pi == @intFromEnum(NodeIndex.none)) return null;
-        const pn: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none)) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(pi));
         if (self.ast_ref.nodeTag(pn) != .declarator) return null;
         const dd = self.ast_ref.nodeData(pn);
         if (dd.lhs == .none or self.ast_ref.nodeTag(dd.lhs) != .identifier) return null;
@@ -31845,11 +32407,11 @@ pub const Checker = struct {
         // operands, return-statement objects, and objects nested in properties all have
         // different `this` semantics and must stay `any`.
         const parents = self.semantic.parent_indices;
-        const oidx = @intFromEnum(objlit);
+        const oidx = @backingInt(objlit);
         if (oidx >= parents.len) return null;
         const pi = parents[oidx];
-        if (pi == @intFromEnum(NodeIndex.none)) return null;
-        const decl_node: NodeIndex = @enumFromInt(pi);
+        if (pi == @backingInt(NodeIndex.none)) return null;
+        const decl_node: NodeIndex = @fromBackingInt(@intCast(pi));
         if (self.ast_ref.nodeTag(decl_node) != .declarator) return null;
         // When the contextual type is a union (e.g. `let xyz: LikeA | LikeB = {…}`),
         // `objectLiteralThisType` falls back to `any` but `this.prop` should reflect
@@ -31872,7 +32434,7 @@ pub const Checker = struct {
         const slice = self.directRange(data.lhs, data.rhs) orelse return null;
 
         for (slice) |raw| {
-            const m: NodeIndex = @enumFromInt(raw);
+            const m: NodeIndex = @fromBackingInt(@intCast(raw));
             const mt = self.ast_ref.nodeTag(m);
             const md = self.ast_ref.nodeData(m);
             switch (mt) {
@@ -31887,13 +32449,19 @@ pub const Checker = struct {
                     if (is_fn_val) {
                         // `prop: function() {}` — declared fn type, annotation-only.
                         const fn_data = self.ast_ref.nodeData(md.rhs);
-                        const fd = self.ast_ref.extraData(ast.FnData, @intFromEnum(fn_data.lhs));
+                        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fn_data.lhs));
                         if (fd.return_type == .none) return null; // no annotation → skip
                         const fn_is_async = rhs_tag == .async_fn_expr or rhs_tag == .async_generator_fn_expr;
                         const fn_is_gen = rhs_tag == .generator_fn_expr or rhs_tag == .async_generator_fn_expr;
                         return self.buildFunctionTypeG(
-                            fd.params, fd.params_end, fd.return_type, NodeIndex.none,
-                            fn_is_async, fn_is_gen, fd.type_params, fd.type_params_end,
+                            fd.params,
+                            fd.params_end,
+                            fd.return_type,
+                            NodeIndex.none,
+                            fn_is_async,
+                            fn_is_gen,
+                            fd.type_params,
+                            fd.type_params_end,
                         );
                     }
                     const val_ty = self.typeOf(md.rhs);
@@ -31924,23 +32492,27 @@ pub const Checker = struct {
                     if (md.lhs == .none or md.rhs == .none) continue;
                     const key = self.staticPropertyKey(md.lhs) orelse continue;
                     if (!std.mem.eql(u8, key, prop_name)) continue;
-                    const method_data = self.ast_ref.extraData(ast.MethodData, @intFromEnum(md.rhs));
+                    const method_data = self.ast_ref.extraData(ast.MethodData, @backingInt(md.rhs));
                     // Skip methods without explicit return annotation to avoid `() => any` wrongs.
                     if (method_data.return_type == .none) return null;
-                    const m_async = (method_data.modifiers & ast.ModifierBit.@"async") != 0;
+                    const m_async = (method_data.modifiers & ast.ModifierBit.async) != 0;
                     const m_gen = (method_data.modifiers & ast.ModifierBit.generator) != 0;
                     return self.buildFunctionTypeG(
-                        method_data.params_start, method_data.params_end,
-                        method_data.return_type, NodeIndex.none,
-                        m_async, m_gen,
-                        method_data.type_params, method_data.type_params_end,
+                        method_data.params_start,
+                        method_data.params_end,
+                        method_data.return_type,
+                        NodeIndex.none,
+                        m_async,
+                        m_gen,
+                        method_data.type_params,
+                        method_data.type_params_end,
                     );
                 },
                 .getter_def => {
                     if (md.lhs == .none or md.rhs == .none) continue;
                     const key = self.objectMemberKey(md.lhs) orelse continue;
                     if (!std.mem.eql(u8, key, prop_name)) continue;
-                    const method_data = self.ast_ref.extraData(ast.MethodData, @intFromEnum(md.rhs));
+                    const method_data = self.ast_ref.extraData(ast.MethodData, @backingInt(md.rhs));
                     if (method_data.return_type == .none) return null;
                     const ret_node = self.ast_ref.nodeData(method_data.return_type).lhs;
                     const ret_ty = self.resolveTypeNode(ret_node);
@@ -31960,11 +32532,11 @@ pub const Checker = struct {
     fn contextualMethodThisParam(self: *Checker, this_node: NodeIndex, objlit: NodeIndex, ctx: TypeId) ?TypeId {
         // Find the method/accessor key between `this_node` and `objlit`.
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (this_node.toInt() < parents.len) parents[this_node.toInt()] else NONE;
         var method_key: ?[]const u8 = null;
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             if (tag == .method_def or tag == .computed_method_def or
                 tag == .getter_def or tag == .setter_def)
@@ -31973,7 +32545,7 @@ pub const Checker = struct {
                 method_key = self.staticPropertyKey(self.ast_ref.nodeData(pn).lhs);
                 break;
             }
-            if (@as(NodeIndex, @enumFromInt(p)) == objlit) break;
+            if (@as(NodeIndex, @fromBackingInt(@intCast(p))) == objlit) break;
         }
         const key = method_key orelse return null;
         // Resolve ctx structurally and find the method property's function type.
@@ -32023,30 +32595,28 @@ pub const Checker = struct {
             if (self.objectLiteralThisType(node, objlit)) |t| return t;
         }
         var p = parents[nidx];
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             // Reaching another fn_decl/fn_expr/arrow_fn that ISN'T a
             // method definition means we've left the class context.
             // Arrow functions inherit `this`, so we keep walking through
             // arrow_fn but stop at non-arrow function definitions.
             switch (tag) {
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def, .constructor_def,
-                .property_def => {
-                    const is_static = self.classMemberIsStatic(@enumFromInt(p));
+                .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def, .constructor_def, .property_def => {
+                    const is_static = self.classMemberIsStatic(@fromBackingInt(@intCast(p)));
                     // Walk up to the class_decl / class_expr.
                     var q = parents[p];
                     while (q != NONE) : (q = parents[q]) {
-                        const qn: NodeIndex = @enumFromInt(q);
+                        const qn: NodeIndex = @fromBackingInt(@intCast(q));
                         const qtag = self.ast_ref.nodeTag(qn);
                         if (qtag == .class_decl or qtag == .class_expr) {
                             if (is_static) {
                                 // Static context: `this` is the class constructor → typeof C.
                                 const cdata = self.ast_ref.nodeData(qn);
                                 if (cdata.lhs != .none) {
-                                    const cd = self.ast_ref.extraData(ast.ClassData, @intFromEnum(cdata.lhs));
+                                    const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(cdata.lhs));
                                     if (cd.name != .none) {
                                         const cls_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(cd.name));
                                         if (cls_name.len > 0) {
@@ -32069,9 +32639,7 @@ pub const Checker = struct {
                 // `this` here doesn't belong to an enclosing class. A `this: T`
                 // parameter annotation types it; otherwise it's implicit `any`
                 // (strict noImplicitThis), which the no-unsafe-* rules flag.
-                .fn_decl, .async_fn_decl, .generator_fn_decl,
-                .async_generator_fn_decl, .fn_expr, .async_fn_expr,
-                .generator_fn_expr, .async_generator_fn_expr => {
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
                     if (self.functionThisParamType(pn)) |tp| return tp;
                     return tymod.ID_ANY;
                 },
@@ -32095,9 +32663,9 @@ pub const Checker = struct {
         const nidx = node.toInt();
         if (nidx >= parents.len) return tymod.ID_ANY;
         var p = parents[nidx];
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             const tag = self.ast_ref.nodeTag(pn);
             switch (tag) {
                 // Arrow functions are transparent for new.target — keep walking.
@@ -32121,10 +32689,7 @@ pub const Checker = struct {
                     }
                     return tymod.ID_ANY;
                 },
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def => return tymod.ID_ANY,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def => return tymod.ID_ANY,
                 else => {},
             }
         }
@@ -32140,19 +32705,14 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const nidx = node.toInt();
         if (nidx >= parents.len) return .none;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = parents[nidx];
         var last: NodeIndex = .none;
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             last = pn;
             switch (self.ast_ref.nodeTag(pn)) {
-                .arrow_fn, .async_arrow_fn,
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def, .constructor_def,
-                .ts_module_decl, .ts_namespace_decl => return pn,
+                .arrow_fn, .async_arrow_fn, .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def, .constructor_def, .ts_module_decl, .ts_namespace_decl => return pn,
                 else => {},
             }
         }
@@ -32163,16 +32723,13 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         const nidx = node.toInt();
         if (nidx >= parents.len) return .none;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = parents[nidx];
         while (p != NONE) : (p = parents[p]) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
                 .arrow_fn, .async_arrow_fn => {},
-                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl,
-                .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr,
-                .method_def, .computed_method_def, .getter_def, .setter_def,
-                .computed_getter_def, .computed_setter_def, .constructor_def => return pn,
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .method_def, .computed_method_def, .getter_def, .setter_def, .computed_getter_def, .computed_setter_def, .constructor_def => return pn,
                 else => {},
             }
         }
@@ -32211,11 +32768,11 @@ pub const Checker = struct {
     /// top-level await).
     fn awaitInAsyncContext(self: *Checker, node: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
-        const NONE: u32 = @intFromEnum(NodeIndex.none);
+        const NONE: u32 = @backingInt(NodeIndex.none);
         var p = if (node.toInt() < parents.len) parents[node.toInt()] else NONE;
         var guard: u32 = 0;
         while (p != NONE and guard < 256) : (guard += 1) {
-            const pn: NodeIndex = @enumFromInt(p);
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
                 .async_fn_decl, .async_fn_expr, .async_arrow_fn, .async_generator_fn_decl, .async_generator_fn_expr => return true,
                 .fn_decl, .fn_expr, .arrow_fn, .generator_fn_decl, .generator_fn_expr => return false,
@@ -32361,7 +32918,7 @@ fn firstNodeOfTag(ast_result: *const Ast, tag: ast.Node.Tag) ?NodeIndex {
     const total: u32 = @intCast(ast_result.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == tag) return ni;
     }
     return null;
@@ -32441,7 +32998,7 @@ test "Checker: identifier bound to number annotation" {
     var last_ident: ?NodeIndex = null;
     var i: u32 = 0;
     while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == .identifier) last_ident = ni;
     }
     const ident = last_ident orelse return error.NoIdent;
@@ -32470,7 +33027,7 @@ test "Checker: array of any flagged via containsAny" {
     var last_ident: ?NodeIndex = null;
     var i: u32 = 0;
     while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == .identifier) last_ident = ni;
     }
     const ident = last_ident orelse return error.NoIdent;
@@ -32507,7 +33064,7 @@ test "Checker: a CommonJS module object displays as typeof import but stays any"
     const total: u32 = @intCast(ast_result.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) != .declarator) continue;
         const dd = ast_result.nodeData(ni);
         if (!std.mem.eql(u8, ast_result.tokenText(ast_result.nodeMainToken(dd.lhs)), "probe")) continue;
@@ -32570,7 +33127,7 @@ test "Checker: composites differing only in a module object's display tag merge 
         const total: u32 = @intCast(ast_result.nodes.len);
         var i: u32 = 0;
         while (i < total) : (i += 1) {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (ast_result.nodeTag(ni) != .declarator) continue;
             const dd = ast_result.nodeData(ni);
             if (!std.mem.eql(u8, ast_result.tokenText(ast_result.nodeMainToken(dd.lhs)), c.name)) continue;
@@ -32634,7 +33191,7 @@ fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !De
     var last_ident: ?NodeIndex = null;
     var i: u32 = 0;
     while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == .identifier) last_ident = ni;
     }
     const ident = last_ident orelse return error.NoIdent;
@@ -32642,7 +33199,7 @@ fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !De
     i = total;
     while (i > 1) {
         i -= 1;
-        _ = checker.typeOf(@enumFromInt(i));
+        _ = checker.typeOf(@fromBackingInt(@intCast(i)));
     }
     return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .limit_hit = checker.depth_limit_hit };
 }
@@ -32795,12 +33352,12 @@ fn declChainCheck(out_gpa: std.mem.Allocator, n: usize, opts: CheckerOpts, order
     const total: u32 = @intCast(ast_result.nodes.len);
     var last: NodeIndex = .none;
     for (0..total) |i| {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == .identifier) last = ni;
     }
     const sweep = struct {
         fn run(c: *Checker, count: u32) void {
-            for (1..count) |i| _ = c.typeOf(@enumFromInt(i));
+            for (1..count) |i| _ = c.typeOf(@fromBackingInt(@intCast(i)));
         }
     }.run;
     if (order == .head_first) sweep(&checker, total);
@@ -32910,19 +33467,19 @@ fn cutThenSweep(out_gpa: std.mem.Allocator, src: []const u8, first_query_array: 
     const total: u32 = @intCast(ast_result.nodes.len);
     var last: NodeIndex = .none;
     for (0..total) |i| {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == .identifier) last = ni;
     }
     var first = last;
     if (first_query_array) {
         for (0..total) |i| {
-            const ni: NodeIndex = @enumFromInt(i);
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
             if (ast_result.nodeTag(ni) == .array_literal) first = ni;
         }
     }
     _ = checker.typeOf(first);
     try std.testing.expect(checker.depth_limit_hit);
-    for (1..total) |i| _ = checker.typeOf(@enumFromInt(i));
+    for (1..total) |i| _ = checker.typeOf(@fromBackingInt(@intCast(i)));
     return out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last)));
 }
 
@@ -32980,7 +33537,7 @@ fn printCutTypeAtStackLimit(ast_result: *const Ast, sem: *const SemanticResult, 
     };
     var last: NodeIndex = .none;
     for (0..ast_result.nodes.len) |i| {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) == .identifier) last = ni;
     }
     const ty = checker.typeOf(last);
@@ -33103,7 +33660,7 @@ test "class chain: a 40-class extends chain builds linear-size instance types (#
     // Source order: querying C40 first nests one class build per level, and
     // past `building_classes`' 32 slots the deepest bases degrade to a bare
     // ref (a separate, pre-existing limit).
-    for (1..ast_result.nodes.len) |i| _ = checker.typeOf(@enumFromInt(@as(u32, @intCast(i))));
+    for (1..ast_result.nodes.len) |i| _ = checker.typeOf(@fromBackingInt(@intCast(@as(u32, @intCast(i)))));
     // C1 has 2 props and every subclass adds 2: exactly 80, never 2^n.
     const c40 = checker.resolveDeclaredType("C40") orelse return error.TestUnexpectedResult;
     const t = checker.store.get(c40);
@@ -33200,7 +33757,7 @@ test "value-position class/namespace names do not leak their `typeof X` display 
     const total: u32 = @intCast(ast_result.nodes.len);
     var i: u32 = 0;
     while (i < total) : (i += 1) {
-        const ni: NodeIndex = @enumFromInt(i);
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
         if (ast_result.nodeTag(ni) != .declarator) continue;
         const rhs = ast_result.nodeData(ni).rhs;
         // Type twice: the second (cached) read must still see a live name.
@@ -33212,8 +33769,11 @@ test "value-position class/namespace names do not leak their `typeof X` display 
     try std.testing.expectEqual(@as(u32, 5), seen);
 }
 
-fn allBytes55(s: []const u8) bool {
+/// True when `s` looks like freed (0x55-poisoned) memory. A name the source
+/// itself spells (a type parameter `U`, `UU`) is a real name, not poison.
+fn allBytes55(src: []const u8, s: []const u8) bool {
     if (s.len == 0) return false;
+    if (std.mem.indexOf(u8, src, s) != null) return false;
     for (s) |c| if (c != 0x55) return false;
     return true;
 }
@@ -33233,7 +33793,7 @@ fn expectDisplayOomClean(comptime src: []const u8, comptime tag: ast.Node.Tag, c
     var sem = try parser.semantic.SemanticAnalyzer.analyze(allocator, &ast_result);
     defer sem.deinit(allocator);
 
-    // Checker.init itself is not OOM-clean; fail only inside the display fn.
+    // Fail only inside the display fn (init's own OOM paths have their own test).
     var checker = try Checker.init(allocator, &ast_result, &sem, .{});
     defer checker.deinit();
 
@@ -33245,19 +33805,23 @@ fn expectDisplayOomClean(comptime src: []const u8, comptime tag: ast.Node.Tag, c
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
         checker.gpa = failing.allocator();
         checker.store.gpa = failing.allocator();
-        const r = switch (tag) {
-            .ts_tuple_type => blk: {
-                const data = ast_result.nodeData(node);
-                const elems = checker.directRange(data.lhs, data.rhs) orelse return error.NoElems;
-                break :blk checker.namedTupleDisplay(elems);
-            },
-            .ts_template_literal_type => checker.templateLiteralTypeDisplay(node),
-            else => @compileError("unsupported tag"),
+        const r = r: {
+            defer {
+                checker.gpa = allocator;
+                checker.store.gpa = allocator;
+            }
+            break :r switch (tag) {
+                .ts_tuple_type => blk: {
+                    const data = ast_result.nodeData(node);
+                    const elems = checker.directRange(data.lhs, data.rhs) orelse return error.NoElems;
+                    break :blk checker.namedTupleDisplay(elems);
+                },
+                .ts_template_literal_type => checker.templateLiteralTypeDisplay(node),
+                else => @compileError("unsupported tag"),
+            };
         };
-        checker.gpa = allocator;
-        checker.store.gpa = allocator;
-        if (r) |id| try std.testing.expect(!allBytes55(checker.store.get(id).name));
-        for (checker.store.types.items) |t| try std.testing.expect(!allBytes55(t.name));
+        if (r) |id| try std.testing.expect(!allBytes55(src, checker.store.get(id).name));
+        for (checker.store.types.items) |t| try std.testing.expect(!allBytes55(src, t.name));
         if (!failing.has_induced_failure) {
             const id = r orelse return error.NoResult;
             try std.testing.expectEqualStrings(expected, checker.store.get(id).name);
@@ -33268,6 +33832,33 @@ fn expectDisplayOomClean(comptime src: []const u8, comptime tag: ast.Node.Tag, c
 
 test "Checker: namedTupleDisplay frees or pools its name under every OOM point (#51)" {
     try expectDisplayOomClean("type T = [a: number, b?: string];", .ts_tuple_type, "[a: number, b?: string]");
+}
+
+test "Checker: allBytes55 does not mistake a source-spelled U name for poison (#67)" {
+    try std.testing.expect(!allBytes55("type T<U> = U;", "U"));
+    try std.testing.expect(allBytes55("type T = 1;", "UUU"));
+}
+
+test "Checker: namedTupleDisplay OOM check works with a type parameter named U (#67)" {
+    try expectDisplayOomClean("type T<U> = [a: U, b?: string];", .ts_tuple_type, "[a: U, b?: string]");
+}
+
+fn checkerInitForOom(allocator: std.mem.Allocator, ast_result: *const Ast, sem: *const parser.semantic.SemanticResult) !void {
+    var checker = try Checker.init(allocator, ast_result, sem, .{});
+    checker.deinit();
+}
+
+test "Checker: init frees everything under every OOM point (#67)" {
+    const allocator = std.testing.allocator;
+    const src = "type T<U> = [a: U]; let x: number = 1; class C {}";
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyze(allocator, &ast_result);
+    defer sem.deinit(allocator);
+    try std.testing.checkAllAllocationFailures(allocator, checkerInitForOom, .{ &ast_result, &sem });
 }
 
 test "Checker: templateLiteralTypeDisplay frees or pools its name under every OOM point (#51)" {
