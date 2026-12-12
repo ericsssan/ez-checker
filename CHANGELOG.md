@@ -26,6 +26,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Security
 
+- Use-after-free on crafted input: cached \`typeof X\` types could point at freed names (see Fixed). ([#66](https://github.com/ericsssan/ez-checker/pull/66))
+- Denial of service on crafted input: stack overflow on long expression chains, exponential memory on \`extends\` chains, quadratic time on member-path guard chains (see Changed and Fixed). ([#44](https://github.com/ericsssan/ez-checker/pull/44), [#64](https://github.com/ericsssan/ez-checker/pull/64), [#68](https://github.com/ericsssan/ez-checker/pull/68))
+- CLI input is bounded by per-file and total size budgets, binary files are refused, and release checksums are verified before publishing (see Added). ([#61](https://github.com/ericsssan/ez-checker/pull/61))
+- CLI imports of a FIFO or device are reported instead of read, and the stat-then-open race is gone (see Fixed). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
 - CLI output escapes more invisible and bidirectional format characters (U+200B–U+200F, U+2028/U+2029, U+FEFF and others). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
 
 [0.2.0]: https://github.com/ericsssan/ez-checker/compare/v0.1.1...v0.2.0
