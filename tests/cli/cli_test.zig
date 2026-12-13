@@ -321,6 +321,74 @@ test "types: the disk fallback only reads files under a root" {
     try testing.expectEqual(@as(usize, 2), program.files.items.len); // main.ts, near.ts
 }
 
+var swap_dir: ?std.Io.Dir = null;
+
+fn swapSubForSymlink(real: []const u8) void {
+    _ = real;
+    const io = testing.io;
+    const d = swap_dir.?;
+    d.rename("proj/sub", d, "proj/old", io) catch unreachable;
+    d.symLink(io, "../outside", "proj/sub", .{}) catch unreachable;
+}
+
+/// Types for `proj/main.ts` under `tmp`, with `proj` as the only root.
+fn checkProj(a: std.mem.Allocator, tmp: *testing.TmpDir, program: *cli.Program) ![]const u8 {
+    const io = testing.io;
+    const proj = try tmp.dir.realPathFileAlloc(io, "proj", a);
+    try program.addRoot(proj);
+    const main_path = try std.fs.path.join(a, &.{ proj, "main.ts" });
+    const src = try std.Io.Dir.cwd().readFileAlloc(io, main_path, a, .limited(1 << 20));
+    const main = try program.addFile("main.ts", main_path, src);
+    var had_errors = false;
+    const reports = try cli.reportFiles(a, program, &.{main}, &had_errors);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try cli.writeTypes(&aw.writer, .list, reports);
+    return aw.written();
+}
+
+test "types: a directory swapped for a symlink after the root check is not followed" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/sub/a.ts", .data = "export const a = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/a.ts", .data = "export const a = \"secret\";\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/main.ts", .data = "import { a } from \"./sub/a\";\n" });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, io, .{});
+    swap_dir = tmp.dir;
+    defer swap_dir = null;
+    program.after_root_check = swapSubForSymlink;
+    const out = try checkProj(a, &tmp, &program);
+    try testing.expectEqualStrings("=== main.ts ===\n1:10  a : any\n", out);
+    for (program.files.items) |f| try testing.expect(std.mem.indexOf(u8, f.source, "\"secret\"") == null);
+}
+
+test "types: imports resolve through a search-only (0311) directory" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/mid");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/mid/a.ts", .data = "export const a = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/main.ts", .data = "import { a } from \"./mid/a\";\n" });
+    // By path: a Dir handle may be O_PATH on Linux, which fchmod rejects.
+    try tmp.dir.setFilePermissions(io, "proj/mid", .fromMode(0o311), .{});
+    defer tmp.dir.setFilePermissions(io, "proj/mid", .fromMode(0o755), .{}) catch {};
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, io, .{});
+    const out = try checkProj(a, &tmp, &program);
+    try testing.expectEqualStrings("=== main.ts ===\n1:10  a : 1\n", out);
+}
+
 test "output: control bytes are escaped in text, invalid UTF-8 replaced in JSON" {
     const files = [_]File{.{ .name = "/p/c.ts", .source = "const s = \"\x1b[31m\xff\";\n" }};
     var text = try render(&files, &.{0}, .baseline);
