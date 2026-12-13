@@ -1344,12 +1344,9 @@ pub const Checker = struct {
     /// Prevents stack overflow on deeply nested generic conditional types.
     /// Pool of dynamically-allocated strings (e.g. qualified type names like
     /// "lavali.xanthognathus").  Freed all at once in deinit.  Append-only for
-    /// the Checker's lifetime.  Entries added through `poolNameOwned` (type-ref
-    /// names, `typeof X` / `typeof import("…")` display names, decoded property
-    /// names, binding-pattern param names, `[Symbol.x]` keys) are deduplicated
-    /// via `pooled_names`, so re-inference does not grow the pool (#46, #75);
-    /// the remaining direct `append` sites are not, so a long-lived Checker
-    /// still grows through them (one Checker per file is the expected use).
+    /// the Checker's lifetime.  Every entry goes through `poolNameOwned` and is
+    /// deduplicated via `pooled_names`, so re-inference does not grow the pool
+    /// (#46, #75, #77).
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
     /// Dedup index over the names `poolNameOwned` parked in
     /// `string_pool` (keys borrowed from the pool), so re-inferring the same
@@ -19843,11 +19840,8 @@ pub const Checker = struct {
         // ambient-module scope ScopeTree doesn't model), so decline the
         // whole feature rather than silently assume the target's name wins.
         const disp = self.accessibleNameAt(target, a.tail, use_site) orelse return null;
-        const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp}) catch return null;
-        self.string_pool.append(self.gpa, typeof_name) catch {
-            self.gpa.free(typeof_name);
-            return null;
-        };
+        const typeof_name_owned = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp}) catch return null;
+        const typeof_name = self.poolNameOwned(typeof_name_owned) orelse return null;
         return self.store.typeRef(typeof_name, &.{}) catch null;
     }
 
@@ -23865,12 +23859,9 @@ pub const Checker = struct {
                 {
                     const member = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs));
                     if (member.len > 0) {
-                        const q = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ root, member }) catch return null;
+                        const q_owned = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ root, member }) catch return null;
                         // Pool BEFORE interning (see `inferIdentifier`).
-                        self.string_pool.append(self.gpa, q) catch {
-                            self.gpa.free(q);
-                            return null;
-                        };
+                        const q = self.poolNameOwned(q_owned) orelse return null;
                         return self.store.typeRef(q, &.{}) catch null;
                     }
                 }
@@ -25173,11 +25164,8 @@ pub const Checker = struct {
         const span = self.exprSourceSpan(key);
         const src = self.ast_ref.source;
         if (span.start >= span.end or span.end > src.len) return null;
-        const disp = std.fmt.allocPrint(self.gpa, "[{s}]", .{src[span.start..span.end]}) catch return null;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return null;
-        };
+        const disp_owned = std.fmt.allocPrint(self.gpa, "[{s}]", .{src[span.start..span.end]}) catch return null;
+        const disp = self.poolNameOwned(disp_owned) orelse return null;
         return disp;
     }
 
@@ -25692,19 +25680,13 @@ pub const Checker = struct {
         // When this file already imports the declaring module, tsc names the
         // entity through THAT alias (`Widgets.Widget1`), not `import(…)`.
         if (self.moduleAliasInSection(off, cur)) |alias| {
-            const qn = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ alias, name }) catch return .unnameable;
-            self.string_pool.append(self.gpa, qn) catch {
-                self.gpa.free(qn);
-                return .unnameable;
-            };
+            const qn_owned = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ alias, name }) catch return .unnameable;
+            const qn = self.poolNameOwned(qn_owned) orelse return .unnameable;
             return .{ .qualified = qn };
         }
         const spec = self.entityModuleSpec(decl, off, cur) orelse return .unnameable;
-        const disp = std.fmt.allocPrint(self.gpa, "import(\"{s}\").{s}", .{ spec, name }) catch return .unnameable;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return .unnameable;
-        };
+        const disp_owned = std.fmt.allocPrint(self.gpa, "import(\"{s}\").{s}", .{ spec, name }) catch return .unnameable;
+        const disp = self.poolNameOwned(disp_owned) orelse return .unnameable;
         return .{ .qualified = disp };
     }
 
@@ -25787,22 +25769,16 @@ pub const Checker = struct {
     fn entityDisplayFor(self: *Checker, mf: ModuleFile, tail: []const u8, cur: ModuleFile) EntityReach {
         if (mf.start == cur.start and mf.end == cur.end) return .local;
         if (self.moduleAliasInSection(mf.start, cur)) |alias| {
-            const qn = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ alias, tail }) catch return .unnameable;
-            self.string_pool.append(self.gpa, qn) catch {
-                self.gpa.free(qn);
-                return .unnameable;
-            };
+            const qn_owned = std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ alias, tail }) catch return .unnameable;
+            const qn = self.poolNameOwned(qn_owned) orelse return .unnameable;
             return .{ .qualified = qn };
         }
         if (std.mem.indexOfScalar(u8, mf.name, '/') != null) return .unnameable;
         var stem = mf.name;
         if (std.mem.lastIndexOfScalar(u8, stem, '.')) |d| stem = stem[0..d];
         if (std.mem.endsWith(u8, stem, ".d")) stem = stem[0 .. stem.len - 2];
-        const disp = std.fmt.allocPrint(self.gpa, "import(\"./{s}\").{s}", .{ stem, tail }) catch return .unnameable;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return .unnameable;
-        };
+        const disp_owned = std.fmt.allocPrint(self.gpa, "import(\"./{s}\").{s}", .{ stem, tail }) catch return .unnameable;
+        const disp = self.poolNameOwned(disp_owned) orelse return .unnameable;
         return .{ .qualified = disp };
     }
 
@@ -25857,11 +25833,8 @@ pub const Checker = struct {
             if (std.mem.lastIndexOfScalar(u8, stem, '.')) |d| stem = stem[0..d];
             if (std.mem.endsWith(u8, stem, ".d")) stem = stem[0 .. stem.len - 2];
             if (stem.len == 0) return null;
-            const spec = std.fmt.allocPrint(self.gpa, "./{s}", .{stem}) catch return null;
-            self.string_pool.append(self.gpa, spec) catch {
-                self.gpa.free(spec);
-                return null;
-            };
+            const spec_owned = std.fmt.allocPrint(self.gpa, "./{s}", .{stem}) catch return null;
+            const spec = self.poolNameOwned(spec_owned) orelse return null;
             return spec;
         }
         return null;
@@ -25939,11 +25912,11 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(use_site) == .identifier) {
                 const recv = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(use_site));
                 if (recv.len > 0) {
-                    if (std.fmt.allocPrint(self.gpa, "typeof {s}.{s}", .{ recv, member_name })) |disp| {
+                    if (std.fmt.allocPrint(self.gpa, "typeof {s}.{s}", .{ recv, member_name })) |disp_owned| {
                         // Pool BEFORE interning (see `inferIdentifier`).
-                        if (self.string_pool.append(self.gpa, disp)) |_| {
+                        if (self.poolNameOwned(disp_owned)) |disp| {
                             if (self.store.typeRef(disp, &.{})) |r| return r else |_| {}
-                        } else |_| self.gpa.free(disp);
+                        }
                     } else |_| {}
                 }
             }
@@ -26058,11 +26031,8 @@ pub const Checker = struct {
         // alias (`import Y = Ns;`) rather than its own name — same rule every
         // other site in this project applies.
         const prefix = alias_override orelse self.accessibleNameAt(ns_decl, ns_root, use_site) orelse return null;
-        const disp = std.fmt.allocPrint(self.gpa, "typeof {s}.{s}", .{ prefix, prop_name }) catch return null;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return null;
-        };
+        const disp_owned = std.fmt.allocPrint(self.gpa, "typeof {s}.{s}", .{ prefix, prop_name }) catch return null;
+        const disp = self.poolNameOwned(disp_owned) orelse return null;
         return self.tagDisplayName(base, disp);
     }
 
@@ -27081,16 +27051,13 @@ pub const Checker = struct {
 
     /// An opaque `typeof <name>` ref, pooled.
     fn typeofRef(self: *Checker, name: []const u8) ?TypeId {
-        const tn = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return null;
+        const tn_owned = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return null;
         // Pool BEFORE interning: `typeRef` retains the slice, so freeing it
         // afterwards (on an interning failure) would leave the stored type
         // pointing at freed memory once the pool's copy was gone too — the same
         // ordering already fixed at every other display-leaf builder in this
         // file (see `inferIdentifier`'s require-alias display, 8d981c2).
-        self.string_pool.append(self.gpa, tn) catch {
-            self.gpa.free(tn);
-            return null;
-        };
+        const tn = self.poolNameOwned(tn_owned) orelse return null;
         return self.store.typeRef(tn, &.{}) catch null;
     }
 
@@ -29001,12 +28968,9 @@ pub const Checker = struct {
                 buf.appendSlice(self.gpa, s) catch break :alias;
             }
             buf.append(self.gpa, '>') catch break :alias;
-            const display = self.gpa.dupe(u8, buf.items) catch break :alias;
+            const display_owned = self.gpa.dupe(u8, buf.items) catch break :alias;
             // Pool BEFORE handing the slice to a type (see `inferIdentifier`).
-            self.string_pool.append(self.gpa, display) catch {
-                self.gpa.free(display);
-                break :alias;
-            };
+            const display = self.poolNameOwned(display_owned) orelse break :alias;
             return self.tagAliasArgs(sub_body, display, new_args);
         }
         switch (t.kind) {
@@ -29319,14 +29283,11 @@ pub const Checker = struct {
         })) return null;
         const in_t = self.inScopeOfTypeParamNamedT(recv_node);
         const tp: []const u8 = if (in_t) "T_1" else "T";
-        const disp = std.fmt.allocPrint(self.gpa, "{{ (arrayLike: ArrayLike<number>): {0s}<ArrayBuffer>; " ++
+        const disp_owned = std.fmt.allocPrint(self.gpa, "{{ (arrayLike: ArrayLike<number>): {0s}<ArrayBuffer>; " ++
             "<{1s}>(arrayLike: ArrayLike<{1s}>, mapfn: (v: {1s}, k: number) => number, thisArg?: any): {0s}<ArrayBuffer>; " ++
             "(elements: Iterable<number>): {0s}<ArrayBuffer>; " ++
             "<{1s}>(elements: Iterable<{1s}>, mapfn?: (v: {1s}, k: number) => number, thisArg?: any): {0s}<ArrayBuffer>; }}", .{ elem_name, tp }) catch return null;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return null;
-        };
+        const disp = self.poolNameOwned(disp_owned) orelse return null;
         return self.store.typeRef(disp, &.{}) catch null;
     }
 
@@ -31008,11 +30969,8 @@ pub const Checker = struct {
     fn tagSExtendsPrefix(self: *Checker, fn_ty: TypeId, elem: TypeId) void {
         const elem_str = self.typeToString(elem) catch return;
         defer self.gpa.free(elem_str);
-        const prefix = std.fmt.allocPrint(self.gpa, "<S extends {s}>", .{elem_str}) catch return;
-        self.string_pool.append(self.gpa, prefix) catch {
-            self.gpa.free(prefix);
-            return;
-        };
+        const prefix_owned = std.fmt.allocPrint(self.gpa, "<S extends {s}>", .{elem_str}) catch return;
+        const prefix = self.poolNameOwned(prefix_owned) orelse return;
         self.tagLibFnPrefix(fn_ty, prefix);
     }
 
@@ -33955,5 +33913,46 @@ test "Checker: inferIdentifier pools its typeof-name once, not per call (#46)" {
     try std.testing.expectEqualStrings("typeof M", shown);
     const pooled = checker.string_pool.items.len;
     for (0..8) |_| try std.testing.expect(checker.inferIdentifier(m).eq(first));
+    try std.testing.expectEqual(pooled, checker.string_pool.items.len);
+}
+
+test "Checker: typeofRef / computedKeyName / typedArrayFromOverloads pool once, not per call (#77)" {
+    const allocator = std.testing.allocator;
+    const src = "var o = { [k + 1]: 0 };\n";
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &ast_result, .{
+        .build_parents = true,
+    });
+    defer sem.deinit(allocator);
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{});
+    defer checker.deinit();
+
+    // typeofRef
+    const t0 = checker.typeofRef("Foo").?;
+    var pooled = checker.string_pool.items.len;
+    for (0..8) |_| try std.testing.expect(checker.typeofRef("Foo").?.eq(t0));
+    try std.testing.expectEqual(pooled, checker.string_pool.items.len);
+
+    // computedKeyName: find the `k + 1` binary expression.
+    var key: ?NodeIndex = null;
+    var i: u32 = 0;
+    while (i < ast_result.nodes.len) : (i += 1) {
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
+        if (ast_result.nodeTag(ni) == .add) key = ni;
+    }
+    const k = key orelse return error.NoKey;
+    const name0 = checker.computedKeyName(k).?;
+    pooled = checker.string_pool.items.len;
+    for (0..8) |_| try std.testing.expect(checker.computedKeyName(k).?.ptr == name0.ptr);
+    try std.testing.expectEqual(pooled, checker.string_pool.items.len);
+
+    // typedArrayFromOverloads
+    const ta0 = checker.typedArrayFromOverloads("Int8ArrayConstructor", k).?;
+    pooled = checker.string_pool.items.len;
+    for (0..8) |_| try std.testing.expect(checker.typedArrayFromOverloads("Int8ArrayConstructor", k).?.eq(ta0));
     try std.testing.expectEqual(pooled, checker.string_pool.items.len);
 }
