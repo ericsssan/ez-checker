@@ -1344,10 +1344,13 @@ pub const Checker = struct {
     /// Prevents stack overflow on deeply nested generic conditional types.
     /// Pool of dynamically-allocated strings (e.g. qualified type names like
     /// "lavali.xanthognathus").  Freed all at once in deinit.  Append-only for
-    /// the Checker's lifetime and NOT deduplicated: one Checker per file is the
-    /// expected use; a long-lived Checker would grow this without bound.
+    /// the Checker's lifetime.  Entries added through `poolNameOwned` (type-ref
+    /// names, `typeof X` / `typeof import("…")` display names, decoded property
+    /// names, binding-pattern param names, `[Symbol.x]` keys) are deduplicated
+    /// via `pooled_names`, so re-inference does not grow the pool (#46, #75);
+    /// the remaining direct `append` sites are not deduplicated.
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
-    /// Dedup index over the display names `pooledTypeRefOwned` parked in
+    /// Dedup index over the names `poolNameOwned` parked in
     /// `string_pool` (keys borrowed from the pool), so re-inferring the same
     /// node does not pool another copy each call (#46).
     pooled_names: std.StringHashMapUnmanaged(void) = .empty,
@@ -2747,11 +2750,7 @@ pub const Checker = struct {
         defer buf.deinit(self.gpa);
         if (!self.decodeJsEscapes(inner, &buf)) return inner;
         const decoded = self.gpa.dupe(u8, buf.items) catch return inner;
-        self.string_pool.append(self.gpa, decoded) catch {
-            self.gpa.free(decoded);
-            return inner;
-        };
-        return decoded;
+        return self.poolNameOwned(decoded) orelse inner;
     }
 
     /// When a string literal is the NAME of a `declare module 'X' {}`, return a
@@ -2792,11 +2791,8 @@ pub const Checker = struct {
         const raw = self.ast_ref.tokenText(tok);
         if (raw.len < 2) return null;
         const inner = raw[1 .. raw.len - 1];
-        const disp = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{inner}) catch return null;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return null;
-        };
+        const disp_owned = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{inner}) catch return null;
+        const disp = self.poolNameOwned(disp_owned) orelse return null;
         const base = self.store.stringLiteral(inner) catch return null;
         return self.tagDisplayName(base, disp);
     }
@@ -3251,11 +3247,8 @@ pub const Checker = struct {
     /// `any`, displayed as `typeof import("<spec>")`.
     fn moduleObjectType(self: *Checker, spec: []const u8) ?TypeId {
         if (self.module_object_types.get(spec)) |t| return t;
-        const disp = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{spec}) catch return null;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return null;
-        };
+        const disp_owned = std.fmt.allocPrint(self.gpa, "typeof import(\"{s}\")", .{spec}) catch return null;
+        const disp = self.poolNameOwned(disp_owned) orelse return null;
         const t = self.tagDisplayName(tymod.ID_ANY, disp);
         // The key is the specifier inside the pooled display string, so it
         // outlives every caller's (often stack-buffer) `spec`.
@@ -12195,11 +12188,7 @@ pub const Checker = struct {
     /// Build the `typeof <name>` display string (owned by `string_pool`).
     fn typeofDisplayName(self: *Checker, name: []const u8) ?[]const u8 {
         const disp = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return null;
-        self.string_pool.append(self.gpa, disp) catch {
-            self.gpa.free(disp);
-            return null;
-        };
-        return disp;
+        return self.poolNameOwned(disp);
     }
 
     fn resolveTypeofType(self: *Checker, ty_node: NodeIndex) TypeId {
@@ -12318,12 +12307,9 @@ pub const Checker = struct {
         // token, but wants the MEMBER (`typeof M3.Color`, `string`, a signature),
         // which the qualified branch above resolves when it can.
         if (!qualified_query and self.localNamespaceHasValueSide(name)) {
-            const disp = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return tymod.ID_ANY;
-            // Pool BEFORE interning (see `inferIdentifier`).
-            self.string_pool.append(self.gpa, disp) catch {
-                self.gpa.free(disp);
-                return tymod.ID_ANY;
-            };
+            // Pooled (deduplicated) BEFORE interning (see `inferIdentifier`).
+            const disp_owned = std.fmt.allocPrint(self.gpa, "typeof {s}", .{name}) catch return tymod.ID_ANY;
+            const disp = self.poolNameOwned(disp_owned) orelse return tymod.ID_ANY;
             if (self.store.typeRef(disp, &.{})) |r| return r else |_| {}
         }
         if (self.global_value_types.get(name)) |t| return t;
@@ -13879,11 +13865,7 @@ pub const Checker = struct {
         defer out.deinit(self.gpa);
         if (!self.renderBindingPattern(n, &out, 0)) return &.{};
         const owned = self.gpa.dupe(u8, out.items) catch return &.{};
-        self.string_pool.append(self.gpa, owned) catch {
-            self.gpa.free(owned);
-            return &.{};
-        };
-        return owned;
+        return self.poolNameOwned(owned) orelse &.{};
     }
 
     /// Append tsc's canonical text for a binding pattern to `out`.  Strips
@@ -14726,11 +14708,7 @@ pub const Checker = struct {
                                 }
                                 // Other Symbol.xxx → display as [Symbol.xxx]
                                 const disp = std.fmt.allocPrint(self.gpa, "[Symbol.{s}]", .{prop}) catch break :blk prop;
-                                self.string_pool.append(self.gpa, disp) catch {
-                                    self.gpa.free(disp);
-                                    break :blk prop;
-                                };
-                                break :blk disp;
+                                break :blk self.poolNameOwned(disp) orelse prop;
                             }
                         }
                     }
@@ -33886,6 +33864,46 @@ test "Checker: init frees everything under every OOM point (#67)" {
 
 test "Checker: templateLiteralTypeDisplay frees or pools its name under every OOM point (#51)" {
     try expectDisplayOomClean("type T = `x${string}y`;", .ts_template_literal_type, "`x${string}y`");
+}
+
+test "Checker: typeof import(\"x\") display name is pooled once, not per call (#75)" {
+    // The name literal of `declare module "x"` displays as `typeof import("x")`.
+    // Re-inferring it must reuse the pooled name; the testing allocator's leak
+    // check covers the pool itself.
+    const allocator = std.testing.allocator;
+    const src =
+        \\declare module "x" { export var v: number; }
+    ;
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(allocator);
+
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{});
+    defer checker.deinit();
+
+    var lit: ?NodeIndex = null;
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
+        if (ast_result.nodeTag(ni) == .ts_module_decl) lit = ast_result.nodeData(ni).lhs;
+    }
+    const n = lit orelse return error.NoLiteral;
+
+    const first = checker.moduleNameLiteralType(n) orelse return error.NoType;
+    const shown = try checker.typeToString(first);
+    defer allocator.free(shown);
+    try std.testing.expectEqualStrings("typeof import(\"x\")", shown);
+    const pooled = checker.string_pool.items.len;
+    for (0..8) |_| try std.testing.expect(checker.moduleNameLiteralType(n).?.eq(first));
+    try std.testing.expectEqual(pooled, checker.string_pool.items.len);
 }
 
 test "Checker: inferIdentifier pools its typeof-name once, not per call (#46)" {
