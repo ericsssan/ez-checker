@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/) (0.x: minor versions may break).
 
+## [Unreleased]
+
+### Fixed
+
+- CLI text output escapes every Unicode format (Cf) character, U+206A–U+206F and the variation selectors supplement (U+E0100–U+E01EF), which were printed raw before. ([#70](https://github.com/ericsssan/ez-checker/issues/70))
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
