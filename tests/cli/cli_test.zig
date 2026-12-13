@@ -583,7 +583,7 @@ test "run: an import naming a directory falls through to its index file (#69)" {
 }
 
 test "output: other invisible format characters and tags are escaped in text (#69)" {
-    const cps = [_]u21{ 0x00ad, 0x034f, 0x115f, 0x1160, 0x180e, 0x2060, 0x2064, 0x3164, 0xfe00, 0xfe0f, 0xfff9, 0xfffb, 0xe0000, 0xe0041, 0xe007f };
+    const cps = [_]u21{ 0x00ad, 0x034f, 0x115f, 0x1160, 0x180e, 0x2060, 0x2064, 0x3164, 0xfe00, 0xfe0f, 0xfff9, 0xfffb, 0xe0000, 0xe0041, 0xe007f, 0x0600, 0x06dd, 0x070f, 0x0890, 0x08e2, 0x206a, 0x206f, 0x110bd, 0x13430, 0x1bca0, 0x1d173, 0x1d17a, 0xe0100, 0xe01ef };
     var src: std.ArrayList(u8) = .empty;
     defer src.deinit(testing.allocator);
     try src.appendSlice(testing.allocator, "const s = \"a");
@@ -600,8 +600,14 @@ test "output: other invisible format characters and tags are escaped in text (#6
         const esc = try std.fmt.bufPrint(&buf, "\\u{{{x:0>4}}}", .{cp});
         try testing.expect(std.mem.indexOf(u8, text.out, esc) != null);
     }
-    // A plain non-ASCII letter is left alone.
-    try testing.expect(!cli.escapedCodePointForTest(0x00e9));
+}
+
+test "output: a plain non-ASCII letter is not escaped in text" {
+    const files = [_]File{.{ .name = "/p/e.ts", .source = "const s = \"caf\u{00e9}\";\n" }};
+    var text = try render(&files, &.{0}, .baseline);
+    defer text.deinit();
+    try testing.expect(std.mem.indexOf(u8, text.out, "caf\u{00e9}") != null);
+    try testing.expect(std.mem.indexOf(u8, text.out, "\\u{00e9}") == null);
 }
 
 test "output: C1 controls and bidi overrides are escaped in text" {

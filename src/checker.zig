@@ -33770,12 +33770,21 @@ test "value-position class/namespace names do not leak their `typeof X` display 
 }
 
 /// True when `s` looks like freed (0x55-poisoned) memory. A name the source
-/// itself spells (a type parameter `U`, `UU`) is a real name, not poison.
+/// itself spells as a whole identifier (a type parameter `U`, `UU`) is a real
+/// name, not poison; an all-`U` run inside a longer word does not count.
 fn allBytes55(src: []const u8, s: []const u8) bool {
     if (s.len == 0) return false;
-    if (std.mem.indexOf(u8, src, s) != null) return false;
     for (s) |c| if (c != 0x55) return false;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, src, from, s)) |at| : (from = at + 1) {
+        const end = at + s.len;
+        if ((at == 0 or !isIdentByte(src[at - 1])) and (end == src.len or !isIdentByte(src[end]))) return false;
+    }
     return true;
+}
+
+fn isIdentByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
 }
 
 /// Drives namedTupleDisplay / templateLiteralTypeDisplay through every OOM
@@ -33837,6 +33846,7 @@ test "Checker: namedTupleDisplay frees or pools its name under every OOM point (
 test "Checker: allBytes55 does not mistake a source-spelled U name for poison (#67)" {
     try std.testing.expect(!allBytes55("type T<U> = U;", "U"));
     try std.testing.expect(allBytes55("type T = 1;", "UUU"));
+    try std.testing.expect(allBytes55("type UUUX = 1;", "UUU"));
 }
 
 test "Checker: namedTupleDisplay OOM check works with a type parameter named U (#67)" {
