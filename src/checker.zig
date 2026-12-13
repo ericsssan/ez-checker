@@ -1347,6 +1347,10 @@ pub const Checker = struct {
     /// the Checker's lifetime and NOT deduplicated: one Checker per file is the
     /// expected use; a long-lived Checker would grow this without bound.
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Dedup index over the display names `pooledTypeRefOwned` parked in
+    /// `string_pool` (keys borrowed from the pool), so re-inferring the same
+    /// node does not pool another copy each call (#46).
+    pooled_names: std.StringHashMapUnmanaged(void) = .empty,
 
     subst_depth: u8 = 0,
 
@@ -1518,16 +1522,35 @@ pub const Checker = struct {
     /// Takes ownership: the name is pooled before `typeRef` sees it, and freed
     /// (with null returned) if pooling fails.
     fn pooledTypeRefOwned(self: *Checker, owned: []u8) ?TypeId {
-        self.string_pool.append(self.gpa, owned) catch {
+        const name = self.poolNameOwned(owned) orelse return null;
+        return self.store.typeRef(name, &.{}) catch null;
+    }
+
+    /// Park `owned` (allocated with `gpa`) for the checker's lifetime and
+    /// return the pooled slice.  An equal name already pooled is reused and
+    /// `owned` freed, so repeated calls do not grow the pool (#46).  Frees
+    /// `owned` and returns null on OOM.
+    fn poolNameOwned(self: *Checker, owned: []u8) ?[]const u8 {
+        const gop = self.pooled_names.getOrPut(self.gpa, owned) catch {
             self.gpa.free(owned);
             return null;
         };
-        return self.store.typeRef(owned, &.{}) catch null;
+        if (gop.found_existing) {
+            self.gpa.free(owned);
+            return gop.key_ptr.*;
+        }
+        self.string_pool.append(self.gpa, owned) catch {
+            self.pooled_names.removeByPtr(gop.key_ptr);
+            self.gpa.free(owned);
+            return null;
+        };
+        return owned;
     }
 
     pub fn deinit(self: *Checker) void {
         for (self.string_pool.items) |s| self.gpa.free(s);
         self.string_pool.deinit(self.gpa);
+        self.pooled_names.deinit(self.gpa);
         self.store.deinit();
         self.spine_provisional.deinit(self.gpa);
         self.trip_provisional.deinit(self.gpa);
@@ -4878,14 +4901,9 @@ pub const Checker = struct {
             self.requireAliasIsResolvableAt(name, node))
         {
             const disp_nm = self.requireAliasDisplayNameAt(name, node) orelse name;
-            const typeof_name = std.fmt.allocPrint(self.gpa, "typeof {s}", .{disp_nm}) catch return tymod.ID_ANY;
-            // Pool BEFORE interning: `typeRef` retains the slice, so freeing it
-            // afterwards would leave the stored type pointing at freed memory.
-            self.string_pool.append(self.gpa, typeof_name) catch {
-                self.gpa.free(typeof_name);
-                return tymod.ID_ANY;
-            };
-            if (self.store.typeRef(typeof_name, &.{})) |r| return r else |_| {}
+            // Pooled (deduplicated) BEFORE interning: `typeRef` retains the
+            // slice, so it must outlive the store (#46).
+            if (self.pooledTypeRef("typeof {s}", .{disp_nm})) |r| return r;
         }
         // CommonJS `module` — tsc shows the module record whose single member is
         // the export object: `{ exports: typeof module.exports; }`.  Gated on the
@@ -5176,12 +5194,7 @@ pub const Checker = struct {
         if (self.isNamespaceHeaderName(node)) {
             const nm = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node));
             if (nm.len > 0) {
-                if (std.fmt.allocPrint(self.gpa, "typeof {s}", .{nm})) |disp| {
-                    // Pool BEFORE interning (see `inferIdentifier`).
-                    if (self.string_pool.append(self.gpa, disp)) |_| {
-                        if (self.store.typeRef(disp, &.{})) |r| return r else |_| {}
-                    } else |_| self.gpa.free(disp);
-                } else |_| {}
+                if (self.pooledTypeRef("typeof {s}", .{nm})) |r| return r;
             }
         }
         const base = self.inferPropertyIdentInner(node);
@@ -33873,4 +33886,55 @@ test "Checker: init frees everything under every OOM point (#67)" {
 
 test "Checker: templateLiteralTypeDisplay frees or pools its name under every OOM point (#51)" {
     try expectDisplayOomClean("type T = `x${string}y`;", .ts_template_literal_type, "`x${string}y`");
+}
+
+test "Checker: inferIdentifier pools its typeof-name once, not per call (#46)" {
+    // `import M = require("m")` in value position displays as `typeof M`.
+    // Re-inferring the reference must reuse the pooled name; the testing
+    // allocator's leak check covers the pool itself.
+    const allocator = std.testing.allocator;
+    const src =
+        \\export var x = 1;
+        \\import M = require("./m");
+        \\var probe = M;
+    ;
+    const mod_end: u32 = @intCast(std.mem.indexOfScalar(u8, src, '\n').? + 1);
+    const files = [_]ModuleFile{
+        .{ .name = "m.ts", .start = 0, .end = mod_end },
+        .{ .name = "main.ts", .start = mod_end, .end = @intCast(src.len) },
+    };
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(allocator, &ast_result, .{
+        .is_module = true,
+        .build_parents = true,
+    });
+    defer sem.deinit(allocator);
+
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{ .module_files = &files });
+    defer checker.deinit();
+    checker.file_path = "main.ts";
+
+    var ref: ?NodeIndex = null;
+    const total: u32 = @intCast(ast_result.nodes.len);
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        const ni: NodeIndex = @fromBackingInt(@intCast(i));
+        if (ast_result.nodeTag(ni) != .declarator) continue;
+        const dd = ast_result.nodeData(ni);
+        if (!std.mem.eql(u8, ast_result.tokenText(ast_result.nodeMainToken(dd.lhs)), "probe")) continue;
+        ref = dd.rhs;
+    }
+    const m = ref orelse return error.NoRef;
+
+    const first = checker.inferIdentifier(m);
+    const shown = try checker.typeToString(first);
+    defer allocator.free(shown);
+    try std.testing.expectEqualStrings("typeof M", shown);
+    const pooled = checker.string_pool.items.len;
+    for (0..8) |_| try std.testing.expect(checker.inferIdentifier(m).eq(first));
+    try std.testing.expectEqual(pooled, checker.string_pool.items.len);
 }
