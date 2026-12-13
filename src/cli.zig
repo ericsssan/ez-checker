@@ -951,22 +951,28 @@ fn writeEntryText(w: *Writer, e: Entry) !void {
 }
 
 /// Plain-text output of source-derived text: C0 controls (other than tab),
-/// DEL, C1 controls, bidi overrides/isolates/marks (U+202A-U+202E,
-/// U+2066-U+2069, U+200E/U+200F, U+061C), zero-width characters
-/// (U+200B-U+200D, U+FEFF) and line/paragraph separators (U+2028/U+2029)
-/// plus other invisible format characters (soft hyphen, fillers, variation
-/// selectors, U+2060-U+2064, U+FFF9-U+FFFB, tags U+E0000-U+E007F)
-/// are escaped as `\xNN` / `\u{NNNN}`, so a file can't send
-/// escape sequences to a terminal or reorder what it shows.
+/// DEL, invalid UTF-8 bytes and code points that could steer the terminal
+/// are escaped as `\xNN` / `\u{NNNN}`:
+/// C1 controls (U+0080-U+009F), every General_Category=Cf format character
+/// (Unicode 16: bidi marks/embeddings/isolates, zero-width characters, soft
+/// hyphen, U+FEFF, the tag block, ...), the deprecated format characters
+/// U+206A-U+206F, line/paragraph separators (U+2028/U+2029) and other
+/// invisible characters (fillers, variation selectors including the
+/// supplement U+E0100-U+E01EF), so a file can't send escape sequences to a
+/// terminal or reorder what it shows.
 fn escapedCodePoint(v: u21) bool {
-    return (v >= 0x80 and v <= 0x9f) or v == 0x061c or (v >= 0x200b and v <= 0x200f) or
-        v == 0x2028 or v == 0x2029 or (v >= 0x202a and v <= 0x202e) or
-        (v >= 0x2066 and v <= 0x2069) or v == 0xfeff or
-        // Other format (Cf) / invisible fillers, variation selectors, the
-        // interlinear annotation marks and the tag block.
-        v == 0x00ad or v == 0x034f or v == 0x115f or v == 0x1160 or v == 0x180e or
-        (v >= 0x2060 and v <= 0x2064) or v == 0x3164 or (v >= 0xfe00 and v <= 0xfe0f) or
-        (v >= 0xfff9 and v <= 0xfffb) or (v >= 0xe0000 and v <= 0xe007f);
+    return (v >= 0x80 and v <= 0x9f) or v == 0x2028 or v == 0x2029 or
+        // General_Category=Cf (Unicode 16) plus U+206A-U+206F.
+        v == 0x00ad or (v >= 0x0600 and v <= 0x0605) or v == 0x061c or v == 0x06dd or
+        v == 0x070f or v == 0x0890 or v == 0x0891 or v == 0x08e2 or v == 0x180e or
+        (v >= 0x200b and v <= 0x200f) or (v >= 0x202a and v <= 0x202e) or
+        (v >= 0x2060 and v <= 0x2064) or (v >= 0x2066 and v <= 0x206f) or v == 0xfeff or
+        (v >= 0xfff9 and v <= 0xfffb) or v == 0x110bd or v == 0x110cd or
+        (v >= 0x13430 and v <= 0x1343f) or (v >= 0x1bca0 and v <= 0x1bca3) or
+        (v >= 0x1d173 and v <= 0x1d17a) or (v >= 0xe0000 and v <= 0xe007f) or
+        // Invisible fillers and variation selectors (not Cf).
+        v == 0x034f or v == 0x115f or v == 0x1160 or v == 0x3164 or
+        (v >= 0xfe00 and v <= 0xfe0f) or (v >= 0xe0100 and v <= 0xe01ef);
 }
 
 fn writeText(w: *Writer, s: []const u8) !void {
@@ -1321,4 +1327,3 @@ pub fn main(init: std.process.Init) !void {
     err_w.interface.flush() catch {};
     if (code != .ok) std.process.exit(@backingInt(code));
 }
-pub const escapedCodePointForTest = escapedCodePoint;
