@@ -150,6 +150,9 @@ pub const Program = struct {
     /// Problems found while resolving imports (letter-case mismatches), one
     /// message each; `run` prints them and exits 1.
     diags: std.ArrayList([]const u8) = .empty,
+    /// Test seam: called with the checked real path after the root check
+    /// and before the open, so a test can swap the path in between.
+    after_root_check: ?*const fn (real: []const u8) void = null,
 
     pub fn init(arena: Allocator, io: ?std.Io, opts: Options) Program {
         return .{ .arena = arena, .io = io, .opts = opts };
@@ -250,7 +253,11 @@ pub const Program = struct {
             if (!self.underRoot(name)) return null;
             self.checkCase(io, spec, path, name);
             if (self.fileByName(name)) |f| return f;
-            const src = self.readSource(io, name) catch |e| {
+            if (self.after_root_check) |hook| hook(name);
+            // Open by the checked real path without following any symlink,
+            // so a component swapped for a symlink after the check fails the
+            // open instead of escaping the root.
+            const src = self.readSourceNoFollow(io, name) catch |e| {
                 // Report a file we found but refuse to read, rather than
                 // letting the import silently become `any`.
                 const why: []const u8 = switch (e) {
@@ -277,9 +284,20 @@ pub const Program = struct {
     /// handle itself is checked to be a regular file before it is read, so
     /// swapping a FIFO or device in after a stat can't block the read.
     pub fn readSource(self: *Program, io: std.Io, path: []const u8) ReadError![]const u8 {
+        return self.readOpened(io, try openRegular(io, path));
+    }
+
+    /// `readSource` for an absolute real path (no symlinks in it): each
+    /// component is opened relative to its parent's handle with O_NOFOLLOW,
+    /// so the file read is the one at that path even if a directory on it
+    /// is swapped for a symlink after the path was checked.
+    fn readSourceNoFollow(self: *Program, io: std.Io, real: []const u8) ReadError![]const u8 {
+        return self.readOpened(io, try openRegularNoFollow(io, real));
+    }
+
+    fn readOpened(self: *Program, io: std.Io, file: std.Io.File) ReadError![]const u8 {
         const left = self.opts.max_total_size -| self.bytes_read;
         const limit = @min(self.opts.max_file_size, left);
-        const file = try openRegular(io, path);
         defer file.close(io);
         var reader = file.reader(io, &.{});
         const src = reader.interface.allocRemaining(self.arena, .limited(limit)) catch |e| switch (e) {
@@ -422,6 +440,51 @@ fn openRegular(io: std.Io, path: []const u8) Program.ReadError!std.Io.File {
     const st = try file.stat(io);
     if (st.kind != .file) return error.NotRegularFile;
     return file;
+}
+
+/// `openRegular` for an absolute path, walked from `/` one component at a
+/// time with O_NOFOLLOW so no symlink anywhere on it is followed.  Windows
+/// and WASI fall back to `openRegular`.
+fn openRegularNoFollow(io: std.Io, real: []const u8) Program.ReadError!std.Io.File {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return openRegular(io, real);
+    if (!std.fs.path.isAbsolute(real)) return error.NotRegularFile;
+    const posix = std.posix;
+    var dir = try posix.openat(posix.AT.FDCWD, "/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    defer _ = posix.system.close(dir);
+    var it = std.mem.tokenizeScalar(u8, real, '/');
+    var name = it.next() orelse return error.NotRegularFile;
+    while (it.next()) |next| : (name = next) {
+        const sub = try posix.openat(dir, name, searchDirFlags(), 0);
+        _ = posix.system.close(dir);
+        dir = sub;
+    }
+    const file: std.Io.File = .{
+        .handle = posix.openat(dir, name, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |e| return switch (e) {
+            error.WouldBlock => error.NotRegularFile,
+            else => |x| x,
+        },
+        .flags = .{ .nonblocking = false },
+    };
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.NotRegularFile;
+    return file;
+}
+
+/// Flags to open a directory only to look names up in it: O_PATH on Linux,
+/// O_SEARCH on macOS/BSD, so a search-only (`--x`) directory still opens.
+/// No symlink is followed.
+fn searchDirFlags() std.posix.O {
+    var o: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    switch (builtin.os.tag) {
+        .linux => o.PATH = true,
+        // O_EXEC (0x40000000), which with O_DIRECTORY is O_SEARCH; Zig's
+        // darwin O has no field for it.
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => o = @bitCast(@as(u32, @bitCast(o)) | 0x40000000),
+        .freebsd => o.EXEC = true,
+        else => {},
+    }
+    return o;
 }
 
 /// Defaults for `--max-file-size` and `--max-total-size`.  Peak memory is
