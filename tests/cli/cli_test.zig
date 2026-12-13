@@ -377,10 +377,9 @@ test "types: imports resolve through a search-only (0311) directory" {
     try tmp.dir.createDirPath(io, "proj/mid");
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/mid/a.ts", .data = "export const a = 1;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/main.ts", .data = "import { a } from \"./mid/a\";\n" });
-    var mid = try tmp.dir.openDir(io, "proj/mid", .{});
-    defer mid.close(io);
-    try mid.setPermissions(io, .fromMode(0o311));
-    defer mid.setPermissions(io, .fromMode(0o755)) catch {};
+    // By path: a Dir handle may be O_PATH on Linux, which fchmod rejects.
+    try tmp.dir.setFilePermissions(io, "proj/mid", .fromMode(0o311), .{});
+    defer tmp.dir.setFilePermissions(io, "proj/mid", .fromMode(0o755), .{}) catch {};
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
