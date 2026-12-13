@@ -10,6 +10,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - The import disk fallback opens a file by its checked real path with O_NOFOLLOW on every component, so a directory swapped for a symlink after the root check can no longer make it read a file outside the root. ([#70](https://github.com/ericsssan/ez-checker/issues/70))
 - Display names built for `typeof X` types are pooled once per distinct name, so re-checking the same code in a long-running host no longer grows memory on every call. ([#46](https://github.com/ericsssan/ez-checker/issues/46))
 - The per-call display and property names listed in #75 (`typeof import("x")`, `typeof <namespace>`, escaped property names, destructured parameter names, `[Symbol.x]` keys) are pooled once per distinct name too, so re-checking grows the string pool less. ([#75](https://github.com/ericsssan/ez-checker/issues/75))
+- The remaining per-call names from #77 (`typeof` refs, `[expr]` keys, cross-module and namespace `typeof A.B` names, alias-qualified and `import("…").X` names, module specs, generic alias displays, typed-array `from` overloads, `<S extends …>` prefixes) are pooled once per distinct name as well. ([#77](https://github.com/ericsssan/ez-checker/issues/77))
 
 ## [0.2.0] - 2026-12-13
 
