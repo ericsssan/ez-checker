@@ -1344,12 +1344,9 @@ pub const Checker = struct {
     /// Prevents stack overflow on deeply nested generic conditional types.
     /// Pool of dynamically-allocated strings (e.g. qualified type names like
     /// "lavali.xanthognathus").  Freed all at once in deinit.  Append-only for
-    /// the Checker's lifetime.  Entries added through `poolNameOwned` (type-ref
-    /// names, `typeof X` / `typeof import("…")` display names, decoded property
-    /// names, binding-pattern param names, `[Symbol.x]` keys) are deduplicated
-    /// via `pooled_names`, so re-inference does not grow the pool (#46, #75);
-    /// the remaining direct `append` sites are not, so a long-lived Checker
-    /// still grows through them (one Checker per file is the expected use).
+    /// the Checker's lifetime.  Every entry goes through `poolNameOwned` and is
+    /// deduplicated via `pooled_names`, so re-inference does not grow the pool
+    /// (#46, #75, #77).
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
     /// Dedup index over the names `poolNameOwned` parked in
     /// `string_pool` (keys borrowed from the pool), so re-inferring the same
