@@ -9,7 +9,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - CLI text output escapes every Unicode format (Cf) character, U+206A–U+206F and the variation selectors supplement (U+E0100–U+E01EF), which were printed raw before. ([#70](https://github.com/ericsssan/ez-checker/issues/70))
 - The import disk fallback opens a file by its checked real path with O_NOFOLLOW on every component, so a directory swapped for a symlink after the root check can no longer make it read a file outside the root. ([#70](https://github.com/ericsssan/ez-checker/issues/70))
 - Display names built for `typeof X` types are pooled once per distinct name, so re-checking the same code in a long-running host no longer grows memory on every call. ([#46](https://github.com/ericsssan/ez-checker/issues/46))
-- The remaining per-call display and property names (`typeof import("x")`, `typeof <namespace>`, escaped property names, destructured parameter names, `[Symbol.x]` keys) are pooled once per distinct name too, so re-checking no longer grows the string pool. ([#75](https://github.com/ericsssan/ez-checker/issues/75))
+- The per-call display and property names listed in #75 (`typeof import("x")`, `typeof <namespace>`, escaped property names, destructured parameter names, `[Symbol.x]` keys) are pooled once per distinct name too, so re-checking grows the string pool less. ([#75](https://github.com/ericsssan/ez-checker/issues/75))
 
 ## [0.2.0] - 2026-12-13
 
