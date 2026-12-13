@@ -321,6 +321,38 @@ test "types: the disk fallback only reads files under a root" {
     try testing.expectEqual(@as(usize, 2), program.files.items.len); // main.ts, near.ts
 }
 
+test "types: a directory swapped for a symlink after the root check is not followed" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/sub/a.ts", .data = "export const a = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/a.ts", .data = "export const s = \"secret\";\n" });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, io, .{});
+    // The real path resolveSpec checks against the root...
+    const real = try tmp.dir.realPathFileAlloc(io, "proj/sub/a.ts", a);
+    try testing.expectEqualStrings("export const a = 1;\n", try program.readSourceNoFollow(io, real));
+    // ...then `sub` is swapped for a symlink out of the root before the open.
+    try tmp.dir.rename("proj/sub", tmp.dir, "proj/old", io);
+    try tmp.dir.symLink(io, "../outside", "proj/sub", .{});
+    if (program.readSourceNoFollow(io, real)) |src| {
+        std.debug.print("read through swapped symlink: {s}\n", .{src});
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    // A symlink as the final component is refused too.
+    try tmp.dir.deleteFile(io, "proj/sub");
+    try tmp.dir.rename("proj/old", tmp.dir, "proj/sub", io);
+    try tmp.dir.deleteFile(io, "proj/sub/a.ts");
+    try tmp.dir.symLink(io, "../../outside/a.ts", "proj/sub/a.ts", .{});
+    try testing.expect(std.meta.isError(program.readSourceNoFollow(io, real)));
+}
+
 test "output: control bytes are escaped in text, invalid UTF-8 replaced in JSON" {
     const files = [_]File{.{ .name = "/p/c.ts", .source = "const s = \"\x1b[31m\xff\";\n" }};
     var text = try render(&files, &.{0}, .baseline);
