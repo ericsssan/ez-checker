@@ -1348,7 +1348,8 @@ pub const Checker = struct {
     /// names, `typeof X` / `typeof import("…")` display names, decoded property
     /// names, binding-pattern param names, `[Symbol.x]` keys) are deduplicated
     /// via `pooled_names`, so re-inference does not grow the pool (#46, #75);
-    /// the remaining direct `append` sites are not deduplicated.
+    /// the remaining direct `append` sites are not, so a long-lived Checker
+    /// still grows through them (one Checker per file is the expected use).
     string_pool: std.ArrayListUnmanaged([]u8) = .empty,
     /// Dedup index over the names `poolNameOwned` parked in
     /// `string_pool` (keys borrowed from the pool), so re-inferring the same
