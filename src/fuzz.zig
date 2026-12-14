@@ -135,13 +135,8 @@ pub fn checkBytes(gpa: std.mem.Allocator, src: []const u8) !void {
 // ── Entry point 1: smoke test ──────────────────────────────────────────
 test "fuzz smoke: seeds do not crash the type-check pipeline" {
     const gpa = std.testing.allocator;
-    // Still on an arena: es_parser 0.2.14 leaks diagnostics emitted during
-    // speculative TS parses (`parseTsTypeAssertion`), which some seeds hit.
-    // Checker leaks are caught by the #26 test below, on testing.allocator.
     for (seeds) |seed| {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        checkBytes(arena.allocator(), seed) catch |err| switch (err) {
+        checkBytes(gpa, seed) catch |err| switch (err) {
             error.OutOfMemory => {},
             else => return err,
         };
