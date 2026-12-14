@@ -135,6 +135,9 @@ pub fn checkBytes(gpa: std.mem.Allocator, src: []const u8) !void {
 // ── Entry point 1: smoke test ──────────────────────────────────────────
 test "fuzz smoke: seeds do not crash the type-check pipeline" {
     const gpa = std.testing.allocator;
+    // Still on an arena: es_parser 0.2.14 leaks diagnostics emitted during
+    // speculative TS parses (`parseTsTypeAssertion`), which some seeds hit.
+    // Checker leaks are caught by the #26 test below, on testing.allocator.
     for (seeds) |seed| {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -143,6 +146,19 @@ test "fuzz smoke: seeds do not crash the type-check pipeline" {
             else => return err,
         };
     }
+}
+
+test "checker frees every computed type name (#26)" {
+    // Each source hit a gpa-allocated name the store borrowed and never freed.
+    const cases = [_][]const u8{
+        "class A { x = 1 } const a = new A(); a.x;",
+        "const b = -0x1_0n; const c = 1_000n; const d = 0b101n;",
+        "const t = `a${1 + 1}b${2}`; const u = `x${t}`;",
+        "const e = '\\u{1F600}';",
+        "type P = Partial<{ a: number }>; declare const p: P; p;",
+        "function f<T>(x: T): T; function f<T, U>(x: T, y: U): U; function f(x: any, y?: any) { return x; } f(1);",
+    };
+    for (cases) |src| try checkBytes(std.testing.allocator, src);
 }
 
 // ── Entry point 2: stdin reader (AFL++ / honggfuzz / manual) ───────────

@@ -11,6 +11,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Display names built for `typeof X` types are pooled once per distinct name, so re-checking the same code in a long-running host no longer grows memory on every call. ([#46](https://github.com/ericsssan/ez-checker/issues/46))
 - The per-call display and property names listed in #75 (`typeof import("x")`, `typeof <namespace>`, escaped property names, destructured parameter names, `[Symbol.x]` keys) are pooled once per distinct name too, so re-checking grows the string pool less. ([#75](https://github.com/ericsssan/ez-checker/issues/75))
 - The remaining per-call names from #77 (`typeof` refs, `[expr]` keys, cross-module and namespace `typeof A.B` names, alias-qualified and `import("…").X` names, module specs, generic alias displays, typed-array `from` overloads, `<S extends …>` prefixes) are pooled once per distinct name as well. ([#77](https://github.com/ericsssan/ez-checker/issues/77))
+- The checker no longer leaks the heap names it hands the type store: decoded string literals, folded template literals, negative and non-decimal bigint literals, utility-alias displays (`Partial<…>`) and overload type-parameter names are now pooled and freed with the checker. A new test checks these cases on `std.testing.allocator`. ([#26](https://github.com/ericsssan/ez-checker/issues/26))
 
 ## [0.2.0] - 2026-12-13
 

@@ -1637,8 +1637,7 @@ pub const Checker = struct {
             self.sig_type_params.deinit(self.gpa);
         }
         {
-            var it = self.sig_tp_info.valueIterator();
-            while (it.next()) |v| for (v.names[0..v.count]) |n| self.gpa.free(n);
+            // Names are pooled in `string_pool` (#26), freed there.
             self.sig_tp_info.deinit(self.gpa);
         }
         self.overload_fn_types.deinit(self.gpa);
@@ -2412,7 +2411,8 @@ pub const Checker = struct {
                 if (lit.kind == .bigint_literal) {
                     if (self.ast_ref.nodeTag(node) == .unary_plus) break :blk tymod.ID_NUMBER;
                     const pos = lit.literal_value.bigint;
-                    const neg = std.fmt.allocPrint(self.gpa, "-{s}", .{pos}) catch break :blk tymod.ID_BIGINT;
+                    const neg_owned = std.fmt.allocPrint(self.gpa, "-{s}", .{pos}) catch break :blk tymod.ID_BIGINT;
+                    const neg = self.poolNameOwned(neg_owned) orelse break :blk tymod.ID_BIGINT;
                     break :blk self.store.bigintLiteral(neg) catch tymod.ID_BIGINT;
                 }
                 if (lit.kind == .bigint) {
@@ -2809,7 +2809,8 @@ pub const Checker = struct {
         if (!self.decodeJsEscapes(inner, &buf)) {
             return self.store.stringLiteral(inner) catch tymod.ID_STRING;
         }
-        const decoded = self.gpa.dupe(u8, buf.items) catch return self.store.stringLiteral(inner) catch tymod.ID_STRING;
+        const decoded_owned = self.gpa.dupe(u8, buf.items) catch return self.store.stringLiteral(inner) catch tymod.ID_STRING;
+        const decoded = self.poolNameOwned(decoded_owned) orelse return self.store.stringLiteral(inner) catch tymod.ID_STRING;
         return self.store.stringLiteral(decoded) catch tymod.ID_STRING;
     }
 
@@ -2916,7 +2917,10 @@ pub const Checker = struct {
         const norm = normaliseBigintDigits(digits, self.gpa) catch {
             return self.store.bigintLiteral(digits) catch tymod.ID_BIGINT;
         };
-        return self.store.bigintLiteral(norm) catch tymod.ID_BIGINT;
+        // `norm` is either `digits` (borrowed from the source) or a fresh
+        // gpa allocation, which must be pooled so it is freed (#26).
+        const name = if (norm.ptr == digits.ptr) norm else self.poolNameOwned(@constCast(norm)) orelse return tymod.ID_BIGINT;
+        return self.store.bigintLiteral(name) catch tymod.ID_BIGINT;
     }
 
     // Convert a BigInt literal's digit string (no trailing 'n') to canonical decimal.
@@ -2932,7 +2936,9 @@ pub const Checker = struct {
                 buf[n] = c;
                 n += 1;
             };
-            stripped = buf[0..n];
+            // Exact-length copy so the result can later be freed as-is.
+            defer gpa.free(buf);
+            stripped = try gpa.dupe(u8, buf[0..n]);
         }
         // Detect base prefix.
         const base: u8, const body: []const u8 = blk: {
@@ -2949,6 +2955,7 @@ pub const Checker = struct {
         if (base == 10) return stripped; // decimal (stripped of '_')
         // Parse as u128 and format as decimal.  Values > 128 bits fall back.
         const v = std.fmt.parseInt(u128, body, base) catch return stripped;
+        defer if (has_sep) gpa.free(stripped);
         return std.fmt.allocPrint(gpa, "{}", .{v});
     }
 
@@ -3170,8 +3177,10 @@ pub const Checker = struct {
 
             // Evaluate constant numeric expressions (tsc folds `${10 + 10}` → "20").
             const maybe_num = self.evalLiteralNumericExpr(part);
+            var expr_owned = false;
             const expr_str: []const u8 = if (maybe_num) |num| blk: {
                 const formatted = std.fmt.allocPrint(self.gpa, "{}", .{num}) catch return tymod.ID_STRING;
+                expr_owned = true;
                 break :blk formatted;
             } else blk: {
                 const expr_ty = self.typeOf(part);
@@ -3186,6 +3195,7 @@ pub const Checker = struct {
                             .number => |n| n,
                             else => return tymod.ID_STRING,
                         };
+                        expr_owned = true;
                         break :inner std.fmt.allocPrint(self.gpa, "{}", .{num}) catch return tymod.ID_STRING;
                     },
                     // tsc does not fold boolean literals unless under `as const`.
@@ -3200,12 +3210,14 @@ pub const Checker = struct {
                 };
             };
 
+            defer if (expr_owned) self.gpa.free(expr_str);
             result.appendSlice(self.gpa, expr_str) catch return tymod.ID_STRING;
         }
 
         // Finalize as string literal
         const owned = self.gpa.dupe(u8, result.items) catch return tymod.ID_STRING;
-        return self.store.stringLiteral(owned) catch tymod.ID_STRING;
+        const pooled = self.poolNameOwned(owned) orelse return tymod.ID_STRING;
+        return self.store.stringLiteral(pooled) catch tymod.ID_STRING;
     }
 
     fn regexpRefType(self: *Checker) TypeId {
@@ -12614,15 +12626,13 @@ pub const Checker = struct {
                 // belongs to once a pool slot gets reused by a later,
                 // unrelated build — a borrowed slice there is a genuine
                 // dangling-memory hazard, not just a stale-but-valid string.
-                info.names[info.count] = self.gpa.dupe(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp))) catch return;
+                const owned = self.gpa.dupe(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp))) catch return;
+                info.names[info.count] = self.poolNameOwned(owned) orelse return;
                 info.count += 1;
             }
         }
         if (info.count == 0) return;
-        info.owner = self.consistentTypeParamOwner(sig, info.namesSlice()) orelse {
-            for (info.names[0..info.count]) |n| self.gpa.free(n);
-            return;
-        };
+        info.owner = self.consistentTypeParamOwner(sig, info.namesSlice()) orelse return;
         // Deliberately NOT freeing whatever this overwrites: `render_tp_anchor`
         // (see `pushTpAnchor`) can hold a COPY of the value currently at
         // `sig_pool_idx` for the ENTIRE duration of a multi-signature print —
@@ -12634,9 +12644,7 @@ pub const Checker = struct {
         // reads — a real regression this caused once already (verified via
         // functionOverloadsRecursiveGenericReturnType.ts). Stale entries are
         // reclaimed once, in `deinit`, not on every overwrite.
-        self.sig_tp_info.put(self.gpa, sig_pool_idx, info) catch {
-            for (info.names[0..info.count]) |n| self.gpa.free(n);
-        };
+        self.sig_tp_info.put(self.gpa, sig_pool_idx, info) catch {};
     }
 
     /// Deep-copy `info`'s owned name strings into a fresh allocation — needed
@@ -12646,15 +12654,10 @@ pub const Checker = struct {
     /// must be independently freeable, or freeing one entry in `deinit`
     /// would double-free the other's.
     fn dupeSigTpInfo(self: *Checker, info: SigTpInfo) ?SigTpInfo {
-        var out = info;
-        var i: u8 = 0;
-        while (i < out.count) : (i += 1) {
-            out.names[i] = self.gpa.dupe(u8, info.names[i]) catch {
-                for (out.names[0..i]) |n| self.gpa.free(n);
-                return null;
-            };
-        }
-        return out;
+        // Names live in `string_pool` for the checker's lifetime (#26), so
+        // copies may alias them freely.
+        _ = self;
+        return info;
     }
 
     /// The single, mutually-consistent `tp_owner` for every live `.type_param`
@@ -17508,7 +17511,8 @@ pub const Checker = struct {
             buf.appendSlice(self.gpa, s) catch return id;
         }
         buf.append(self.gpa, '>') catch return id;
-        const display = self.gpa.dupe(u8, buf.items) catch return id;
+        const display_owned = self.gpa.dupe(u8, buf.items) catch return id;
+        const display = self.poolNameOwned(display_owned) orelse return id;
         return self.tagAliasArgs(id, display, args);
     }
 
@@ -20706,9 +20710,7 @@ pub const Checker = struct {
             const dup = self.dupeSigTpInfo(info) orelse continue;
             // Not freeing whatever this overwrites — see
             // `registerSigTypeParamOwner`'s doc comment on why.
-            self.sig_tp_info.put(self.gpa, dst, dup) catch {
-                for (dup.names[0..dup.count]) |on| self.gpa.free(on);
-            };
+            self.sig_tp_info.put(self.gpa, dst, dup) catch {};
         }
         return result;
     }
@@ -29096,9 +29098,7 @@ pub const Checker = struct {
                         // Not freeing whatever this overwrites — see
                         // `registerSigTypeParamOwner`'s doc comment on why.
                         if (self.dupeSigTpInfo(info)) |dup| {
-                            self.sig_tp_info.put(self.gpa, dst, dup) catch {
-                                for (dup.names[0..dup.count]) |on| self.gpa.free(on);
-                            };
+                            self.sig_tp_info.put(self.gpa, dst, dup) catch {};
                         }
                     }
                 }
