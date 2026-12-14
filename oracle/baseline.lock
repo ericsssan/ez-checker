@@ -27,7 +27,7 @@ reference_commit 1e4744d68260a7cb91b62b12edc3f6a2187faaf1
 reference_cases_commit 4d4f005c8541e0255a9d8791205fdce326e462bc
 reference_sha256 ede973d5e3e44d9e5a8851c4c54834257d25aa7240fe6603ec5b350471ab9de7
 sections_eval_min 16070
-match_min 508067
-wrong_max 31218
-prim_match_min 306414
+match_min 508086
+wrong_max 31200
+prim_match_min 306416
 prim_wrong_max 6673

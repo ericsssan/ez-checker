@@ -33202,14 +33202,36 @@ test "deep chains: member, element, call and method access" {
     try expectDeepChainTypesLikeShort("class C { a: any; m() { return this", ".a", "", "", "; } } var x = new C().m(); x;");
 }
 
+/// The chain `head (link × n) mid (closer × n) tail` nests deeper than the
+/// parser's cap: it is rejected with a `maximum nesting depth` diagnostic.
+fn expectParserNestingError(n: usize, head: []const u8, link: []const u8, mid: []const u8, closer: []const u8, tail: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try deepSource(a, head, link, n, mid, closer, tail);
+    var lex_result = try parser.Lexer.tokenize(a, src);
+    var tokens = lex_result.tokens;
+    _ = &lex_result;
+    const ast_result = try parser.Parser.parseWithLanguage(a, src, tokens.slice(), .ts, true);
+    for (ast_result.errors) |e| {
+        if (std.mem.indexOf(u8, e.message, "maximum nesting depth") != null) return;
+    }
+    return error.TestExpectedNestingError;
+}
+
 test "deep chains: casts, non-null, conditionals and assignments" {
     try expectDeepChainTypesLikeShort("interface A { b: A } declare var a: A | undefined; var x = a", "!", "", "", "; x;");
-    // `as`, nested `?:` and `=` at 2,000 levels: far past where the checker
-    // used to overflow in a Debug build.
+    // `as` at 2,000 levels (a flat chain the parser accepts): far past where
+    // the checker used to overflow in a Debug build.
     try expectDeepChainTypesLikeShortN(2_000, "interface A { b: A } declare var a: any; var x = a", " as A", "", "", "; x;");
-    try expectDeepChainTypesLikeShortN(2_000, "declare var c: boolean; var x = ", "c ? 1 : ", "2", "", "; x;");
-    try expectDeepChainTypesLikeShortN(2_000, "declare var c: boolean; var x = ", "c ? ", "1", " : 2", "; x;");
-    try expectDeepChainTypesLikeShortN(2_000, "declare var a: number; var x = ", "a = ", "1", "", "; x;");
+    // es-parser caps nesting at 400 levels, so nested `?:` and `=` stay
+    // under it; 2,000-deep ones are rejected by the parser rather than mistyped.
+    try expectDeepChainTypesLikeShortN(350, "declare var c: boolean; var x = ", "c ? 1 : ", "2", "", "; x;");
+    try expectDeepChainTypesLikeShortN(350, "declare var c: boolean; var x = ", "c ? ", "1", " : 2", "; x;");
+    try expectParserNestingError(2_000, "declare var c: boolean; var x = ", "c ? 1 : ", "2", "", "; x;");
+    try expectParserNestingError(2_000, "declare var c: boolean; var x = ", "c ? ", "1", " : 2", "; x;");
+    try expectDeepChainTypesLikeShortN(350, "declare var a: number; var x = ", "a = ", "1", "", "; x;");
+    try expectParserNestingError(2_000, "declare var a: number; var x = ", "a = ", "1", "", "; x;");
 }
 
 test "deep chains: guards, enum initializers, template literals" {
@@ -33513,7 +33535,14 @@ test "deep chains: a type cut at the stack limit prints within the stack margin"
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try deepSource(a, "declare function f<T>(x: T): { p: T };\nvar v = ", "f(", 5_000, "1", ")", ";\nv;\n");
+    // `f(f(…))` nested 5,000 deep is past es-parser's 400-level cap, so the
+    // nesting comes from a declaration chain instead: each `v{k} = f(v{k-1})`
+    // wraps one more `{ p: … }`, and the last read recurses through all of it.
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    try buf.appendSlice(a, "declare function f<T>(x: T): { p: T };\nvar v0 = f(1);\n");
+    for (1..5_000) |k| try buf.print(a, "var v{d} = f(v{d});\n", .{ k, k - 1 });
+    try buf.appendSlice(a, "v4999;\n");
+    const src = buf.items;
     var lex_result = try parser.Lexer.tokenize(a, src);
     var tokens = lex_result.tokens;
     var ast_result = try parser.Parser.parseWithLanguage(a, src, tokens.slice(), .ts, true);

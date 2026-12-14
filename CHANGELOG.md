@@ -13,6 +13,12 @@ All notable changes to this project are documented here. Versions follow [Semant
 - The remaining per-call names from #77 (`typeof` refs, `[expr]` keys, cross-module and namespace `typeof A.B` names, alias-qualified and `import("…").X` names, module specs, generic alias displays, typed-array `from` overloads, `<S extends …>` prefixes) are pooled once per distinct name as well. ([#77](https://github.com/ericsssan/ez-checker/issues/77))
 - The checker no longer leaks the heap names it hands the type store: decoded string literals, folded template literals, negative and non-decimal bigint literals, utility-alias displays (`Partial<…>`) and overload type-parameter names are now pooled and freed with the checker. A new test checks these cases on `std.testing.allocator`. ([#26](https://github.com/ericsssan/ez-checker/issues/26))
 
+### Changed
+
+- es_parser bumped to v0.2.15, which no longer leaks diagnostics from speculative TS parses (es-parser #124). The fuzz smoke test now runs every seed on `std.testing.allocator` instead of an arena, so parser and checker leaks both fail it. Both dependencies are clean fetches of tagged releases with no local patches, and the stale es_parser 0.2.14 and zbc 0.1.3 vendored copies are removed. ([#26](https://github.com/ericsssan/ez-checker/issues/26), [#27](https://github.com/ericsssan/ez-checker/issues/27))
+- zbc bumped to 0.1.4, the version es_parser v0.2.15 pins, fetched from the release tarball (`archive/refs/tags/v0.1.4.tar.gz`). Note: the zbc git tag `v0.1.4` resolves to a commit whose `build.zig.zon` says version 0.2.0 and hashes differently, so it does not match the tarball es_parser pins; ez-checker uses the tarball URL so both resolve to one package.
+- es-parser now rejects nesting deeper than 400 levels with a `maximum nesting depth` diagnostic. The deep-chain tests use 350-deep `?:` and `=` chains, assert the parser error at 2,000, and reach the checker's stack-limit cut through a 5,000-link declaration chain instead of 5,000 nested calls. Conformance improved slightly (match +19, wrong −18); ratchet floors raised.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
