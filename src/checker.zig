@@ -2919,7 +2919,8 @@ pub const Checker = struct {
         };
         // `norm` is either `digits` (borrowed from the source) or a fresh
         // gpa allocation, which must be pooled so it is freed (#26).
-        const name = if (norm.ptr == digits.ptr) norm else self.poolNameOwned(@constCast(norm)) orelse return tymod.ID_BIGINT;
+        const name = if (norm.ptr == digits.ptr) norm else self.poolNameOwned(@constCast(norm)) orelse
+            return self.store.bigintLiteral(digits) catch tymod.ID_BIGINT;
         return self.store.bigintLiteral(name) catch tymod.ID_BIGINT;
     }
 
@@ -12633,31 +12634,10 @@ pub const Checker = struct {
         }
         if (info.count == 0) return;
         info.owner = self.consistentTypeParamOwner(sig, info.namesSlice()) orelse return;
-        // Deliberately NOT freeing whatever this overwrites: `render_tp_anchor`
-        // (see `pushTpAnchor`) can hold a COPY of the value currently at
-        // `sig_pool_idx` for the ENTIRE duration of a multi-signature print —
-        // including through recursive `typeToStringInner` calls on nested
-        // param/return types, which can reach back into THIS same function
-        // for an unrelated signature that reuses this exact pool slot (the
-        // same rollback hazard `SigTpInfo` is already documented to have).
-        // Freeing here would free strings a live, in-progress print still
-        // reads — a real regression this caused once already (verified via
-        // functionOverloadsRecursiveGenericReturnType.ts). Stale entries are
-        // reclaimed once, in `deinit`, not on every overwrite.
+        // Overwriting is safe: the names live in `string_pool` (#26), so a
+        // `render_tp_anchor` copy of the old value (see `pushTpAnchor`) stays
+        // valid for the rest of an in-progress print.
         self.sig_tp_info.put(self.gpa, sig_pool_idx, info) catch {};
-    }
-
-    /// Deep-copy `info`'s owned name strings into a fresh allocation — needed
-    /// whenever a `SigTpInfo` travels into a NEW hashmap slot (carrying it
-    /// forward across a signature-pool rebuild): the source slot keeps its
-    /// own strings, and whatever occupies the destination slot afterward
-    /// must be independently freeable, or freeing one entry in `deinit`
-    /// would double-free the other's.
-    fn dupeSigTpInfo(self: *Checker, info: SigTpInfo) ?SigTpInfo {
-        // Names live in `string_pool` for the checker's lifetime (#26), so
-        // copies may alias them freely.
-        _ = self;
-        return info;
     }
 
     /// The single, mutually-consistent `tp_owner` for every live `.type_param`
@@ -20707,10 +20687,8 @@ pub const Checker = struct {
         for (0..@min(n, tp_owned.len)) |k| {
             const info = tp_owned[k] orelse continue;
             const dst = rstart + @as(u32, @intCast(k));
-            const dup = self.dupeSigTpInfo(info) orelse continue;
-            // Not freeing whatever this overwrites — see
-            // `registerSigTypeParamOwner`'s doc comment on why.
-            self.sig_tp_info.put(self.gpa, dst, dup) catch {};
+            // Names are pooled (#26), so a plain struct copy is enough.
+            self.sig_tp_info.put(self.gpa, dst, info) catch {};
         }
         return result;
     }
@@ -29089,17 +29067,10 @@ pub const Checker = struct {
                     // Unconditional overwrite, not `!contains(dst)` — dst may
                     // hold a stale entry from an unrelated signature that
                     // rolled back into this pool slot (see
-                    // `registerSigTypeParamOwner`'s doc comment). Deep-copy
-                    // via `dupeSigTpInfo`, not a shallow struct copy — `src`
-                    // keeps its own owned name strings; `dst` needs its own,
-                    // independently freeable, not an aliased second owner of
-                    // the same allocation.
+                    // `registerSigTypeParamOwner`). Names are pooled (#26),
+                    // so a plain struct copy is enough.
                     if (self.sig_tp_info.get(src)) |info| {
-                        // Not freeing whatever this overwrites — see
-                        // `registerSigTypeParamOwner`'s doc comment on why.
-                        if (self.dupeSigTpInfo(info)) |dup| {
-                            self.sig_tp_info.put(self.gpa, dst, dup) catch {};
-                        }
+                        self.sig_tp_info.put(self.gpa, dst, info) catch {};
                     }
                 }
                 const subst_result = self.store.add(.{ .kind = .function_t, .signatures = sl, .is_overload_set = was_overload_set }) catch id;
@@ -33984,4 +33955,35 @@ test "Checker: typeofRef / computedKeyName / typedArrayFromOverloads pool once, 
     pooled = checker.string_pool.items.len;
     for (0..8) |_| try std.testing.expect(checker.typedArrayFromOverloads("Int8ArrayConstructor", k).?.eq(ta0));
     try std.testing.expectEqual(pooled, checker.string_pool.items.len);
+}
+
+test "Checker: literalBigint keeps a literal type when pooling its normalised name fails (#80)" {
+    const allocator = std.testing.allocator;
+    const src = "let x = 0x10n;";
+    var lex_result = try parser.Lexer.tokenizeWithLanguage(allocator, src, .ts);
+    defer lex_result.deinit(allocator);
+    var tokens = lex_result.tokens;
+    var ast_result = try parser.Parser.parseWithLanguage(allocator, src, tokens.slice(), .ts, true);
+    defer ast_result.deinit(allocator);
+    var sem = try parser.semantic.SemanticAnalyzer.analyze(allocator, &ast_result);
+    defer sem.deinit(allocator);
+    var checker = try Checker.init(allocator, &ast_result, &sem, .{});
+    defer checker.deinit();
+    const node = firstNodeOfTag(&ast_result, .bigint_literal) orelse return error.NoNode;
+
+    // Only checker.gpa fails, so the store can always mint a literal: every
+    // OOM point must still yield a bigint literal, never plain `bigint`.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        checker.string_pool.shrinkAndFree(allocator, checker.string_pool.items.len);
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        checker.gpa = failing.allocator();
+        const id = checker.literalBigint(node);
+        checker.gpa = allocator;
+        try std.testing.expect(checker.store.get(id).kind == .bigint_literal);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("16", checker.store.get(id).literal_value.bigint);
+            break;
+        }
+    }
 }
