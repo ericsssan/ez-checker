@@ -16,19 +16,18 @@ Built on [es-parser](https://github.com/ericsssan/es-parser). Written in Zig.
 
 The `ez-checker` CLI prints the types ez-checker infers, no Zig code needed.
 
-**Install.** Prebuilt binaries for macOS (arm64, x64) and Linux (x64, arm64)
-are attached to each [GitHub release](https://github.com/ericsssan/ez-checker/releases):
+**Build.** Use Zig `0.17.0-dev.1970+67f39b551`, the version pinned in
+[`build.zig.zon`](build.zig.zon).
 
 ```sh
-# pick macos-arm64, macos-x64, linux-x64 or linux-arm64
-curl -L https://github.com/ericsssan/ez-checker/releases/download/<version>/ez-checker-<version>-macos-arm64.tar.gz | tar -xz
-./ez-checker-<version>-macos-arm64/ez-checker --help
+zig build cli -Doptimize=ReleaseFast
+./zig-out/bin/ez-checker --help
 ```
 
-On macOS, a downloaded binary may need `xattr -d com.apple.quarantine ez-checker` before it runs.
-Or build from source with the Zig version in `build.zig.zon`: `zig build cli -Doptimize=ReleaseFast` installs `zig-out/bin/ez-checker`.
+The examples below use `ez-checker` on your PATH and run from
+[`tests/cli/fixtures`](tests/cli/fixtures).
 
-**Every expression in a file.** Given [`tests/cli/fixtures`](tests/cli/fixtures)'s `main.ts`:
+**Every expression in a file.** Given `main.ts`:
 
 ```ts
 import { greet, users, User } from "./util";
@@ -129,7 +128,9 @@ a usage error. Input is capped at `--max-file-size` (default 8 MiB per file)
 and `--max-total-size` (default 8 MiB per run); peak memory is up to about
 200x the bytes read, depending on the input. An import that names a file over
 the cap, a binary file, or the right file with different letter case is
-reported and exits 1.
+reported and exits 1. es-parser caps recursive parsing at 400 levels. If it
+reports `maximum nesting depth (400) exceeded`, the CLI exits 1 and can still
+report types for expressions in the recovered syntax tree.
 
 ---
 
@@ -163,14 +164,14 @@ The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744
 
 | Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
-| All expression types | **tsgo v7.0.2** | 508,067 | 593,681 | **85.6%** |
-| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,414 | 334,917 | **91.5%** |
+| All expression types | **tsgo v7.0.2** | 508,086 | 593,681 | **85.6%** |
+| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,416 | 334,917 | **91.5%** |
 | All expression types | tsc 6 (`7539c04d`) | 562,926 | 657,474 | 85.6% |
 | Primitive types (sub-metric) | tsc 6 (`7539c04d`) | 340,051 | 372,262 | 91.3% |
 
-During the move from tsc 6 to tsgo both rates are reported. The corpora differ (tsgo has baselines for 12,155 test variants, tsc 6 for 14,016), so the totals differ too. Of the 593,466 rows present in both, **7,995 have a different type in tsc 6 and tsgo** (after normalisation); those rows are reference changes, not ez-checker bugs, and ez-checker matches the tsc 6 type on 2,789 of them. tsgo baselines have no underline to separate expression from type, so the oracle resolves the split against the source; 4 rows could not be confirmed that way and are scored on a best guess (`oracle/README.md` has the details and the splitter's self-check against tsc 6).
+The tsgo rows use the verified CI sweep. The tsc 6 rows are historical comparison figures. The corpora differ (tsgo has baselines for 12,155 test variants, tsc 6 for 14,016), so the totals differ too. Of the 593,466 rows present in both, **7,995 have a different type in tsc 6 and tsgo** (after normalisation); those rows are reference changes, not ez-checker bugs, and ez-checker matches the tsc 6 type on 2,789 of them. tsgo baselines have no underline to separate expression from type, so the oracle resolves the split against the source; 4 rows could not be confirmed that way and are scored on a best guess (`oracle/README.md` has the details and the splitter's self-check against tsc 6).
 
-A ratchet (`oracle/baseline.lock`) records the tsgo floors; `zig build test-oracle` fails if the reference does not match the pin or any metric regresses, and CI enforces it on every push and pull request. Fetch the reference with `oracle/fetch-tsgo.sh`, sweep the corpus with `zig build run-oracle` (`-- --ref tsc` for tsc 6), and raise the floor after a genuine gain with `zig build save-baseline`.
+A ratchet (`oracle/baseline.lock`) records the tsgo floors; `zig build test-oracle` fails if the reference does not match the pin or any metric regresses, and CI enforces it on every push and pull request. Fetch the reference with `oracle/fetch-tsgo.sh`, sweep the corpus with `zig build run-oracle` (`-- --ref tsc` for tsc 6), and raise the floor after a genuine gain with `zig build save-baseline`. See [the oracle guide](oracle/README.md) for which lock fields to use when updating the table.
 
 ---
 
@@ -195,23 +196,38 @@ and best-match (not first-match) overload resolution.
 
 ## Usage
 
-`build.zig.zon`:
+Use Zig `0.17.0-dev.1970+67f39b551`. Add ez-checker to your
+`build.zig.zon` dependencies:
+
 ```zig
 .dependencies = .{
-    .ez_checker = .{ .path = "../ez-checker" },
-    .es_parser  = .{ .path = "../es-parser" },
+    .ez_checker = .{
+        .url = "https://github.com/ericsssan/ez-checker/archive/6f05de301576e18f5aab722516489ae22e30c5a4.tar.gz",
+        .hash = "ez_checker-0.2.0-AwFnOogkIAA1TUG661jLbBFtjQBq3WfGTvtHZXrgotnW",
+    },
 },
 ```
 
-`build.zig`:
+For a local checkout, use `.ez_checker = .{ .path = "../ez-checker" }`.
+ez-checker already pins es-parser 0.2.15 at commit
+`5e8d6245551b840f51bd96b5529dd151fbafa67d`. Import the parser module from
+ez-checker so the AST and semantic result types match the ones `Checker.init`
+expects.
+
+In `build.zig`:
+
 ```zig
 const ez_checker_mod = b.dependency("ez_checker", .{
     .target = target,
-    .optimize = .ReleaseFast,
+    .optimize = optimize,
 }).module("ez-checker");
 
 your_module.addImport("ez_checker", ez_checker_mod);
+your_module.addImport("es_parser", ez_checker_mod.import_table.get("es_parser").?);
 ```
+
+The [consumer smoke test](tests/consumer/smoke.zig) shows how to pass the parsed
+AST and semantic result to the checker.
 
 ---
 

@@ -41,15 +41,15 @@ This is the single definition; `fetch-tsgo.sh` and `referenceSha256` in
 4. **Hash:** sha256 of the concatenated lines, as 64 lowercase hex digits.
 
 ```
-cd tsc/testdata/baselines/reference/submodule
+cd tsgo/baselines/tsc/testdata/baselines/reference/submodule
 find compiler conformance -maxdepth 1 -type f -name '*.types' | LC_ALL=C sort |
   tr '\n' '\0' | xargs -0 shasum -a 256 | shasum -a 256
 ```
 
-`fetch-tsgo.sh`, `oracle --reference-sha256` and `zig build test-oracle` all
-compute it and refuse a reference that does not match the pin. This is the
-value ts-conformance's `corpus.lock` is meant to share, so both projects trust
-one committed hash.
+`oracle/fetch-tsgo.sh` and `zig build test-oracle` verify the hash against the
+pin. To print the computed hash, run `zig build run-oracle -- --reference-sha256`
+from the repository root. The ts-conformance `corpus.lock` uses the same
+hash recipe.
 
 **Moving the pin** (a release tag only): edit `reference_tag`,
 `reference_commit` and `reference_cases_commit` in the lock (the only lines
@@ -60,10 +60,11 @@ Say in the PR that the numbers moved because the reference did.
 ### The tsc 6 reference (transition)
 
 The tsc 6 baselines in the `typescript/` submodule (`microsoft/TypeScript`
-`7539c04d`) are still supported: `zig build run-oracle -- --ref tsc` (or
-`ORACLE_REF=tsc`). They are not gated; the README reports both rates while the
-move settles. To list rows where the two references disagree on the type —
-rows that are not ez-checker bugs — snapshot both and diff them:
+`7539c04d`) are still supported. Run `git submodule update --init typescript`
+before `zig build run-oracle -- --ref tsc` (or use `ORACLE_REF=tsc`).
+CI gates the tsgo results. The README includes tsc 6 figures for comparison.
+To list rows where the two reference compilers infer different types, snapshot
+both and diff them:
 
 ```
 zig build oracle-snapshot -- tsc.tsv --ref tsc
@@ -77,10 +78,9 @@ TypeScript's own list of accepted tsc 6 → tsgo baseline changes is
 ## The gate — `zig build test-oracle`
 
 The headline test (the `test` block in `oracle.zig`) checks that `tsgo/` is
-exactly the pinned reference, sweeps **every** `.types` baseline in it (16k
-sections), compares ez-checker's inferred type for every expression against
-tsgo's, and **fails the build on any regression** against the committed
-baseline (`oracle/baseline.lock`):
+exactly the pinned reference and sweeps every `.types` file in it. It compares
+inferred expression types for evaluated sections and fails the build under
+these conditions:
 
 - `reference_sha256` differs from the swept baselines — wrong reference
 - `match` drops below `match_min` — fewer correct answers
@@ -96,9 +96,12 @@ from the pin lines above) — after a verified improvement, run:
 zig build save-baseline
 ```
 
-which re-runs the tsgo sweep and overwrites the lock with the current numbers
-(also `oracle --save-baseline`; it refuses a filtered or tsc sweep). The sweep is
-deterministic (same counts every run).
+This re-runs the tsgo sweep and overwrites the lock with the current numbers.
+The equivalent executable flag is `zig-out/bin/oracle --save-baseline`. Saving
+requires a full tsgo sweep. When updating the README, use the all-types and
+primitive correct counts and totals from the verified sweep. Compare the
+correct counts with `match_min` and `prim_match_min` in the lock. The lock's
+snapshot comments can predate its gate values.
 
 The whole oracle is one file, `oracle.zig` at the repo root: its `test` block is
 the gate (`test-oracle`) and its `main()` is the executable (`run-oracle` /
@@ -180,20 +183,24 @@ Per section, the sweep:
 ### Reading the output — nothing is hidden
 
 ```
- sections            : total | evaluated | non-code skip (.json/none) | too-large skip | pipeline errors
- baseline expressions: every >expr:type entry
-   comparable        : …had a single ez node  (the rest had no comparable node; N of those ambiguous)
- all-types match     : correct / comparable
+ sections            : total, evaluated, skips by reason, and pipeline errors
+ baseline expressions: every >expr:type entry in the evaluated sections
+   correct           : correct / baseline expressions
+   wrong concrete    : ez inferred a different concrete type
+   coverage gap      : ez inferred error/unknown/any
+   no ez node        : no comparable node
+   ambiguous anchor  : conflicting ez nodes
 
  primitive subset    : every primitive/literal-typed expression — fully bucketed:
    ├─ correct        : ez == tsc                         ← the conformance number
    ├─ wrong concrete : ez = a different concrete type    ← divergence / bug
    ├─ coverage gap   : ez = error/unknown/any            ← unmodeled (admits it doesn't know)
-   └─ no ez node     : no comparable node                ← anchoring / coverage gap
+   ├─ no ez node     : no comparable node                ← anchoring / coverage gap
+   └─ ambiguous      : conflicting ez nodes
 ```
 
 The **primitive subset** is the meaningful metric — the slice of the language
-ez-checker is built to model — and its four buckets *sum to the whole subset*, so
+ez-checker is built to model — and its buckets *sum to the whole subset*, so
 the denominator can't be quietly shrunk to flatter the rate. Conformance =
 `correct / primitive-subset`. The honest failure modes are split out: **wrong
 concrete** is where ez confidently disagrees with the reference (real bugs); **coverage

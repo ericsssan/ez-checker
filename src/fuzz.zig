@@ -1,17 +1,12 @@
 //! Fuzz harness for the full lex → parse → semantic → type-check pipeline.
 //!
-//! Three entry points, all backed by the same `checkBytes` core:
+//! `zig build test` runs the fuzz smoke test once per seed. To try the
+//! stdin harness on a JS or TS file:
 //!
-//!   1. `test "fuzz smoke"` — runs each seed once under `zig build test`.
-//!      No server, no instrumentation, just crash-free confirmation.
+//!     zig build fuzz
+//!     ./zig-out/bin/fuzz-ez < tests/cli/fixtures/main.ts
 //!
-//!   2. `pub fn main()` — reads stdin and analyses it.  Used with AFL++:
-//!        afl-fuzz -i corpus/ -o findings/ -- ./fuzz-ez
-//!      Build:  zig build fuzz
-//!
-//!   3. `LLVMFuzzerTestOneInput` export — libfuzzer entry point.
-//!      Build:  zig build fuzz-libfuzzer
-//!      Run:    ./fuzz-ez-libfuzzer corpus/
+//! The harness also exports `LLVMFuzzerTestOneInput` for libFuzzer integrations.
 
 const std = @import("std");
 const parser = @import("es_parser");
