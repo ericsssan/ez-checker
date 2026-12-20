@@ -53,3 +53,31 @@ jobs:
       # use-after-free, double-free, leaks).
       - name: zbc
         run: zig build zbc
+
+  consumer-build:
+    name: clean dependency fetch + consumer build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          use-cache: false
+
+      - name: Fetch dependencies and build from a clean source tree
+        shell: bash
+        run: |
+          scratch="$(mktemp -d "$RUNNER_TEMP/ez-checker.XXXXXX")"
+          mkdir "$scratch/source"
+          git archive HEAD -- . ':!zig-pkg' | tar -x -C "$scratch/source"
+          cd "$scratch/source"
+          export ZIG_GLOBAL_CACHE_DIR="$scratch/cache"
+          zig build --fetch -j4
+          zig build test -j4
+          zig build zbc -j4
+          (cd tests/consumer && zig build -j4)

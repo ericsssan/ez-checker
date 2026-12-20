@@ -1,0 +1,7 @@
+.{
+    .name = .issue27_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0xdc3f37bd0051cbfb,
+    .dependencies = .{ .ez_checker = .{ .path = "../.." } },
+    .paths = .{ "build.zig", "build.zig.zon", "smoke.zig" },
+}
