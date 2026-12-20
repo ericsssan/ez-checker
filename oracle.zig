@@ -712,7 +712,7 @@ pub fn run(opts: Options) !Result {
     // Enumerate every reference directory up front and sweep in name order:
     // a reference can span several directories (tsgo: compiler/ and
     // conformance/), and a fixed order keeps snapshots stable between runs.
-    const RefFile = struct { dir: std.Io.Dir, name: []const u8 };
+    const RefFile = struct { dir: std.Io.Dir, dir_path: []const u8, name: []const u8 };
     var ref_dirs = std.ArrayList(std.Io.Dir).empty;
     defer for (ref_dirs.items) |d| d.close(io);
     var files = std.ArrayList(RefFile).empty;
@@ -723,7 +723,7 @@ pub fn run(opts: Options) !Result {
         while (try dit.next(io)) |de| {
             if (de.kind != .file) continue;
             if (!std.mem.endsWith(u8, de.name, ".types")) continue;
-            try files.append(ra, .{ .dir = d, .name = try ra.dupe(u8, de.name) });
+            try files.append(ra, .{ .dir = d, .dir_path = rd, .name = try ra.dupe(u8, de.name) });
         }
     }
     std.mem.sort(RefFile, files.items, {}, struct {
@@ -734,6 +734,7 @@ pub fn run(opts: Options) !Result {
 
     var stats = Stats{};
     var processed: usize = 0;
+    var read_failures: usize = 0;
     for (files.items) |entry| {
         const dir = entry.dir;
         if (opts.filter) |f| if (std.mem.indexOf(u8, entry.name, f) == null) continue;
@@ -757,7 +758,13 @@ pub fn run(opts: Options) !Result {
         defer file_arena.deinit();
         const fa = file_arena.allocator();
 
-        const content = dir.readFileAlloc(io, entry.name, fa, std.Io.Limit.limited(MAX_FILE)) catch continue;
+        const content = dir.readFileAlloc(io, entry.name, fa, std.Io.Limit.limited(MAX_FILE)) catch |err| {
+            std.debug.print("error: cannot read baseline '{s}/{s}': {s}\n", .{
+                entry.dir_path, entry.name, @errorName(err),
+            });
+            read_failures += 1;
+            continue;
+        };
         if (opts.progress) std.debug.print("[{d}] {s}\n", .{ processed, entry.name });
 
         // Parse compiler options from the corresponding source file (fix #2).
@@ -844,6 +851,11 @@ pub fn run(opts: Options) !Result {
                 accumulateResultN(&stats, r, lang, comp_opts, unit.section_count);
             }
         }
+    }
+
+    if (read_failures != 0) {
+        std.debug.print("error: failed to read {d} selected baseline file(s)\n", .{read_failures});
+        return error.BaselineReadFailed;
     }
 
     return .{
