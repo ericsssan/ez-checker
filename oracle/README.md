@@ -89,6 +89,14 @@ these conditions:
 - `sections_eval` drops below `sections_eval_min` — sections silently stopped evaluating
 - any section raises a pipeline error — `sections_errored` must be 0
 
+Selected `.types` input read failures are reported separately from section
+pipeline errors. The sweep applies `ORACLE_FILTER`, `ORACLE_SKIP`, and
+`ORACLE_LIMIT` before attempting reads. Each failed read counts toward the
+limit and prints the baseline path and I/O error. The sweep continues through
+the selected files, then reports the total number of read failures and returns
+`BaselineReadFailed` before printing partial conformance totals or writing
+updates to `oracle/baseline.lock`.
+
 It's a **one-way ratchet**. `oracle/baseline.lock` is **tool-generated** (apart
 from the pin lines above) — after a verified improvement, run:
 
