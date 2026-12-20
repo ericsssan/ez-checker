@@ -3,7 +3,7 @@
     .version = "0.2.0",
     .dependencies = .{
         .es_parser = .{
-            .url = "git+https://github.com/ericsssan/es-parser.git?ref=v0.2.15#5e8d6245551b840f51bd96b5529dd151fbafa67d",
+            .url = "https://github.com/ericsssan/es-parser/archive/5e8d6245551b840f51bd96b5529dd151fbafa67d.tar.gz",
             .hash = "es_parser-0.2.15-C15LK7FKGQAmThv_B1ASAZiP7o4wnPt7iUu_Hzi3esA9",
         },
         .zbc = .{
