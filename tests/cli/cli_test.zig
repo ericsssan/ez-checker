@@ -206,6 +206,38 @@ test "type: innermost expression at a position" {
     try testing.expect(cli.entryAt(reports[0].entries, lines.offset(.{ .line = 2, .col = 1 }).?) == null);
 }
 
+test "type: a private field declaration covers its full name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, null, .{});
+    const source =
+        \\class Counter {
+        \\    #value: number = 1;
+        \\    read(): number { return this.#value; }
+        \\}
+    ;
+    const main = try program.addFile("counter.ts", "/proj/counter.ts", source);
+    var had_errors = false;
+    const reports = try cli.reportFiles(a, &program, &.{main}, &had_errors);
+    try testing.expect(!had_errors);
+    const report = reports[0];
+    for (5..11) |col| {
+        const off = report.lines.offset(.{ .line = 2, .col = @intCast(col) }).?;
+        const field = cli.entryAt(report.entries, off).?;
+        try testing.expectEqualStrings("#value", field.text);
+        try testing.expectEqualStrings("number", field.type);
+        try testing.expectEqual(@as(u32, 5), field.pos.col);
+        try testing.expectEqual(@as(u32, 11), field.end_pos.col);
+    }
+    const colon = report.lines.offset(.{ .line = 2, .col = 11 }).?;
+    try testing.expect(cli.entryAt(report.entries, colon) == null);
+    const use = report.lines.offset(.{ .line = 3, .col = 34 }).?;
+    const access = cli.entryAt(report.entries, use).?;
+    try testing.expectEqualStrings("this.#value", access.text);
+    try testing.expectEqualStrings("number", access.type);
+}
+
 test "positions count code points; locations parse from the right" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
