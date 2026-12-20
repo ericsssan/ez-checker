@@ -103,6 +103,11 @@ primitive correct counts and totals from the verified sweep. Compare the
 correct counts with `match_min` and `prim_match_min` in the lock. The lock's
 snapshot comments can predate its gate values.
 
+Use `zig build refresh-baseline-snapshot` to update the three observed
+statistics lines under `Full corpus snapshot`. The command requires a full
+sweep of the pinned tsgo reference and preserves all other comments, pins and
+ratchet thresholds. The executable flag is `--refresh-baseline-snapshot`.
+
 The whole oracle is one file, `oracle.zig` at the repo root: its `test` block is
 the gate (`test-oracle`) and its `main()` is the executable (`run-oracle` /
 `save-baseline`).

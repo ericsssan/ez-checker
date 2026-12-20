@@ -151,6 +151,12 @@ pub fn build(b: *std.Build) void {
     const save_baseline_step = b.step("save-baseline", "Overwrite oracle/baseline.lock with the current conformance numbers");
     save_baseline_step.dependOn(&save_baseline.step);
 
+    const refresh_baseline_snapshot = b.addRunArtifact(oracle_exe);
+    refresh_baseline_snapshot.step.dependOn(&install_oracle.step);
+    refresh_baseline_snapshot.addArg("--refresh-baseline-snapshot");
+    const refresh_baseline_snapshot_step = b.step("refresh-baseline-snapshot", "Refresh the observed conformance snapshot in oracle/baseline.lock");
+    refresh_baseline_snapshot_step.dependOn(&refresh_baseline_snapshot.step);
+
     // oracle-snapshot: write per-expression TSV for later diffing.
     //   zig build oracle-snapshot -- out.tsv
     const oracle_snapshot = b.addRunArtifact(oracle_exe);
