@@ -2731,6 +2731,7 @@ fn getEnv(name: []const u8) ?[]const u8 {
 
 pub fn main(init: std.process.Init) !void {
     var save_baseline  = false;
+    var refresh_baseline_snapshot = false;
     var snapshot_path: ?[]const u8 = null;
     var diff_before:   ?[]const u8 = null;
     var diff_after:    ?[]const u8 = null;
@@ -2756,6 +2757,8 @@ pub fn main(init: std.process.Init) !void {
         const a = std.mem.span(args[ai]);
         if (std.mem.eql(u8, a, "--save-baseline")) {
             save_baseline = true;
+        } else if (std.mem.eql(u8, a, "--refresh-baseline-snapshot")) {
+            refresh_baseline_snapshot = true;
         } else if (std.mem.eql(u8, a, "--snapshot")) {
             // --snapshot [path]: path is optional; skip if next arg is a flag.
             if (ai + 1 < args.len) {
@@ -2882,6 +2885,13 @@ pub fn main(init: std.process.Init) !void {
         .snap_writer = if (snap != null) &snap.? else null,
     };
 
+    const full_tsgo_sweep = ref.format == .tsgo and ref.dirs.ptr == TSGO_REF.dirs.ptr and
+        opts.filter == null and opts.skip == null and opts.limit == std.math.maxInt(usize);
+    if (refresh_baseline_snapshot and (!full_tsgo_sweep or save_baseline)) {
+        std.debug.print("error: --refresh-baseline-snapshot requires a full, unfiltered tsgo sweep and cannot be combined with --save-baseline\n", .{});
+        return error.BaselineNeedsFullTsgoSweep;
+    }
+
     var res = run(opts) catch |err| {
         std.debug.print("error: corpus sweep failed: {s}\n", .{@errorName(err)});
         std.debug.print("(run from the ez-checker repo root; tsgo: fetch the reference with oracle/fetch-tsgo.sh; tsc: check out the typescript/ submodule)\n", .{});
@@ -2907,16 +2917,121 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (save_baseline) {
-        if (ref.format != .tsgo or ref.dirs.ptr != TSGO_REF.dirs.ptr or opts.filter != null or opts.skip != null or opts.limit != std.math.maxInt(usize)) {
+        if (!full_tsgo_sweep) {
             std.debug.print("error: --save-baseline needs a full, unfiltered sweep of the tsgo reference\n", .{});
             return error.BaselineNeedsFullTsgoSweep;
         }
         try writeBaseline(init.io, init.gpa, res.stats);
     }
+    if (refresh_baseline_snapshot) try refreshBaselineSnapshot(init.io, init.gpa, res.stats);
+}
+
+fn formatBaselineSnapshot(gpa: std.mem.Allocator, s: Stats) ![]u8 {
+    const all_nonode = s.seen - s.comparable - s.ambiguous;
+    return std.fmt.allocPrint(gpa,
+        \\#   all-types correct = {d}/{d} ({d:.1}%)   wrong = {d}   gap = {d}   no-node = {d}   ambig = {d}
+        \\#   primitive correct = {d}/{d} ({d:.1}%)   wrong = {d}   gap = {d}   no-node = {d}
+        \\#   split: ambiguous = {d} ({d} correct)   unmatched = {d} ({d} correct)
+    , .{
+        s.match,      s.seen,      pct(s.match, s.seen),
+        s.wrong,      s.gap,       all_nonode, s.ambiguous,
+        s.prim_match, s.prim_seen, pct(s.prim_match, s.prim_seen),
+        s.prim_wrong, s.prim_gap,  s.prim_nonode,
+        s.split_ambiguous, s.split_ambiguous_match, s.split_unmatched, s.split_unmatched_match,
+    });
+}
+
+fn replaceBaselineSnapshot(gpa: std.mem.Allocator, lock: []const u8, snapshot: []const u8) ![]u8 {
+    const heading = "# Full corpus snapshot:\n";
+    const marker = "\n" ++ heading;
+    const start = (std.mem.indexOf(u8, lock, marker) orelse return error.InvalidBaselineSnapshot) + marker.len;
+    var end = start;
+    for ([_][]const u8{ "#   all-types correct = ", "#   primitive correct = ", "#   split: " }) |prefix| {
+        if (!std.mem.startsWith(u8, lock[end..], prefix)) return error.InvalidBaselineSnapshot;
+        end = std.mem.indexOfScalarPos(u8, lock, end, '\n') orelse return error.InvalidBaselineSnapshot;
+        end += 1;
+    }
+    return std.mem.concat(gpa, u8, &.{ lock[0..start], snapshot, "\n", lock[end..] });
+}
+
+test "baseline snapshot refresh preserves comments, pins and ratchets and is idempotent" {
+    const gpa = std.testing.allocator;
+    const before =
+        \\# Metric: preserve the local wording.
+        \\# Full corpus snapshot:
+        \\#   all-types correct = old
+        \\#   primitive correct = old
+        \\#   split: old
+        \\# Keep this comment too.
+        \\reference_tag v7.0.2
+        \\reference_commit baselines
+        \\reference_cases_commit cases
+        \\reference_sha256 hash
+        \\sections_eval_min 16070
+        \\match_min 508086
+        \\wrong_max 31200
+        \\prim_match_min 306416
+        \\prim_wrong_max 6673
+    ;
+    const snapshot =
+        \\#   all-types correct = new
+        \\#   primitive correct = new
+        \\#   split: new
+    ;
+    const expected =
+        \\# Metric: preserve the local wording.
+        \\# Full corpus snapshot:
+    ++ "\n" ++ snapshot ++ "\n" ++
+        \\# Keep this comment too.
+        \\reference_tag v7.0.2
+        \\reference_commit baselines
+        \\reference_cases_commit cases
+        \\reference_sha256 hash
+        \\sections_eval_min 16070
+        \\match_min 508086
+        \\wrong_max 31200
+        \\prim_match_min 306416
+        \\prim_wrong_max 6673
+    ;
+    const refreshed = try replaceBaselineSnapshot(gpa, before, snapshot);
+    defer gpa.free(refreshed);
+    try std.testing.expectEqualStrings(expected, refreshed);
+
+    const repeated = try replaceBaselineSnapshot(gpa, refreshed, snapshot);
+    defer gpa.free(repeated);
+    try std.testing.expectEqualStrings(refreshed, repeated);
+}
+
+fn refreshBaselineSnapshot(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
+    const path = "oracle/baseline.lock";
+    const dir = std.Io.Dir.cwd();
+    const lock = try dir.readFileAlloc(io, path, gpa, std.Io.Limit.limited(64 * 1024));
+    defer gpa.free(lock);
+
+    const sha = try referenceSha256(io, gpa, TSGO_REF);
+    const pinned_sha = try readLockString(lock, "reference_sha256");
+    if (!std.mem.eql(u8, &sha, pinned_sha)) {
+        std.debug.print("REFERENCE MISMATCH: tsgo/ baselines hash to {s}, oracle/baseline.lock pins {s}\n", .{ &sha, pinned_sha });
+        return error.ReferenceMismatch;
+    }
+    if (s.sections_errored != 0) return error.ConformanceRegressed;
+
+    const snapshot = try formatBaselineSnapshot(gpa, s);
+    defer gpa.free(snapshot);
+    const updated = try replaceBaselineSnapshot(gpa, lock, snapshot);
+    defer gpa.free(updated);
+    if (std.mem.eql(u8, lock, updated)) return;
+
+    var file = try dir.createFileAtomic(io, path, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, updated);
+    try file.replace(io);
+    std.debug.print("refreshed {s} snapshot\n", .{path});
 }
 
 fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
-    const all_nonode = s.seen - s.comparable - s.ambiguous;
+    const snapshot = try formatBaselineSnapshot(gpa, s);
+    defer gpa.free(snapshot);
     // The pin (tag/commits) is carried over from the lock this binary embeds;
     // the hash is recomputed from the reference actually swept.
     const sha = try referenceSha256(io, gpa, TSGO_REF);
@@ -2943,9 +3058,7 @@ fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
         \\# Metric: normalised exact match (unions sorted) — union members are sorted on
         \\# both sides: top-level unions/intersections, `(A | B)[]`, `Name<A | B>`.
         \\# Full corpus snapshot:
-        \\#   all-types correct = {d}/{d} ({d:.1}%)   wrong = {d}   gap = {d}   no-node = {d}   ambig = {d}
-        \\#   primitive correct = {d}/{d} ({d:.1}%)   wrong = {d}   gap = {d}   no-node = {d}
-        \\#   split: ambiguous = {d} ({d} correct)   unmatched = {d} ({d} correct)
+        \\{s}
         \\reference_tag {s}
         \\reference_commit {s}
         \\reference_cases_commit {s}
@@ -2957,11 +3070,7 @@ fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
         \\prim_wrong_max {d}
         \\
     , .{
-        s.match,      s.seen,      pct(s.match, s.seen),
-        s.wrong,      s.gap,       all_nonode, s.ambiguous,
-        s.prim_match, s.prim_seen, pct(s.prim_match, s.prim_seen),
-        s.prim_wrong, s.prim_gap,  s.prim_nonode,
-        s.split_ambiguous, s.split_ambiguous_match, s.split_unmatched, s.split_unmatched_match,
+        snapshot,
         try lockString("reference_tag"), try lockString("reference_commit"),
         try lockString("reference_cases_commit"), &sha,
         s.sections_eval, s.match, s.wrong, s.prim_match, s.prim_wrong,
@@ -2979,7 +3088,11 @@ fn writeBaseline(io: std.Io, gpa: std.mem.Allocator, s: Stats) !void {
 const baseline_lock = @embedFile("oracle/baseline.lock");
 
 fn lockString(key: []const u8) ![]const u8 {
-    var it = std.mem.splitScalar(u8, baseline_lock, '\n');
+    return readLockString(baseline_lock, key);
+}
+
+fn readLockString(lock: []const u8, key: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, lock, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \r");
         if (line.len == 0 or line[0] == '#') continue;
