@@ -105,9 +105,8 @@ pub const CheckerOpts = struct {
     /// Native stack the checker may use for one query, measured from the
     /// outermost `typeOf` call.  A query that would nest deeper (a
     /// pathologically deep expression or declaration chain) is cut short
-    /// instead of overflowing the stack, and `Checker.depth_limit_hit` is
-    /// set: the part that would have nested past the budget is typed
-    /// `error` (an enclosing expression may then show its un-nested type), and
+    /// instead of overflowing the stack, as reported by `Checker.depthLimitStatus`.
+    /// The part that would have nested past the budget is typed `error` (an enclosing expression may then show its un-nested type), and
     /// a guard too long to fold leaves its operand un-narrowed.
     ///
     /// `null` (the default) uses the whole stack of the calling thread, less
@@ -1010,11 +1009,13 @@ pub const Checker = struct {
     /// while it rose may be truncated and outlive their query in no cache:
     /// `typeOf` keeps them in `trip_provisional`, `narrowLogicalSpine` skips
     /// its memo.
-    depth_limit_trips: u32 = 0,
+    depth_limit_trips: u64 = 0,
+    query_node: NodeIndex = .none,
+    first_cut_offset: ?u32 = null,
     /// `depth_limit_trips` when the current outermost `typeOf` started.  Once
     /// it differs, anything computed in this query may have read a cut
     /// (provisional) result, so caches that outlive the query skip it.
-    query_trips_start: u32 = 0,
+    query_trips_start: u64 = 0,
     /// Upward flow walks (narrowAtUse / narrowMemberAtUse): the top of a long
     /// run of chain links (see `chainRunTop`), so each walk crosses a
     /// 100,000-link chain in a few steps instead of one per link.
@@ -1765,6 +1766,25 @@ pub const Checker = struct {
     /// before, so ordinary expressions are typed exactly as they always were.
     const spine_prewarm_min: u32 = 64;
 
+    pub const DepthLimitStatus = struct {
+        /// Number of native-stack budget checks that cut work short.
+        /// One query can hit the budget more than once.
+        hits: u64 = 0,
+        /// Byte offset of the outermost query node's main token on the first hit.
+        first_query_offset: ?u32 = null,
+
+        pub fn incomplete(self: DepthLimitStatus) bool {
+            return self.hits != 0;
+        }
+    };
+
+    /// Cumulative status for the AST passed to `init`. To check another file,
+    /// deinitialize and initialize a checker for its AST. Each `init` starts
+    /// at zero.
+    pub fn depthLimitStatus(self: *const Checker) DepthLimitStatus {
+        return .{ .hits = self.depth_limit_trips, .first_query_offset = self.first_cut_offset };
+    }
+
     pub fn typeOf(self: *Checker, node: NodeIndex) TypeId {
         if (node == .none) return tymod.ID_ANY;
         const idx = node.toInt();
@@ -1779,6 +1799,7 @@ pub const Checker = struct {
         if (outermost) {
             self.stack_limit = stackLimitFrom(@frameAddress(), self.checker_opts.max_stack_bytes);
             self.query_trips_start = self.depth_limit_trips;
+            self.query_node = node;
         } else if (self.stackExhausted()) {
             return tymod.ID_ERROR;
         }
@@ -1868,6 +1889,9 @@ pub const Checker = struct {
     fn stackExhausted(self: *Checker) bool {
         if (self.type_of_depth == 0) return false;
         if (@frameAddress() >= self.stack_limit) return false;
+        if (!self.depth_limit_hit) {
+            self.first_cut_offset = self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(self.query_node));
+        }
         self.depth_limit_hit = true;
         self.depth_limit_trips +%= 1;
         return true;
@@ -19390,7 +19414,7 @@ pub const Checker = struct {
         const decl = self.decl_index.primaryDecl(name) orelse {
             // Not declared locally — try cross-file import resolution.
             if (self.resolveImportedType(name)) |imported| {
-                self.typeCachePut(name, null, imported);
+                if (!self.queryTripped()) self.typeCachePut(name, null, imported);
                 return imported;
             }
             // Name is imported but module resolution failed → preserve as type_ref
@@ -19398,7 +19422,7 @@ pub const Checker = struct {
             // `() => ImportedType` rather than `() => any`.
             if (self.import_map.get(name) != null) {
                 const tr = self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
-                self.typeCachePut(name, null, tr);
+                if (!self.queryTripped()) self.typeCachePut(name, null, tr);
                 return tr;
             }
             return null;
@@ -24873,7 +24897,7 @@ pub const Checker = struct {
                     // identifier's node_types entry so typeOf(key_ident) returns
                     // the literal.  The key node index is always > the object
                     // literal index, so the oracle visits us first.
-                    if (ctx_preserves and pd.lhs != .none) {
+                    if (ctx_preserves and pd.lhs != .none and !self.queryTripped()) {
                         const ki = pd.lhs.toInt();
                         if (ki < self.node_types.len and self.node_types[ki].eq(TypeId.none)) {
                             self.node_types[ki] = val_ty;
@@ -33314,11 +33338,21 @@ fn declChainCheck(out_gpa: std.mem.Allocator, n: usize, opts: CheckerOpts, order
     }
     const first_display = try out_gpa.dupe(u8, try checker.typeToString(first));
     errdefer out_gpa.free(first_display);
-    if (order == .last_first_then_head_first) sweep(&checker, total);
+    const status = checker.depthLimitStatus();
+    if (order == .last_first_then_head_first) {
+        try std.testing.expect(status.incomplete());
+        try std.testing.expectEqual(ast_result.tokenStart(ast_result.nodeMainToken(last)), status.first_query_offset.?);
+        try std.testing.expect(checker.typeOf(last).eq(first));
+        try std.testing.expect(checker.depthLimitStatus().hits > status.hits);
+        try std.testing.expectEqual(status.first_query_offset, checker.depthLimitStatus().first_query_offset);
+        const before_sweep = checker.depthLimitStatus().hits;
+        sweep(&checker, total);
+        try std.testing.expectEqual(before_sweep, checker.depthLimitStatus().hits);
+    }
     return .{
         .first = first_display,
         .last = try out_gpa.dupe(u8, try checker.typeToString(checker.typeOf(last))),
-        .limit_hit = checker.depth_limit_hit,
+        .limit_hit = checker.depthLimitStatus().incomplete(),
         .errors_cached = errors_cached,
     };
 }
@@ -33374,6 +33408,39 @@ test "deep chains: a query cut by the budget leaves no truncated types cached" {
     try std.testing.expectEqual(@as(usize, 0), r.errors_cached);
     // Typed bottom-up afterwards, every link is within budget.
     try std.testing.expectEqualStrings("number", r.last);
+}
+
+test "depth limit status starts fresh when a checker is initialized for another file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const deep = try declChainSource(gpa, 512);
+    var checker: Checker = undefined;
+    for ([_][]const u8{ deep, "var x = 1;\nx;\n" }, 0..) |source, file_idx| {
+        var lex = try parser.Lexer.tokenize(gpa, source);
+        var tree = try parser.Parser.parseWithLanguage(gpa, source, lex.tokens.slice(), .ts, true);
+        var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(
+            gpa,
+            &tree,
+            .{ .is_module = true, .build_parents = true },
+        );
+        checker = try Checker.init(gpa, &tree, &sem, .{ .max_stack_bytes = 64 * 1024 });
+        defer checker.deinit();
+
+        try std.testing.expectEqual(Checker.DepthLimitStatus{}, checker.depthLimitStatus());
+        var last: NodeIndex = .none;
+        for (0..tree.nodes.len) |i| {
+            const node: NodeIndex = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) == .identifier) last = node;
+        }
+        const ty = checker.typeOf(last);
+        if (file_idx == 0) {
+            try std.testing.expect(checker.depthLimitStatus().incomplete());
+        } else {
+            try std.testing.expect(ty.eq(tymod.ID_NUMBER));
+            try std.testing.expectEqual(Checker.DepthLimitStatus{}, checker.depthLimitStatus());
+        }
+    }
 }
 
 /// Appends `tail` to a 2,000-link `var xk = xk-1` chain, queries its last

@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Added
+
+- `Checker.depthLimitStatus()` reports stack-budget cuts with a per-file count and the first affected query location. The CLI reports incomplete types on stderr, and the oracle includes a stack-limit hit count. ([#47](https://github.com/ericsssan/ez-checker/issues/47))
+
 ### Fixed
 
 - CLI text output escapes every Unicode format (Cf) character, U+206A–U+206F and the variation selectors supplement (U+E0100–U+E01EF), which were printed raw before. ([#70](https://github.com/ericsssan/ez-checker/issues/70))

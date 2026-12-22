@@ -256,6 +256,25 @@ if (types.containsAny(&checker.store, ty))    { /* any somewhere inside */ }
 if (types.isAssignableTo(&checker.store, src, dst)) { /* assignable */ }
 ```
 
+### Incomplete results
+
+After querying a file, call `checker.depthLimitStatus()`. Its `incomplete()`
+method reports whether the native-stack budget cut any queries short. The
+`hits` count includes every cut, so one query can contribute more than one.
+`first_query_offset` is the byte offset of the main token of the outermost
+query node on the first hit. It is `null` until a hit occurs.
+
+Each checker is tied to the AST passed to `Checker.init`. To reuse the same
+variable for another file, call `deinit` and assign a fresh `Checker.init`
+result. The new checker starts at zero. With a custom module resolver, read
+the status on each checker the resolver uses.
+
+An explicit `CheckerOpts.max_stack_bytes` budget is measured from the
+outermost `typeOf` call, so the host must leave at least that much native
+stack available below that point, plus `CheckerOpts.stack_margin_bytes`
+for work between checks. The default uses the remaining thread stack
+minus that margin where supported, and a fixed fallback budget elsewhere.
+
 ### `ModuleResolver`
 
 Implement this to enable cross-file type resolution:

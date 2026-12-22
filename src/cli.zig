@@ -1105,6 +1105,7 @@ pub const FileReport = struct {
     lines: LineIndex,
     entries: []const Entry,
     errors: []const Diag,
+    depth_limit: Checker.DepthLimitStatus = .{},
 };
 
 pub fn writeTypes(w: *Writer, format: Format, reports: []const FileReport) !void {
@@ -1210,6 +1211,7 @@ pub fn reportFiles(arena: Allocator, program: *Program, roots: []const *SourceFi
             .lines = lines,
             .entries = try collect(arena, u, lines),
             .errors = try errs.toOwnedSlice(arena),
+            .depth_limit = u.checker.depthLimitStatus(),
         });
     }
     return reports.toOwnedSlice(arena);
@@ -1323,6 +1325,7 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             };
             if (had_errors) status = .failure;
             try writeTypes(out, opts.format, reports);
+            for (reports) |r| try writeDepthLimitNote(err, r.display, r.depth_limit);
         },
         .type => {
             if (positionals.items.len != 1) return usageError(err, "type: expected exactly one <file>:<line>:<col>", .{});
@@ -1337,7 +1340,12 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             const off = r.lines.offset(loc.pos) orelse
                 return usageError(err, "type: {s}:{d}:{d} is outside the file", .{ loc.path, loc.pos.line, loc.pos.col });
             try writeTypeAt(out, opts.format, f.display, loc.pos, entryAt(r.entries, off));
+            try writeDepthLimitNote(err, r.display, r.depth_limit);
         },
+    }
+    var deps = program.deps.valueIterator();
+    while (deps.next()) |dep| {
+        if (dep.*) |u| try writeDepthLimitNote(err, u.file.display, u.checker.depthLimitStatus());
     }
     // Specifiers come from source text: escape control bytes.
     for (program.diags.items) |d| {
@@ -1351,6 +1359,12 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
         status = .failure;
     }
     return status;
+}
+
+fn writeDepthLimitNote(err: *Writer, display: []const u8, status: Checker.DepthLimitStatus) !void {
+    if (!status.incomplete()) return;
+    try writeText(err, display);
+    try err.print(": note: type results are incomplete (checker stack limit hit {d} times)\n", .{status.hits});
 }
 
 fn sizeFlag(a: []const u8) ?[]const u8 {
