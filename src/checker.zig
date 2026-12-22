@@ -33416,7 +33416,7 @@ test "depth limit status starts fresh when a checker is initialized for another 
     const gpa = arena.allocator();
     const deep = try declChainSource(gpa, 512);
     var checker: Checker = undefined;
-    for ([_][]const u8{ deep, "var x = 1;\nx;\n" }, 0..) |source, file_idx| {
+    for ([_][]const u8{ deep, "var x: number = 1;\nx;\n" }, 0..) |source, file_idx| {
         var lex = try parser.Lexer.tokenize(gpa, source);
         var tree = try parser.Parser.parseWithLanguage(gpa, source, lex.tokens.slice(), .ts, true);
         var sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(
@@ -33424,7 +33424,8 @@ test "depth limit status starts fresh when a checker is initialized for another 
             &tree,
             .{ .is_module = true, .build_parents = true },
         );
-        checker = try Checker.init(gpa, &tree, &sem, .{ .max_stack_bytes = 64 * 1024 });
+        const opts: CheckerOpts = if (file_idx == 0) .{ .max_stack_bytes = 64 * 1024 } else .{};
+        checker = try Checker.init(gpa, &tree, &sem, opts);
         defer checker.deinit();
 
         try std.testing.expectEqual(Checker.DepthLimitStatus{}, checker.depthLimitStatus());
