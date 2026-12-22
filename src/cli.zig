@@ -784,9 +784,21 @@ fn nodeSpanFull(a: *const Ast, node: NodeIndex) Span {
 
 /// The span reported for `node`: a declaration name is just its name token
 /// (`x` in `let x: number = 1`, `E` in `enum E {}`).
-fn reportedSpan(a: *const Ast, node: NodeIndex) Span {
+fn reportedSpan(a: *const Ast, parents: []const u32, node: NodeIndex) Span {
     return switch (a.nodeTag(node)) {
-        .identifier => tokenSpan(a, a.nodeMainToken(node)),
+        .identifier => blk: {
+            const tok = a.nodeMainToken(node);
+            // The parser anchors a private field name on the separate '#' token.
+            if (a.tokenTag(tok) == .hash and node.toInt() < parents.len) {
+                const p = parents[node.toInt()];
+                if (p < a.nodes.len) {
+                    const parent: NodeIndex = @fromBackingInt(@intCast(p));
+                    if (a.nodeTag(parent) == .property_def and a.nodeData(parent).lhs == node)
+                        break :blk nodeSpanFull(a, node);
+                }
+            }
+            break :blk tokenSpan(a, tok);
+        },
         .ts_enum_decl => blk: {
             const d = a.nodeData(node);
             if (d.lhs == .none) break :blk .{ .start = 0, .end = 0 };
@@ -912,7 +924,7 @@ pub fn collect(arena: Allocator, u: *Unit, lines: LineIndex) ![]Entry {
         if (inTypeContext(parents, a, ni)) continue;
         if (tag == .string_literal and isModuleSpecifier(parents, a, ni)) continue;
         if (tag == .identifier and (isLabel(parents, a, ni) or isConstructorKeyword(parents, a, ni))) continue;
-        const span = reportedSpan(a, ni);
+        const span = reportedSpan(a, parents, ni);
         if (span.end <= span.start or span.end > source.len) continue;
         const ty = u.checker.typeOf(ni);
         // Render as seen from this node, so named types qualify relative to it.
