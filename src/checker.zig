@@ -129,8 +129,7 @@ pub const CheckerOpts = struct {
     /// thread, leaving room for the host's frames above the outermost query and the
     /// margin.
     pub const fallback_stack_bytes: usize = 4 * 1024 * 1024;
-    /// Stack a resolver should have left to parse a module in the middle of a
-    /// query (see `Checker.canParseHere`): es-parser nests up to 400 levels.
+    /// Stack left for parsing a module.
     pub const parse_stack_bytes: usize = 4 * 1024 * 1024;
 
     pub const Target = enum {
@@ -1013,8 +1012,9 @@ pub const Checker = struct {
     /// then dropped so a later one can recover.
     /// Every reuse counts in `cut_marks`.
     trip_provisional_types: std.StringHashMapUnmanaged(TypeId) = .empty,
-    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry: a
-    /// result is free of cuts only if this did not move while computing it.
+    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry, and
+    /// cuts in other checkers of the running query: a result is free of cuts
+    /// only if this did not move while computing it.
     cut_marks: u64 = 0,
     /// Chain-link nodes whose types `prewarmSpine` stored only for the
     /// duration of the enclosing query because they were computed in a
@@ -1916,6 +1916,11 @@ pub const Checker = struct {
         }
         running_query = self;
         self.query_trips_start = self.cut_marks;
+        // Started after a cut: it can read the cut result from the checker
+        // that has it, without a cut of its own.
+        if (self.outer_query) |outer| {
+            if (outer.queryTripped()) self.cut_marks +%= 1;
+        }
         self.query_origin = origin;
         return true;
     }
@@ -1989,6 +1994,12 @@ pub const Checker = struct {
         self.depth_limit_hit = true;
         self.depth_limit_trips +%= 1;
         self.cut_marks +%= 1;
+        // The other checkers in this query must not keep what they build
+        // from it either.
+        var waiting = running_query;
+        while (waiting) |c| : (waiting = c.outer_query) {
+            if (c != self) c.cut_marks +%= 1;
+        }
     }
 
     /// The lowest frame address a query starting at `frame` may reach under

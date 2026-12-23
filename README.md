@@ -267,10 +267,13 @@ not mean that every type is complete. The `hits` count includes every cut, so
 one query can contribute more than one. `first_query_offset` is the byte
 offset of the outermost query on the first hit: the main token of its node or,
 for a query by name such as `exportedTypeOf`, of that name's declaration, or the
-name in its import (0 if the file has neither). It is `null` until a hit occurs.
+name in its import (0 for any other name, such as one bound by
+`import * as ns`). It is `null` until a hit occurs.
 
-Within one file, a type that was cut is dropped when the outermost query
-returns, so a later query that needs less stack can still complete it.
+A type that was cut is dropped when the outermost query returns, and so is
+whatever the other checkers in that query built from it, so a later query that
+needs less stack can still complete it. An imported declared type is the
+exception (see below).
 
 Each checker is tied to the AST passed to `Checker.init`. To reuse the same
 variable for another file, call `deinit` and assign a fresh `Checker.init`
@@ -338,8 +341,8 @@ checker.module_resolver = .{
 A resolver that parses modules on demand should call `Checker.canParseHere()`
 before it does, and return `null` without caching that answer when it is false.
 The CLI does the same: a dependency is parsed only while enough of the budget is
-left. A refusal counts as a cut in the importing checker, and a later query asks
-again.
+left. A refusal counts as a cut, on the checker whose query started last, and the
+checker that needed the module asks again in a later query.
 
 ---
 
