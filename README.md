@@ -270,10 +270,12 @@ for a query by name such as `exportedTypeOf`, of that name's declaration, or the
 name in its import (0 for any other name, such as one bound by
 `import * as ns`). It is `null` until a hit occurs.
 
-A type that was cut is dropped when the outermost query returns, and so is
-whatever the other checkers in that query built from it, so a later query that
-needs less stack can still complete it. An imported declared type is the
-exception (see below).
+A type that was cut, or built from one by any checker in the same query, serves
+only that query, so a later query that needs less stack can still complete it.
+The checker you asked drops such types when the outermost query returns. A
+checker of an imported module keeps them until its next use after that, so that
+the running query builds them once. An imported declared type is the exception
+(see below).
 
 Each checker is tied to the AST passed to `Checker.init`. To reuse the same
 variable for another file, call `deinit` and assign a fresh `Checker.init`

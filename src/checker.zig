@@ -994,22 +994,28 @@ pub const Checker = struct {
     /// The checker whose query on this thread asked for the current one (an
     /// importer, through its `module_resolver`), or null.
     outer_query: ?*Checker = null,
+    /// On the outermost checker: names the running query once a checker it
+    /// asked keeps cut results for it.  0 otherwise.
+    cut_query: usize = 0,
+    /// `cut_query` of the query this checker, asked by another, keeps cut
+    /// results for (see `endQuery`), or 0.
+    held_cut: usize = 0,
     /// Set once any query ran out of `CheckerOpts.max_stack_bytes` and was
     /// cut short instead of recursing further, so a host can tell that some
     /// types in this file were cut short (a pathologically deep expression or
     /// declaration chain) rather than computed.
     depth_limit_hit: bool = false,
     /// Nodes typed while the current query ran out of stack.  Their types
-    /// may be truncated, so they are kept only until the outermost query
-    /// returns (the rest of that query reuses them instead of re-tripping),
-    /// then reset to `.none` so a later query computes them afresh.
+    /// may be truncated, so they serve only the outermost query running then
+    /// (its rest reuses them instead of re-tripping) and are reset to `.none`
+    /// before any later one reads them (see `endQuery`).
     trip_provisional: std.ArrayListUnmanaged(u32) = .empty,
     /// `sym_types` entries likewise computed while the query ran out of
     /// stack, reset to `.none` with `trip_provisional`.
     trip_provisional_syms: std.ArrayListUnmanaged(u32) = .empty,
     /// Declared types of this file built from possibly cut results, under
-    /// their `type_cache` keys.  Reused until the outermost query returns,
-    /// then dropped so a later one can recover.
+    /// their `type_cache` keys.  Reused by the running outermost query and
+    /// dropped with `trip_provisional`, so a later one can recover.
     /// Every reuse counts in `cut_marks`.
     trip_provisional_types: std.StringHashMapUnmanaged(TypeId) = .empty,
     /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry, and
@@ -1820,6 +1826,7 @@ pub const Checker = struct {
     pub fn typeOf(self: *Checker, node: NodeIndex) TypeId {
         if (node == .none) return tymod.ID_ANY;
         const idx = node.toInt();
+        if (self.held_cut != 0) self.dropStaleCut();
         const cached = self.node_types[idx];
         if (!cached.eq(TypeId.none)) return cached;
         // Recursion that isn't a left-leaning chain (`f(f(f(…)))`, `var x1 =
@@ -1906,6 +1913,7 @@ pub const Checker = struct {
     /// `endQuery` on return if the result is true.
     noinline fn beginQuery(self: *Checker, frame: usize, origin: QueryOrigin) bool {
         if (self.in_query) return false;
+        if (self.held_cut != 0) self.dropStaleCut();
         self.in_query = true;
         self.outer_query = running_query;
         self.stack_limit = stackLimitFrom(frame, self.checker_opts.max_stack_bytes);
@@ -1925,17 +1933,51 @@ pub const Checker = struct {
         return true;
     }
 
-    /// End the query `beginQuery` started, and forget everything computed
-    /// from a cut result, so a later query can complete it.
+    /// End the query `beginQuery` started.  The outermost one forgets
+    /// everything computed from a cut result, so a later query can complete
+    /// it.  A checker asked by another keeps it until then, so that it is
+    /// built once per outermost query and not once per request, and forgets
+    /// it at its next use (`dropStaleCut`).  No pointer to it is kept: the
+    /// resolver may free or move it in between.
     noinline fn endQuery(self: *Checker) void {
+        if (self.outer_query) |outer| {
+            if (self.queryTripped()) {
+                const root = outermostQuery(outer);
+                if (root.cut_query == 0) root.cut_query = next_cut_query.fetchAdd(1, .monotonic);
+                self.held_cut = root.cut_query;
+            }
+        } else {
+            self.dropCut();
+            self.cut_query = 0;
+        }
+        running_query = self.outer_query;
+        self.outer_query = null;
+        self.in_query = false;
+    }
+
+    var next_cut_query: std.atomic.Value(usize) = .init(1);
+
+    fn outermostQuery(query: *Checker) *Checker {
+        var c = query;
+        while (c.outer_query) |o| c = o;
+        return c;
+    }
+
+    /// Forget the cut results kept for an outermost query that has returned.
+    noinline fn dropStaleCut(self: *Checker) void {
+        if (running_query) |q| {
+            if (outermostQuery(q).cut_query == self.held_cut) return;
+        }
+        self.dropCut();
+    }
+
+    fn dropCut(self: *Checker) void {
         for (self.trip_provisional.items) |p| self.node_types[p] = TypeId.none;
         self.trip_provisional.clearRetainingCapacity();
         for (self.trip_provisional_syms.items) |p| self.sym_types[p] = TypeId.none;
         self.trip_provisional_syms.clearRetainingCapacity();
         self.dropProvisionalTypes();
-        running_query = self.outer_query;
-        self.outer_query = null;
-        self.in_query = false;
+        self.held_cut = 0;
     }
 
     /// For a `ModuleResolver` that parses modules on demand: whether enough of
@@ -34457,7 +34499,8 @@ test "stack cache: an import cut in its module is kept, through a chain of modul
     const top = &files[files.len - 1];
     _ = top.checker.typeOf(top.nth(.array_literal, 0));
     for (links) |link| try std.testing.expectEqual(2, link.calls);
-    try std.testing.expectEqual(2, leaf.checker.depthLimitStatus().hits);
+    // `B` reads what was cut for `A` in the same query, without a second cut.
+    try std.testing.expectEqual(1, leaf.checker.depthLimitStatus().hits);
     for (&files) |*f| try std.testing.expect(!f.checker.depthLimitStatus().incomplete());
 
     // Later queries ask and copy nothing, and keep the first answer even once
@@ -34471,6 +34514,78 @@ test "stack cache: an import cut in its module is kept, through a chain of modul
     const recovered = leaf.checker.exportedTypeOf("A").?;
     try std.testing.expectEqual(tymod.ID_NUMBER, try testPropType(&leaf.checker, recovered, "v"));
     for (links) |link| try std.testing.expectEqual(2, link.calls);
+}
+
+/// Resolves every imported value from one other checker.  Gives up past
+/// `limit` requests, so that work growing with each path ends the test early.
+const StackTestValueResolver = struct {
+    next: *Checker,
+    calls: *usize,
+    limit: usize,
+
+    fn resolve(ctx: *anyopaque, _: []const u8, _: []const u8, name: []const u8, store: *TypeStore, _: std.mem.Allocator) ?TypeId {
+        const self: *StackTestValueResolver = @ptrCast(@alignCast(ctx));
+        self.calls.* += 1;
+        if (self.calls.* > self.limit) return null;
+        const id = self.next.exportedValueTypeOf(name) orelse return null;
+        return store.cloneTypeInto(&self.next.store, id, 0) catch null;
+    }
+
+    fn noType(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: *TypeStore, _: std.mem.Allocator) ?TypeId {
+        return null;
+    }
+
+    fn source(_: *anyopaque, _: []const u8, _: []const u8) ?[]const u8 {
+        return null;
+    }
+
+    fn resolver(self: *StackTestValueResolver) ModuleResolver {
+        return .{ .ctx = self, .resolve_fn = noType, .module_source_fn = source, .resolve_value_fn = resolve };
+    }
+};
+
+test "stack cache: modules cut in one query are built once, not once per path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each module asks for both exports of the next one in both of its own.
+    const links = 30;
+    // Room for all of them, and still too little for the root's own chain.
+    const budget = 4 * 1024 * 1024;
+    var files: [links + 1]StackTestFile = undefined;
+    var resolvers: [links + 1]StackTestValueResolver = undefined;
+    var calls: usize = 0;
+    try files[0].init(a, "export const a = 1; export const b = 2;", budget);
+    for (1..links + 1) |i| {
+        try files[i].init(a, "import { a as p, b as q } from './next'; export const a = p + q; export const b = q + p;", budget);
+    }
+    var root: StackTestFile = undefined;
+    try root.init(a, try std.mem.concat(a, u8, &.{
+        "import { a, b } from './top';\n",
+        try declChainSource(a, 1200),
+        "[x1199, a, b];",
+    }), budget);
+    defer root.deinit();
+    defer for (&files) |*f| f.deinit();
+    for (1..links + 1) |i| {
+        resolvers[i] = .{ .next = &files[i - 1].checker, .calls = &calls, .limit = 10 * links };
+        files[i].checker.module_resolver = resolvers[i].resolver();
+        files[i].checker.file_path = "/p/m.ts";
+    }
+    var top: StackTestValueResolver = .{ .next = &files[links].checker, .calls = &calls, .limit = 10 * links };
+    root.checker.module_resolver = top.resolver();
+    root.checker.file_path = "/p/main.ts";
+
+    _ = root.checker.typeOf(root.nth(.array_literal, 0));
+    try std.testing.expect(root.checker.depthLimitStatus().incomplete());
+    // One request per use of an import: two here, four in each module.
+    try std.testing.expectEqual(2 + 4 * links, calls);
+    // A module asked directly afterwards reads nothing from that query.
+    const sum = files[1].nth(.add, 0);
+    try std.testing.expect(!files[1].checker.node_types[sum.toInt()].eq(TypeId.none));
+    calls = 0;
+    _ = files[1].checker.typeOf(sum);
+    try std.testing.expectEqual(2, calls);
 }
 
 test "stack cache: a contextual property key is not kept by a cut query" {
