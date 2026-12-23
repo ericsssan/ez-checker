@@ -494,6 +494,7 @@ pub const Options = struct {
 
 pub const Stats = struct {
     files_seen: u64 = 0,
+    depth_limit_hits: u64 = 0,
     sections_seen: u64 = 0,
     sections_eval: u64 = 0,
     sections_noncode: u64 = 0,
@@ -850,6 +851,12 @@ pub fn run(opts: Options) !Result {
                 const r = evalSectionFull(fa, unit.sec, lang, comp_opts, &coll, names_buf[0..names_n], uctx, unit.file_path);
                 accumulateResultN(&stats, r, lang, comp_opts, unit.section_count);
             }
+            if (mctx) |mc| {
+                var modules = mc.cache.valueIterator();
+                while (modules.next()) |module| {
+                    if (module.*) |cm| stats.depth_limit_hits += cm.checker.depthLimitStatus().hits;
+                }
+            }
         }
     }
 
@@ -873,6 +880,7 @@ fn accumulateResult(stats: *Stats, r: SecResult, lang: Language, comp_opts: Comp
 }
 
 fn accumulateResultN(stats: *Stats, r: SecResult, lang: Language, comp_opts: CompilerOpts, n: usize) void {
+    stats.depth_limit_hits += r.depth_limit_hits;
     switch (r.status) {
         .errored => {
             stats.sections_errored += n;
@@ -2200,6 +2208,7 @@ fn nodeSpanFull(a: *const Ast, node: NodeIndex) Span {
 const Status = enum { ok, errored };
 
 const SecResult = struct {
+    depth_limit_hits: u64 = 0,
     status: Status = .ok,
     // All-types (primary metric)
     seen: u32 = 0,
@@ -2626,6 +2635,7 @@ fn evalSectionInner(arena: std.mem.Allocator, sec: Section, lang: Language, chec
             if (coll.snap) |sw| sw.writeRow(coll.current_file, sec.name, e.line, e.expr, want, got_norm, "wrong");
         }
     }
+    res.depth_limit_hits = checker.depthLimitStatus().hits;
     return res;
 }
 
@@ -2671,6 +2681,7 @@ pub fn printReport(res: Result) void {
     std.debug.print("   ├─ non-code skip   : {d}  (.json / no extension)\n", .{s.sections_noncode});
     std.debug.print("   ├─ too-large skip  : {d}  (reconstructed source > 512 KiB)\n", .{s.sections_large});
     std.debug.print("   └─ pipeline errors : {d}\n", .{s.sections_errored});
+    std.debug.print(" checker stack hits   : {d}\n", .{s.depth_limit_hits});
     std.debug.print("──────────────────────────────────────────────────────────────\n", .{});
     std.debug.print(" ALL-TYPES conformance (primary metric)\n", .{});
     std.debug.print("   baseline expressions : {d}\n", .{s.seen});
@@ -3191,5 +3202,49 @@ test "oracle: TypeScript corpus conformance (ratchet)" {
             "IMPROVED — bump oracle/baseline.lock: match_min={d} wrong_max={d} prim_match_min={d}\n",
             .{ s.match, s.wrong, s.prim_match },
         );
+    }
+}
+
+/// `run` on a 2 MiB thread, whose stack a 1,000-link declaration chain uses
+/// up in Debug.
+fn sweepOnSmallStack(opts: Options, out: *anyerror!Result) void {
+    out.* = run(opts);
+}
+
+test "oracle counts stack cuts in checked sections and in imported modules" {
+    if (@import("builtin").mode != .debug) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var chain: std.ArrayList(u8) = .empty;
+    try chain.appendSlice(a, "var x0 = 1;\n");
+    for (1..1000) |i| try chain.print(a, "var x{d} = x{d};\n", .{ i, i - 1 });
+    // The first file is cut in its own section.  The second types the chain
+    // from its head there, and is cut only when `main.ts` imports it.
+    const head = "//// [tests/cases/compiler/t.ts] ////\n\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "section.types", .data = try std.mem.concat(a, u8, &.{
+        head, "=== a.ts ===\nx999;\n>x999 : number\n\n", chain.items,
+    }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "module.types", .data = try std.mem.concat(a, u8, &.{
+        head,
+        "=== dep.ts ===\n",
+        chain.items,
+        "export class T { v = x999 }\n\n",
+        "=== main.ts ===\nimport { T } from './dep';\ndeclare const t: T;\nt.v;\n>t.v : number\n",
+    }) });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_][]const u8{ "section", "module" }) |name| {
+        var result: anyerror!Result = error.NotRun;
+        const th = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, sweepOnSmallStack, .{
+            Options{ .ref = .{ .name = "test", .format = .tsgo, .dirs = &.{dir}, .ts_root = null }, .filter = name },
+            &result,
+        });
+        th.join();
+        var r = try result;
+        defer r.deinit();
+        try std.testing.expectEqual(1, r.stats.depth_limit_hits);
     }
 }

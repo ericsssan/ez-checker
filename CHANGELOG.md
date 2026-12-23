@@ -4,8 +4,13 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Added
+
+- `Checker.depthLimitStatus()` reports stack-budget cuts with a per-file count and the first affected query location. The CLI reports incomplete types on stderr, and the oracle includes a stack-limit hit count. ([#47](https://github.com/ericsssan/ez-checker/issues/47))
+
 ### Fixed
 
+- A declared type cut short by the stack budget while it was built outside a `typeOf` query (`exportedTypeOf`, `resolveDeclaredTypePub`) is no longer kept, so a later query can complete it. Within a query it is built once and reused instead of being rebuilt at every reference. ([#47](https://github.com/ericsssan/ez-checker/issues/47))
 - CLI text output escapes every Unicode format (Cf) character, U+206A–U+206F and the variation selectors supplement (U+E0100–U+E01EF), which were printed raw before. ([#70](https://github.com/ericsssan/ez-checker/issues/70))
 - The import disk fallback opens a file by its checked real path with O_NOFOLLOW on every component, so a directory swapped for a symlink after the root check can no longer make it read a file outside the root. ([#70](https://github.com/ericsssan/ez-checker/issues/70))
 - Display names built for `typeof X` types are pooled once per distinct name, so re-checking the same code in a long-running host no longer grows memory on every call. ([#46](https://github.com/ericsssan/ez-checker/issues/46))
@@ -15,6 +20,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Changed
 
+- `Checker.depth_limit_trips` and `Checker.query_trips_start` are now `u64` (were `u32`). ([#47](https://github.com/ericsssan/ez-checker/issues/47))
 - es_parser bumped to v0.2.15, which no longer leaks diagnostics from speculative TS parses (es-parser #124). The fuzz smoke test now runs every seed on `std.testing.allocator` instead of an arena, so parser and checker leaks both fail it. Both dependencies are clean fetches of tagged releases with no local patches, and the stale es_parser 0.2.14 and zbc 0.1.3 vendored copies are removed. ([#26](https://github.com/ericsssan/ez-checker/issues/26), [#27](https://github.com/ericsssan/ez-checker/issues/27))
 - zbc bumped to 0.1.4, the version es_parser v0.2.15 pins, fetched from the release tarball (`archive/refs/tags/v0.1.4.tar.gz`). Note: the zbc git tag `v0.1.4` resolves to a commit whose `build.zig.zon` says version 0.2.0 and hashes differently, so it does not match the tarball es_parser pins; ez-checker uses the tarball URL so both resolve to one package.
 - es-parser now rejects nesting deeper than 400 levels with a `maximum nesting depth` diagnostic. The deep-chain tests use 350-deep `?:` and `=` chains, assert the parser error at 2,000, and reach the checker's stack-limit cut through a 5,000-link declaration chain instead of 5,000 nested calls. Conformance improved slightly (match +19, wrong −18); ratchet floors raised.

@@ -724,3 +724,59 @@ test "output: C1 controls and bidi overrides are escaped in text" {
     try testing.expect(std.mem.indexOfScalar(u8, t2.out, 0x1b) == null);
     try testing.expect(std.mem.indexOfScalar(u8, t2.out, 0x9b) == null);
 }
+
+/// `cli.run` on a 2 MiB thread, whose stack a 1,000-link declaration chain
+/// uses up in Debug.  A null `err` is a stderr that fails every write.
+fn runOnSmallStack(a: std.mem.Allocator, args: []const []const u8, err: ?*std.Io.Writer.Allocating) ![]const u8 {
+    const Job = struct {
+        fn go(gpa: std.mem.Allocator, argv: []const []const u8, o: *std.Io.Writer, e: *std.Io.Writer, res: *anyerror!cli.ExitCode) void {
+            res.* = cli.run(gpa, testing.io, argv, o, e);
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    var failing: std.Io.Writer = .failing;
+    var res: anyerror!cli.ExitCode = .failure;
+    const th = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, Job.go, .{
+        a, args, &out.writer, if (err) |e| &e.writer else &failing, &res,
+    });
+    th.join();
+    try testing.expectEqual(.ok, try res);
+    return out.written();
+}
+
+test "run: one stack note per file, and a failed stderr write loses nothing" {
+    if (@import("builtin").mode != .debug) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dep_src: std.ArrayList(u8) = .empty;
+    try dep_src.appendSlice(a, "x999;\nvar x0 = 1;\n");
+    for (1..1000) |i| try dep_src.print(a, "var x{d} = x{d};\n", .{ i, i - 1 });
+    try dep_src.appendSlice(a, "export class T { v = x999 }\n");
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "dep.ts", .source = dep_src.items },
+        .{ .name = "main.ts", .source = "import { T } from './dep'; declare const t: T; t.v;" },
+    });
+    const dep = try std.fs.path.join(a, &.{ dir, "dep.ts" });
+    const main_file = try std.fs.path.join(a, &.{ dir, "main.ts" });
+    const at_dep = try std.fmt.allocPrint(a, "{s}:1:1", .{dep});
+
+    // Named, imported, and both (checked once each way): always one note.
+    const cases = [_]struct { args: []const []const u8, count: []const u8 }{
+        .{ .args = &.{ "types", "--json", dep }, .count = "1 time" },
+        .{ .args = &.{ "type", "--json", at_dep }, .count = "1 time" },
+        .{ .args = &.{ "types", "--json", main_file }, .count = "1 time" },
+        .{ .args = &.{ "types", "--json", main_file, dep }, .count = "2 times" },
+    };
+    for (cases) |case| {
+        var err: std.Io.Writer.Allocating = .init(a);
+        const out = try runOnSmallStack(a, case.args, &err);
+        const note = try std.fmt.allocPrint(a, "dep.ts: note: type results are incomplete (checker stack limit hit {s})\n", .{case.count});
+        try testing.expect(std.mem.endsWith(u8, err.written(), note));
+        try testing.expectEqual(1, std.mem.count(u8, err.written(), "\n"));
+        try testing.expect(out.len > 0);
+        try testing.expectEqualStrings(out, try runOnSmallStack(a, case.args, null));
+    }
+}
