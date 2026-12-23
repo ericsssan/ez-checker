@@ -780,3 +780,136 @@ test "run: one stack note per file, and a failed stderr write loses nothing" {
         try testing.expectEqualStrings(out, try runOnSmallStack(a, case.args, null));
     }
 }
+
+test "a dependency is parsed only while enough of the budget is left" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Typing the last link first cuts the chain at its deep end, and only
+    // then, still deep, asks for the first `t.v`.
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "import { T } from './dep';\ndeclare const t: T;\nt.v;\nvar x0 = [1];\n");
+    for (1..1200) |i| try src.print(a, "var x{d} = [x{d}, t.v];\n", .{ i, i - 1 });
+    var program = cli.Program.init(a, null, .{});
+    const main_file = try program.addFile("main.ts", "/p/main.ts", src.items);
+    _ = try program.addFile("dep.ts", "/p/dep.ts", "export interface T { v: number }");
+    const u = try program.analyze(main_file);
+    u.checker.checker_opts.max_stack_bytes = 512 * 1024;
+    var first: ?u32 = null;
+    var last: ?u32 = null;
+    for (0..@intCast(u.ast.nodes.len)) |i| {
+        const tag = u.ast.nodeTag(@fromBackingInt(@intCast(i)));
+        if (tag == .member_expr and first == null) first = @intCast(i);
+        if (tag == .array_literal) last = @intCast(i);
+    }
+
+    _ = u.checker.typeOf(@fromBackingInt(last.?));
+    try testing.expectEqual(0, program.deps.count());
+    const cut = u.checker.depthLimitStatus();
+    try testing.expect(cut.incomplete());
+
+    // A query with room loads it, and adds no cut.
+    const ty = u.checker.typeOf(@fromBackingInt(first.?));
+    try testing.expectEqualStrings("number", try u.checker.typeToString(ty));
+    try testing.expectEqual(1, program.deps.count());
+    try testing.expectEqual(cut, u.checker.depthLimitStatus());
+}
+
+test "run: a cut in an import cycle is not kept by the files waiting on it" {
+    if (@import("builtin").mode != .debug) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `p` is first asked for at the deep end of the chain, where `c.ts` is not
+    // parsed for `a.ts`'s `u`; `s` is asked for again with room.
+    var main_src: std.ArrayList(u8) = .empty;
+    try main_src.appendSlice(a, "w;\nx15;\ns;\nvar x0 = p;\n");
+    for (1..16) |i| try main_src.print(a, "var x{d} = [x{d}];\n", .{ i, i - 1 });
+    try main_src.appendSlice(a, "import { p, s, w } from './a';\n");
+    const dir = try tmpProject(&tmp, a, &.{
+        .{ .name = "c.ts", .source = "export interface T { v: number }\n" },
+        .{ .name = "a.ts", .source = "import { q, one } from './b'; import { T } from './c'; declare const u: T;\n" ++
+            "export const w = one; export const r = u.v; export const p = q; export const s = u.v;\n" },
+        .{ .name = "b.ts", .source = "import { r } from './a'; export const one = 1; export const q = r;\n" },
+        .{ .name = "main.ts", .source = main_src.items },
+    });
+    var err: std.Io.Writer.Allocating = .init(a);
+    const out = try runOnSmallStack(a, &.{ "types", try std.fs.path.join(a, &.{ dir, "main.ts" }) }, &err);
+    // The chain did reach the dependencies with too little room.
+    try testing.expect(err.written().len > 0);
+    try testing.expect(std.mem.indexOf(u8, out, "s : number") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "s : any") == null);
+}
+
+test "a cut in a dependency of a dependency is not kept by the importer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // At some depths the chain's deep end asks for `v` with room enough for
+    // `a.ts` but not for `b.ts` behind it.
+    for (1..160) |depth| {
+        var run = std.heap.ArenaAllocator.init(testing.allocator);
+        defer run.deinit();
+        const a = run.allocator();
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, "import { v } from './a';\nvar x0 = [v];\n");
+        for (1..depth + 1) |i| try src.print(a, "var x{d} = [x{d}, v];\n", .{ i, i - 1 });
+        var program = cli.Program.init(a, null, .{});
+        const main_file = try program.addFile("main.ts", "/p/main.ts", src.items);
+        _ = try program.addFile("a.ts", "/p/a.ts", "import { w } from './b';\nexport const v = { n: w, k: 1 };");
+        _ = try program.addFile("b.ts", "/p/b.ts", "export const w = [1];");
+        const u = try program.analyze(main_file);
+        u.checker.checker_opts.max_stack_bytes = 512 * 1024;
+        var first: ?u32 = null;
+        var last: ?u32 = null;
+        for (0..@intCast(u.ast.nodes.len)) |i| {
+            if (u.ast.nodeTag(@fromBackingInt(@intCast(i))) != .array_literal) continue;
+            if (first == null) first = @intCast(i);
+            last = @intCast(i);
+        }
+        _ = u.checker.typeOf(@fromBackingInt(last.?));
+        const ty = u.checker.typeOf(@fromBackingInt(first.?));
+        testing.expectEqualStrings("{ n: number[]; k: number; }[]", try u.checker.typeToString(ty)) catch |e| {
+            std.debug.print("depth {d}, hits {d}\n", .{ depth, u.checker.depthLimitStatus().hits });
+            return e;
+        };
+    }
+}
+
+test "a dependency first asked after a cut does not keep what it reads from it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `d` is cut in `b.ts`, which only then asks `c.ts` for `y`; `c.ts` asks
+    // back for that same `d`.
+    var b_src: std.ArrayList(u8) = .empty;
+    try b_src.appendSlice(a, "import { y } from './c';\nvar x0 = [1];\n");
+    for (1..30) |i| try b_src.print(a, "var x{d} = [x{d}];\n", .{ i, i - 1 });
+    try b_src.appendSlice(a, "export const d = x29;\nexport const x = [d, y];\n");
+    var program = cli.Program.init(a, null, .{});
+    const main_file = try program.addFile("main.ts", "/p/main.ts", "import { x } from './b';\nimport { y } from './c';\n[x];\n[y];\n");
+    _ = try program.addFile("b.ts", "/p/b.ts", b_src.items);
+    _ = try program.addFile("c.ts", "/p/c.ts", "import { d } from './b';\nexport const y = d;");
+    const u = try program.analyze(main_file);
+    u.checker.checker_opts.max_stack_bytes = 512 * 1024;
+    var arrays: [2]u32 = undefined;
+    var n: usize = 0;
+    for (0..@intCast(u.ast.nodes.len)) |i| {
+        if (u.ast.nodeTag(@fromBackingInt(@intCast(i))) != .array_literal) continue;
+        arrays[n] = @intCast(i);
+        n += 1;
+    }
+    _ = u.checker.typeOf(@fromBackingInt(arrays[0]));
+    try testing.expect(program.deps.get("/p/b.ts").?.?.checker.depthLimitStatus().incomplete());
+    try testing.expect(program.deps.get("/p/c.ts") != null);
+
+    u.checker.checker_opts.max_stack_bytes = null;
+    const ty = u.checker.typeOf(@fromBackingInt(arrays[1]));
+    // 30 arrays around `number`, inside `[y]`.
+    var elem = ty;
+    var levels: usize = 0;
+    while (u.checker.store.get(elem).kind == .array_t) : (levels += 1) elem = u.checker.store.idsOf(u.checker.store.get(elem).list_data)[0];
+    try testing.expectEqualStrings("number", try u.checker.typeToString(elem));
+    try testing.expectEqual(31, levels);
+}
