@@ -1945,6 +1945,9 @@ pub const Checker = struct {
                 const root = outermostQuery(outer);
                 if (root.cut_query == 0) root.cut_query = next_cut_query.fetchAdd(1, .monotonic);
                 self.held_cut = root.cut_query;
+                // It can answer the next importer from these without a cut,
+                // so tell this one what it read.
+                outer.cut_marks +%= 1;
             }
         } else {
             self.dropCut();

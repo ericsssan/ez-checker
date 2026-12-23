@@ -286,7 +286,7 @@ resolver, read the status on each checker the resolver uses: an importing
 checker can return a type that was cut in a dependency while its own status
 reports zero hits. Even a small dependency can be cut, when the importer first
 asks for it deep in its own stack. The importer asks for each imported declared
-type once and keeps the answer, so it does not pick up a type the dependency
+type once and keeps what it resolves to, so it does not pick up a type the dependency
 completes later (imported values can be asked for again). To ask again, create
 new checkers for every module between the importer and the one that was cut, not
 only a new importer.
