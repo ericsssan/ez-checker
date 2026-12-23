@@ -3204,3 +3204,47 @@ test "oracle: TypeScript corpus conformance (ratchet)" {
         );
     }
 }
+
+/// `run` on a 2 MiB thread, whose stack a 1,000-link declaration chain uses
+/// up in Debug.
+fn sweepOnSmallStack(opts: Options, out: *anyerror!Result) void {
+    out.* = run(opts);
+}
+
+test "oracle counts stack cuts in checked sections and in imported modules" {
+    if (@import("builtin").mode != .debug) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var chain: std.ArrayList(u8) = .empty;
+    try chain.appendSlice(a, "var x0 = 1;\n");
+    for (1..1000) |i| try chain.print(a, "var x{d} = x{d};\n", .{ i, i - 1 });
+    // The first file is cut in its own section.  The second types the chain
+    // from its head there, and is cut only when `main.ts` imports it.
+    const head = "//// [tests/cases/compiler/t.ts] ////\n\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "section.types", .data = try std.mem.concat(a, u8, &.{
+        head, "=== a.ts ===\nx999;\n>x999 : number\n\n", chain.items,
+    }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "module.types", .data = try std.mem.concat(a, u8, &.{
+        head,
+        "=== dep.ts ===\n",
+        chain.items,
+        "export class T { v = x999 }\n\n",
+        "=== main.ts ===\nimport { T } from './dep';\ndeclare const t: T;\nt.v;\n>t.v : number\n",
+    }) });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_][]const u8{ "section", "module" }) |name| {
+        var result: anyerror!Result = error.NotRun;
+        const th = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, sweepOnSmallStack, .{
+            Options{ .ref = .{ .name = "test", .format = .tsgo, .dirs = &.{dir}, .ts_root = null }, .filter = name },
+            &result,
+        });
+        th.join();
+        var r = try result;
+        defer r.deinit();
+        try std.testing.expectEqual(1, r.stats.depth_limit_hits);
+    }
+}

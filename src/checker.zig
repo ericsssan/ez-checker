@@ -106,8 +106,9 @@ pub const CheckerOpts = struct {
     /// outermost `typeOf` call.  A query that would nest deeper (a
     /// pathologically deep expression or declaration chain) is cut short
     /// instead of overflowing the stack, as reported by `Checker.depthLimitStatus`.
-    /// The part that would have nested past the budget is typed `error` (an enclosing expression may then show its un-nested type), and
-    /// a guard too long to fold leaves its operand un-narrowed.
+    /// The part that would have nested past the budget is typed `error`, and
+    /// the enclosing expression may show its un-nested type. A guard too
+    /// long to fold leaves its operand un-narrowed.
     ///
     /// `null` (the default) uses the whole stack of the calling thread, less
     /// `stack_margin_bytes`, where the thread's stack bounds can be read
@@ -996,6 +997,17 @@ pub const Checker = struct {
     /// `sym_types` entries likewise computed while the query ran out of
     /// stack, reset to `.none` with `trip_provisional`.
     trip_provisional_syms: std.ArrayListUnmanaged(u32) = .empty,
+    /// Declared types of this file built from possibly cut results, under
+    /// their `type_cache` keys.  Reused until the outermost `typeOf` or
+    /// declared-type build returns, then dropped so a later one can recover.
+    /// Every reuse counts in `cut_marks`.
+    trip_provisional_types: std.StringHashMapUnmanaged(TypeId) = .empty,
+    /// Nesting of `resolveDeclaredTypeIn` builds, which can start outside a
+    /// `typeOf` query (`exportedTypeOf`).
+    decl_build_depth: u32 = 0,
+    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry: a
+    /// result is free of cuts only if this did not move while computing it.
+    cut_marks: u64 = 0,
     /// Chain-link nodes whose types `prewarmSpine` stored only for the
     /// duration of the enclosing query because they were computed in a
     /// state where `typeOf` doesn't normally persist results.  Cleared (back
@@ -1012,7 +1024,7 @@ pub const Checker = struct {
     depth_limit_trips: u64 = 0,
     query_node: NodeIndex = .none,
     first_cut_offset: ?u32 = null,
-    /// `depth_limit_trips` when the current outermost `typeOf` started.  Once
+    /// `cut_marks` when the current outermost `typeOf` started. Once
     /// it differs, anything computed in this query may have read a cut
     /// (provisional) result, so caches that outlive the query skip it.
     query_trips_start: u64 = 0,
@@ -1557,6 +1569,8 @@ pub const Checker = struct {
         self.spine_provisional.deinit(self.gpa);
         self.trip_provisional.deinit(self.gpa);
         self.trip_provisional_syms.deinit(self.gpa);
+        self.dropProvisionalTypes();
+        self.trip_provisional_types.deinit(self.gpa);
         self.chain_run_top.deinit(self.gpa);
         self.narrow_spine_memo.deinit(self.gpa);
         self.member_spine_memo.deinit(self.gpa);
@@ -1798,7 +1812,7 @@ pub const Checker = struct {
         const outermost = self.type_of_depth == 0;
         if (outermost) {
             self.stack_limit = stackLimitFrom(@frameAddress(), self.checker_opts.max_stack_bytes);
-            self.query_trips_start = self.depth_limit_trips;
+            self.query_trips_start = self.cut_marks;
             self.query_node = node;
         } else if (self.stackExhausted()) {
             return tymod.ID_ERROR;
@@ -1810,6 +1824,7 @@ pub const Checker = struct {
             self.trip_provisional.clearRetainingCapacity();
             for (self.trip_provisional_syms.items) |p| self.sym_types[p] = TypeId.none;
             self.trip_provisional_syms.clearRetainingCapacity();
+            if (self.decl_build_depth == 0) self.dropProvisionalTypes();
         };
         // Mark in-progress before recursing so a cyclic expression (e.g.
         // `static bar = A.foo + 1` where resolving `A`'s static side needs
@@ -1878,7 +1893,7 @@ pub const Checker = struct {
     /// True when the current query has been cut short anywhere so far: its
     /// results may be (or depend on) truncated types and must not outlive it.
     fn queryTripped(self: *const Checker) bool {
-        return self.type_of_depth > 0 and self.depth_limit_trips != self.query_trips_start;
+        return self.type_of_depth > 0 and self.cut_marks != self.query_trips_start;
     }
 
     /// True once the current query has used up `CheckerOpts.max_stack_bytes`
@@ -1894,6 +1909,7 @@ pub const Checker = struct {
         }
         self.depth_limit_hit = true;
         self.depth_limit_trips +%= 1;
+        self.cut_marks +%= 1;
         return true;
     }
 
@@ -19355,6 +19371,43 @@ pub const Checker = struct {
         gop.value_ptr.* = val;
     }
 
+    /// Store a finished declared-type build that started at `marks_before`.
+    /// One that may have read a cut result is kept only provisionally.
+    fn finishDeclaredType(self: *Checker, name: []const u8, scope: ?[]const u8, val: TypeId, marks_before: u64) void {
+        // Outside a `typeOf` query, `queryTripped` cannot see the cuts of the
+        // queries nested in this build.
+        if (!self.queryTripped() and self.cut_marks == marks_before) {
+            self.typeCachePut(name, scope, val);
+            return;
+        }
+        self.typeCacheRemove(name, scope);
+        var kb: [384]u8 = undefined;
+        const key = typeCacheKey(&kb, name, scope) orelse return;
+        const owned = self.gpa.dupe(u8, key) catch return;
+        const gop = self.trip_provisional_types.getOrPut(self.gpa, owned) catch {
+            self.gpa.free(owned);
+            return;
+        };
+        if (gop.found_existing) self.gpa.free(owned);
+        gop.value_ptr.* = val;
+    }
+
+    fn provisionalType(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
+        if (self.trip_provisional_types.count() == 0) return null;
+        var kb: [384]u8 = undefined;
+        const key = typeCacheKey(&kb, name, scope) orelse return null;
+        const val = self.trip_provisional_types.get(key) orelse return null;
+        self.cut_marks +%= 1;
+        return val;
+    }
+
+    fn dropProvisionalTypes(self: *Checker) void {
+        if (self.trip_provisional_types.count() == 0) return;
+        var keys = self.trip_provisional_types.keyIterator();
+        while (keys.next()) |k| self.gpa.free(k.*);
+        self.trip_provisional_types.clearRetainingCapacity();
+    }
+
     fn typeCacheRemove(self: *Checker, name: []const u8, scope: ?[]const u8) void {
         var kb: [384]u8 = undefined;
         const key = typeCacheKey(&kb, name, scope) orelse return;
@@ -19386,8 +19439,15 @@ pub const Checker = struct {
     /// One cache, one recursion sentinel, one build dispatch.
     fn resolveDeclaredTypeIn(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
         if (self.typeCacheGet(name, scope)) |cached| return cached; // resolved or recursion sentinel
+        if (self.provisionalType(name, scope)) |cut| return cut;
         // `interface Ik extends Ik-1` / alias links nest one build per level.
         if (self.stackExhausted()) return null;
+        const marks_before = self.cut_marks;
+        self.decl_build_depth += 1;
+        defer {
+            self.decl_build_depth -= 1;
+            if (self.decl_build_depth == 0 and self.type_of_depth == 0) self.dropProvisionalTypes();
+        }
 
         if (scope) |s| {
             // SCOPED build: the chosen scope's first interface/class declaration,
@@ -19405,16 +19465,18 @@ pub const Checker = struct {
                     return null;
                 },
             };
-            // Built from possibly cut-short types: don't keep it past this query.
-            if (self.queryTripped()) self.typeCacheRemove(name, scope) else self.typeCachePut(name, scope, result);
+            self.finishDeclaredType(name, scope, result, marks_before);
             return result;
         }
 
         // AMBIENT build.
         const decl = self.decl_index.primaryDecl(name) orelse {
-            // Not declared locally — try cross-file import resolution.
+            // Not declared locally — try cross-file import resolution.  The
+            // answer is kept for good even when a stack budget cut it: asking
+            // again per query copies the type each time, and multiplies the
+            // work through every module in between.
             if (self.resolveImportedType(name)) |imported| {
-                if (!self.queryTripped()) self.typeCachePut(name, null, imported);
+                self.typeCachePut(name, null, imported);
                 return imported;
             }
             // Name is imported but module resolution failed → preserve as type_ref
@@ -19422,7 +19484,7 @@ pub const Checker = struct {
             // `() => ImportedType` rather than `() => any`.
             if (self.import_map.get(name) != null) {
                 const tr = self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
-                if (!self.queryTripped()) self.typeCachePut(name, null, tr);
+                self.typeCachePut(name, null, tr);
                 return tr;
             }
             return null;
@@ -19474,7 +19536,7 @@ pub const Checker = struct {
                 return null;
             },
         };
-        if (self.queryTripped()) self.typeCacheRemove(name, null) else self.typeCachePut(name, null, result);
+        self.finishDeclaredType(name, null, result, marks_before);
         return result;
     }
 
@@ -34054,4 +34116,250 @@ test "Checker: literalBigint keeps a literal type when pooling its normalised na
             break;
         }
     }
+}
+
+const StackTestFile = struct {
+    tree: Ast,
+    sem: SemanticResult,
+    checker: Checker,
+
+    fn init(self: *StackTestFile, a: std.mem.Allocator, source: []const u8, budget: ?usize) !void {
+        var lex = try parser.Lexer.tokenizeWithLanguage(a, source, .ts);
+        self.tree = try parser.Parser.parseWithLanguage(a, source, lex.tokens.slice(), .ts, true);
+        self.sem = try parser.semantic.SemanticAnalyzer.analyzeWithOptions(a, &self.tree, .{
+            .is_module = true,
+            .build_parents = true,
+        });
+        self.checker = try Checker.init(a, &self.tree, &self.sem, .{ .max_stack_bytes = budget });
+    }
+
+    fn deinit(self: *StackTestFile) void {
+        self.checker.deinit();
+    }
+
+    fn nth(self: *const StackTestFile, tag: ast.Node.Tag, index: usize) NodeIndex {
+        var remaining = index;
+        for (0..self.tree.nodes.len) |i| {
+            const node: NodeIndex = @fromBackingInt(@intCast(i));
+            if (self.tree.nodeTag(node) != tag) continue;
+            if (remaining == 0) return node;
+            remaining -= 1;
+        }
+        unreachable;
+    }
+};
+
+/// Lets `c` finish its declaration chain: no budget, then a sweep from the head.
+fn liftBudgetAndSweep(file: *StackTestFile) void {
+    file.checker.checker_opts.max_stack_bytes = null;
+    for (1..file.tree.nodes.len) |n| _ = file.checker.typeOf(@fromBackingInt(@intCast(n)));
+}
+
+test "stack cache: an interface cut outside typeOf recovers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "const x0 = 1;\n");
+    for (1..30) |k| try src.print(a, "const x{d} = [x{d}];\n", .{ k, k - 1 });
+    try src.appendSlice(a, "export interface T { v: typeof x29 }\ndeclare const t: T;\nt.v;");
+    var whole: StackTestFile = undefined;
+    try whole.init(a, src.items, null);
+    defer whole.deinit();
+    const expected = try whole.checker.typeToString(whole.checker.typeOf(whole.nth(.member_expr, 0)));
+    for ([_]usize{ 16, 32, 64 }) |kib| {
+        var file: StackTestFile = undefined;
+        try file.init(a, src.items, kib * 1024);
+        defer file.deinit();
+        const c = &file.checker;
+        _ = c.exportedTypeOf("T").?;
+        const hits = c.depthLimitStatus().hits;
+        try std.testing.expect(hits > 0);
+        c.checker_opts.max_stack_bytes = null;
+        try std.testing.expectEqualStrings(expected, try c.typeToString(c.typeOf(file.nth(.member_expr, 0))));
+        try std.testing.expectEqual(hits, c.depthLimitStatus().hits);
+    }
+}
+
+test "stack cache: a class cut outside typeOf recovers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const chain = try declChainSource(a, 1200);
+    // The second class sits in a namespace, so it is built through the scoped path.
+    const tails = [_][]const u8{
+        "export class K { p = x1199 }\ndeclare const k: K;\nk.p;",
+        "export class K { p = 's' }\nnamespace N { export class K { p = x1199 }\nexport declare const k: K; k.p; }",
+    };
+    for (tails, 0..) |tail, i| {
+        var file: StackTestFile = undefined;
+        try file.init(a, try std.mem.concat(a, u8, &.{ chain, tail }), 512 * 1024);
+        defer file.deinit();
+        const c = &file.checker;
+        const scope: ?[]const u8 = if (i == 0) null else "N";
+        _ = (if (i == 0) c.exportedTypeOf("K") else c.resolveDeclaredTypeIn("K", scope)).?;
+        try std.testing.expect(c.depthLimitStatus().incomplete());
+        try std.testing.expect(c.typeCacheGet("K", scope) == null);
+        liftBudgetAndSweep(&file);
+        try std.testing.expectEqual(tymod.ID_NUMBER, c.typeOf(file.nth(.member_expr, 0)));
+        try std.testing.expect(c.typeCacheGet("K", scope) != null);
+    }
+}
+
+test "stack cache: a cut declared type is built once per query and then dropped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, try declChainSource(a, 1200));
+    try src.appendSlice(a, "type A0 = { v: typeof x1199 };\n");
+    for (1..12) |k| try src.print(a, "type A{d} = [A{d}, A{d}];\n", .{ k, k - 1, k - 1 });
+    var file: StackTestFile = undefined;
+    try file.init(a, src.items, 512 * 1024);
+    defer file.deinit();
+    for (1..4) |n| {
+        _ = file.checker.resolveDeclaredTypePub("A11").?;
+        try std.testing.expectEqual(n, file.checker.depthLimitStatus().hits);
+        try std.testing.expectEqual(0, file.checker.trip_provisional_types.count());
+    }
+}
+
+test "stack cache: a query that reuses a cut declared type is not kept" {
+    // Both initializers are typed while `U` is built outside `typeOf`.  The
+    // first is cut building `T`; the second only reuses that `T`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file: StackTestFile = undefined;
+    try file.init(a, try std.mem.concat(a, u8, &.{
+        try declChainSource(a, 1200),
+        "class T { v = x1199 }\ndeclare const t: T;\nexport class U { a = t.v; b = t.v }",
+    }), 512 * 1024);
+    defer file.deinit();
+    const c = &file.checker;
+    _ = c.exportedTypeOf("U").?;
+    try std.testing.expectEqual(1, c.depthLimitStatus().hits);
+    liftBudgetAndSweep(&file);
+    try std.testing.expectEqual(tymod.ID_NUMBER, c.typeOf(file.nth(.member_expr, 0)));
+    try std.testing.expectEqual(tymod.ID_NUMBER, c.typeOf(file.nth(.member_expr, 1)));
+}
+
+fn testPropType(c: *const Checker, ty: TypeId, name: []const u8) !TypeId {
+    for (c.store.propsOf(c.store.get(ty).object_props)) |p| {
+        if (std.mem.eql(u8, p.name, name)) return p.type_id;
+    }
+    return error.NoSuchProp;
+}
+
+/// Resolves every import from one other checker and counts the requests.
+const StackTestResolver = struct {
+    next: *Checker,
+    calls: usize = 0,
+    /// Answer as if the module could not be found.
+    unresolved: bool = false,
+
+    fn resolve(ctx: *anyopaque, _: []const u8, _: []const u8, name: []const u8, store: *TypeStore, _: std.mem.Allocator) ?TypeId {
+        const self: *StackTestResolver = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.unresolved) return null;
+        const id = self.next.exportedTypeOf(name) orelse return null;
+        return store.cloneTypeInto(&self.next.store, id, 0) catch null;
+    }
+
+    fn source(_: *anyopaque, _: []const u8, _: []const u8) ?[]const u8 {
+        return null;
+    }
+
+    fn resolver(self: *StackTestResolver) ModuleResolver {
+        return .{ .ctx = self, .resolve_fn = resolve, .module_source_fn = source };
+    }
+};
+
+test "stack cache: an import is copied once when the importing query is cut" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var leaf: StackTestFile = undefined;
+    try leaf.init(a, "export interface T { f(a: string, b: number): string }", null);
+    defer leaf.deinit();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "import { T } from './leaf'; declare const t: T;\n");
+    try src.appendSlice(a, try declChainSource(a, 1200));
+    try src.appendSlice(a, "[x1199");
+    for (0..50) |_| try src.appendSlice(a, ", t.f");
+    try src.appendSlice(a, "];");
+    for ([_]bool{ false, true }) |unresolved| {
+        var root: StackTestFile = undefined;
+        try root.init(a, src.items, 512 * 1024);
+        defer root.deinit();
+        var res: StackTestResolver = .{ .next = &leaf.checker, .unresolved = unresolved };
+        root.checker.module_resolver = res.resolver();
+        for (1..4) |_| {
+            const hits = root.checker.depthLimitStatus().hits;
+            _ = root.checker.typeOf(root.nth(.array_literal, 0));
+            try std.testing.expect(root.checker.depthLimitStatus().hits > hits);
+            try std.testing.expectEqual(1, res.calls);
+        }
+    }
+}
+
+test "stack cache: an import cut in its module is kept, through a chain of modules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tail = "export class A { v = x1199; f(a: string): string { return a } } export class B { v = x1199 }";
+    var leaf: StackTestFile = undefined;
+    try leaf.init(a, try std.mem.concat(a, u8, &.{ try declChainSource(a, 1200), tail }), 512 * 1024);
+    defer leaf.deinit();
+    // Each module uses both types of the next one in both of its own.
+    var files: [6]StackTestFile = undefined;
+    var links: [6]StackTestResolver = undefined;
+    for (&files, &links, 0..) |*f, *link, i| {
+        try f.init(a, "import { A as P, B as Q } from './next'; declare const p: P; declare const q: Q;\n" ++
+            "export class A { v = p.v; w = q.v; f = p.f } export class B { v = p.v; w = q.v }\n" ++
+            "[p.v, q.v]; p.f; p.f; p.f;", null);
+        link.* = .{ .next = if (i == 0) &leaf.checker else &files[i - 1].checker };
+        f.checker.module_resolver = link.resolver();
+    }
+    defer for (&files) |*f| f.deinit();
+    const top = &files[files.len - 1];
+    _ = top.checker.typeOf(top.nth(.array_literal, 0));
+    for (links) |link| try std.testing.expectEqual(2, link.calls);
+    try std.testing.expectEqual(2, leaf.checker.depthLimitStatus().hits);
+    for (&files) |*f| try std.testing.expect(!f.checker.depthLimitStatus().incomplete());
+
+    // Later queries ask and copy nothing, and keep the first answer even once
+    // the dependency itself has recovered.
+    const params = top.checker.store.signature_param_pool.items.len;
+    for (1..top.tree.nodes.len) |n| _ = top.checker.typeOf(@fromBackingInt(@intCast(n)));
+    try std.testing.expectEqual(params, top.checker.store.signature_param_pool.items.len);
+    liftBudgetAndSweep(&leaf);
+    const imported = top.checker.resolveDeclaredTypePub("P").?;
+    try std.testing.expect(!(try testPropType(&top.checker, imported, "v")).eq(tymod.ID_NUMBER));
+    const recovered = leaf.checker.exportedTypeOf("A").?;
+    try std.testing.expectEqual(tymod.ID_NUMBER, try testPropType(&leaf.checker, recovered, "v"));
+    for (links) |link| try std.testing.expectEqual(2, link.calls);
+}
+
+test "stack cache: a contextual property key is not kept by a cut query" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file: StackTestFile = undefined;
+    try file.init(a, try std.mem.concat(a, u8, &.{
+        try declChainSource(a, 1200),
+        "const obj: { n: number; key: 1 } = { n: x1199, key: 1 };",
+    }), 512 * 1024);
+    defer file.deinit();
+    const c = &file.checker;
+    const object = file.nth(.object_literal, 0);
+    const key = file.tree.nodeData(file.nth(.property, 1)).lhs.toInt();
+    _ = c.typeOf(object);
+    try std.testing.expect(c.depthLimitStatus().incomplete());
+    try std.testing.expectEqual(TypeId.none, c.node_types[key]);
+    c.checker_opts.max_stack_bytes = null;
+    // Finish the chain (whose nodes precede the literal's), then ask again.
+    for (1..key) |n| _ = c.typeOf(@fromBackingInt(@intCast(n)));
+    _ = c.typeOf(object);
+    try std.testing.expect(!c.node_types[key].eq(TypeId.none));
 }

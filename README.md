@@ -260,14 +260,25 @@ if (types.isAssignableTo(&checker.store, src, dst)) { /* assignable */ }
 
 After querying a file, call `checker.depthLimitStatus()`. Its `incomplete()`
 method reports whether the native-stack budget cut any queries short. The
-`hits` count includes every cut, so one query can contribute more than one.
-`first_query_offset` is the byte offset of the main token of the outermost
-query node on the first hit. It is `null` until a hit occurs.
+checker's fixed depth and capacity limits are not reported, so `false` does
+not mean that every type is complete. The `hits` count includes every cut, so
+one query can contribute more than one. `first_query_offset` is the byte
+offset of the main token of the outermost query node on the first hit. It is
+`null` until a hit occurs.
+
+Within one file, a type that was cut is dropped when the outermost query
+returns, so a later query that needs less stack can still complete it.
 
 Each checker is tied to the AST passed to `Checker.init`. To reuse the same
 variable for another file, call `deinit` and assign a fresh `Checker.init`
-result. The new checker starts at zero. With a custom module resolver, read
-the status on each checker the resolver uses.
+result. The new checker starts at zero.
+
+A cut is counted only by the checker it happened in. With a custom module
+resolver, read the status on each checker the resolver uses: an importing
+checker can return a type that was cut in a dependency while its own status
+reports zero hits. It asks for each imported type once and keeps the answer,
+so it does not pick up a type the dependency completes later. Create a new
+importing checker to ask again.
 
 An explicit `CheckerOpts.max_stack_bytes` budget is measured from the
 outermost `typeOf` call, so the host must leave at least that much native

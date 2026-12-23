@@ -109,6 +109,9 @@ pub const SourceFile = struct {
     name: []const u8,
     source: []const u8,
     lang: Language,
+    /// Stack-budget cuts while checking the file as a command-line argument.
+    /// Its checker as an imported module counts separately.
+    root_stack_hits: u64 = 0,
 };
 
 /// A parsed, analyzed, and (lazily) checked file.
@@ -1105,7 +1108,6 @@ pub const FileReport = struct {
     lines: LineIndex,
     entries: []const Entry,
     errors: []const Diag,
-    depth_limit: Checker.DepthLimitStatus = .{},
 };
 
 pub fn writeTypes(w: *Writer, format: Format, reports: []const FileReport) !void {
@@ -1206,12 +1208,13 @@ pub fn reportFiles(arena: Allocator, program: *Program, roots: []const *SourceFi
             try errs.append(arena, .{ .pos = lines.pos(@min(d.span.start, @as(u32, @intCast(f.source.len)))), .message = d.message });
         }
         if (errs.items.len > 0) had_errors.* = true;
+        const entries = try collect(arena, u, lines);
+        f.root_stack_hits = u.checker.depthLimitStatus().hits;
         try reports.append(arena, .{
             .display = f.display,
             .lines = lines,
-            .entries = try collect(arena, u, lines),
+            .entries = entries,
             .errors = try errs.toOwnedSlice(arena),
-            .depth_limit = u.checker.depthLimitStatus(),
         });
     }
     return reports.toOwnedSlice(arena);
@@ -1325,7 +1328,6 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             };
             if (had_errors) status = .failure;
             try writeTypes(out, opts.format, reports);
-            for (reports) |r| try writeDepthLimitNote(err, r.display, r.depth_limit);
         },
         .type => {
             if (positionals.items.len != 1) return usageError(err, "type: expected exactly one <file>:<line>:<col>", .{});
@@ -1340,12 +1342,7 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
             const off = r.lines.offset(loc.pos) orelse
                 return usageError(err, "type: {s}:{d}:{d} is outside the file", .{ loc.path, loc.pos.line, loc.pos.col });
             try writeTypeAt(out, opts.format, f.display, loc.pos, entryAt(r.entries, off));
-            try writeDepthLimitNote(err, r.display, r.depth_limit);
         },
-    }
-    var deps = program.deps.valueIterator();
-    while (deps.next()) |dep| {
-        if (dep.*) |u| try writeDepthLimitNote(err, u.file.display, u.checker.depthLimitStatus());
     }
     // Specifiers come from source text: escape control bytes.
     for (program.diags.items) |d| {
@@ -1358,13 +1355,22 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
         try err.print("ez-checker: error: input exceeds --max-total-size ({d} MiB); some files were not read\n", .{opts.max_total_size / (1024 * 1024)});
         status = .failure;
     }
+    // Only informational: an unwritable stderr must not fail the run.
+    writeDepthLimitNotes(&program, err) catch {};
     return status;
 }
 
-fn writeDepthLimitNote(err: *Writer, display: []const u8, status: Checker.DepthLimitStatus) !void {
-    if (!status.incomplete()) return;
-    try writeText(err, display);
-    try err.print(": note: type results are incomplete (checker stack limit hit {d} times)\n", .{status.hits});
+/// One note per incomplete file, whether it was named, imported or both.
+fn writeDepthLimitNotes(program: *const Program, err: *Writer) !void {
+    for (program.files.items) |file| {
+        const dep = program.deps.get(file.name) orelse null;
+        const hits = file.root_stack_hits + if (dep) |u| u.checker.depthLimitStatus().hits else 0;
+        if (hits == 0) continue;
+        try writeText(err, file.display);
+        try err.print(": note: type results are incomplete (checker stack limit hit {d} {s})\n", .{
+            hits, if (hits == 1) "time" else "times",
+        });
+    }
 }
 
 fn sizeFlag(a: []const u8) ?[]const u8 {
