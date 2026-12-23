@@ -130,7 +130,9 @@ and `--max-total-size` (default 8 MiB per run); peak memory is up to about
 the cap, a binary file, or the right file with different letter case is
 reported and exits 1. es-parser caps recursive parsing at 400 levels. If it
 reports `maximum nesting depth (400) exceeded`, the CLI exits 1 and can still
-report types for expressions in the recovered syntax tree.
+report types for expressions in the recovered syntax tree. If the checker's
+stack budget cut types short in a file, a note on stderr says so
+(`type results are incomplete`); the exit status does not change.
 
 ---
 
@@ -263,8 +265,9 @@ method reports whether the native-stack budget cut any queries short. The
 checker's fixed depth and capacity limits are not reported, so `false` does
 not mean that every type is complete. The `hits` count includes every cut, so
 one query can contribute more than one. `first_query_offset` is the byte
-offset of the main token of the outermost query node on the first hit. It is
-`null` until a hit occurs.
+offset of the outermost query on the first hit: the main token of its node or,
+for a query by name such as `exportedTypeOf`, of that name's declaration, or the
+name in its import (0 if the file has neither). It is `null` until a hit occurs.
 
 Within one file, a type that was cut is dropped when the outermost query
 returns, so a later query that needs less stack can still complete it.
@@ -276,15 +279,23 @@ result. The new checker starts at zero.
 A cut is counted only by the checker it happened in. With a custom module
 resolver, read the status on each checker the resolver uses: an importing
 checker can return a type that was cut in a dependency while its own status
-reports zero hits. It asks for each imported type once and keeps the answer,
-so it does not pick up a type the dependency completes later. Create a new
-importing checker to ask again.
+reports zero hits. Even a small dependency can be cut, when the importer first
+asks for it deep in its own stack. The importer asks for each imported declared
+type once and keeps the answer, so it does not pick up a type the dependency
+completes later (imported values can be asked for again). To ask again, create
+new checkers for every module between the importer and the one that was cut, not
+only a new importer.
 
-An explicit `CheckerOpts.max_stack_bytes` budget is measured from the
-outermost `typeOf` call, so the host must leave at least that much native
-stack available below that point, plus `CheckerOpts.stack_margin_bytes`
-for work between checks. The default uses the remaining thread stack
-minus that margin where supported, and a fixed fallback budget elsewhere.
+An explicit `CheckerOpts.max_stack_bytes` budget is measured from the outermost
+call that can build types: `typeOf`, `exportedTypeOf`, `exportedValueTypeOf`,
+`resolveDeclaredTypePub`, `resolveTypeNode` and the other type queries. Calls
+nested in it do not start a new budget, and neither do the calls a module
+resolver makes on other checkers on the same thread: they share the running
+one, or use their own `max_stack_bytes` if that leaves less. The host must leave
+at least the budget of native stack available below the outermost call, plus
+`CheckerOpts.stack_margin_bytes` for work between checks. The default uses the
+remaining thread stack minus that margin where supported, and a fixed fallback
+budget elsewhere.
 
 ### `ModuleResolver`
 
@@ -323,6 +334,12 @@ checker.module_resolver = .{
     .resolve_value_fn  = &resolveValueImpl,
 };
 ```
+
+A resolver that parses modules on demand should call `Checker.canParseHere()`
+before it does, and return `null` without caching that answer when it is false.
+The CLI does the same: a dependency is parsed only while enough of the budget is
+left. A refusal counts as a cut in the importing checker, and a later query asks
+again.
 
 ---
 

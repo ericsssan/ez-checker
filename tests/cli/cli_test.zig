@@ -780,3 +780,37 @@ test "run: one stack note per file, and a failed stderr write loses nothing" {
         try testing.expectEqualStrings(out, try runOnSmallStack(a, case.args, null));
     }
 }
+
+test "a dependency is parsed only while enough of the budget is left" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Typing the last link first cuts the chain at its deep end, and only
+    // then, still deep, asks for the first `t.v`.
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "import { T } from './dep';\ndeclare const t: T;\nt.v;\nvar x0 = [1];\n");
+    for (1..1200) |i| try src.print(a, "var x{d} = [x{d}, t.v];\n", .{ i, i - 1 });
+    var program = cli.Program.init(a, null, .{});
+    const main_file = try program.addFile("main.ts", "/p/main.ts", src.items);
+    _ = try program.addFile("dep.ts", "/p/dep.ts", "export interface T { v: number }");
+    const u = try program.analyze(main_file);
+    u.checker.checker_opts.max_stack_bytes = 512 * 1024;
+    var first: ?u32 = null;
+    var last: ?u32 = null;
+    for (0..@intCast(u.ast.nodes.len)) |i| {
+        const tag = u.ast.nodeTag(@fromBackingInt(@intCast(i)));
+        if (tag == .member_expr and first == null) first = @intCast(i);
+        if (tag == .array_literal) last = @intCast(i);
+    }
+
+    _ = u.checker.typeOf(@fromBackingInt(last.?));
+    try testing.expectEqual(0, program.deps.count());
+    const cut = u.checker.depthLimitStatus();
+    try testing.expect(cut.incomplete());
+
+    // A query with room loads it, and adds no cut.
+    const ty = u.checker.typeOf(@fromBackingInt(first.?));
+    try testing.expectEqualStrings("number", try u.checker.typeToString(ty));
+    try testing.expectEqual(1, program.deps.count());
+    try testing.expectEqual(cut, u.checker.depthLimitStatus());
+}

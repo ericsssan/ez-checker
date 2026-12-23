@@ -370,6 +370,8 @@ pub const Program = struct {
     fn dependency(self: *Program, file: *const SourceFile) ?*Unit {
         if (self.deps.get(file.name)) |u| return u;
         if (self.in_progress.contains(file.name)) return null; // import cycle
+        // Asked again by a later query, so not cached in `deps`.
+        if (!Checker.canParseHere()) return null;
         self.in_progress.put(self.arena, file.name, {}) catch return null;
         const u: ?*Unit = self.analyze(file) catch null;
         _ = self.in_progress.remove(file.name);
