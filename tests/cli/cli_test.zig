@@ -913,36 +913,3 @@ test "a dependency first asked after a cut does not keep what it reads from it" 
     try testing.expectEqualStrings("number", try u.checker.typeToString(elem));
     try testing.expectEqual(31, levels);
 }
-
-test "run: a second importer of a dependency holding a cut does not keep its failed import" {
-    if (@import("builtin").mode != .debug) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // `c1.ts` asks `leaf.ts` for `K` first and is cut there; `c2.ts` is then
-    // answered from what `leaf.ts` kept, without a cut of its own.
-    var leaf: std.ArrayList(u8) = .empty;
-    try leaf.appendSlice(a, "export const z = 1; var x0 = class { q = 1; static q = 1 };\n");
-    for (1..30) |i| try leaf.print(a, "var x{d} = x{d};\n", .{ i, i - 1 });
-    try leaf.appendSlice(a, "export const K = x29;\n");
-    var main_src: std.ArrayList(u8) = .empty;
-    try main_src.appendSlice(a, "import * as n0 from './leaf'; import * as n1 from './c1'; import * as n2 from './c2';\n" ++
-        "[n0.z, n1.z, n2.z]; [y100]; var y0 = [n1.r, n2.r];\n");
-    for (1..101) |i| try main_src.print(a, "var y{d} = y{d};\n", .{ i, i - 1 });
-    try main_src.appendSlice(a, "n1.r; n2.r;\n");
-    const importer = "import { K } from './leaf'; export const z = 1; export const r = new K().q;\n";
-    const dir = try tmpProject(&tmp, a, &.{
-        .{ .name = "leaf.ts", .source = leaf.items },
-        .{ .name = "c1.ts", .source = importer },
-        .{ .name = "c2.ts", .source = importer },
-        .{ .name = "main.ts", .source = main_src.items },
-    });
-    var err: std.Io.Writer.Allocating = .init(a);
-    const out = try runOnSmallStack(a, &.{ "types", try std.fs.path.join(a, &.{ dir, "main.ts" }) }, &err);
-    try testing.expect(err.written().len > 0);
-    try testing.expect(std.mem.indexOf(u8, out, "n1.r : number") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "n2.r : number") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "n2.r : any") == null);
-}

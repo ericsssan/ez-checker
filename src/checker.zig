@@ -1912,7 +1912,12 @@ pub const Checker = struct {
     /// Every public function that can build types calls this first, and
     /// `endQuery` on return if the result is true.
     noinline fn beginQuery(self: *Checker, frame: usize, origin: QueryOrigin) bool {
-        if (self.in_query) return false;
+        if (self.in_query) {
+            if (running_query) |asker| {
+                if (asker != self and self.queryTripped()) asker.cut_marks +%= 1;
+            }
+            return false;
+        }
         if (self.held_cut != 0) self.dropStaleCut();
         self.in_query = true;
         self.outer_query = running_query;
@@ -34589,6 +34594,84 @@ test "stack cache: modules cut in one query are built once, not once per path" {
     calls = 0;
     _ = files[1].checker.typeOf(sum);
     try std.testing.expectEqual(2, calls);
+}
+
+/// Resolves each imported value from the checker named by its specifier.
+const StackTestModuleSet = struct {
+    specs: []const []const u8,
+    checkers: []const *Checker,
+
+    fn resolve(ctx: *anyopaque, _: []const u8, spec: []const u8, name: []const u8, store: *TypeStore, _: std.mem.Allocator) ?TypeId {
+        const self: *StackTestModuleSet = @ptrCast(@alignCast(ctx));
+        for (self.specs, self.checkers) |s, next| {
+            if (!std.mem.eql(u8, s, spec)) continue;
+            const id = next.exportedValueTypeOf(name) orelse return null;
+            return store.cloneTypeInto(&next.store, id, 0) catch null;
+        }
+        return null;
+    }
+
+    fn resolveType(ctx: *anyopaque, _: []const u8, spec: []const u8, name: []const u8, store: *TypeStore, _: std.mem.Allocator) ?TypeId {
+        const self: *StackTestModuleSet = @ptrCast(@alignCast(ctx));
+        for (self.specs, self.checkers) |s, next| {
+            if (!std.mem.eql(u8, s, spec)) continue;
+            const id = next.exportedTypeOf(name) orelse return null;
+            return store.cloneTypeInto(&next.store, id, 0) catch null;
+        }
+        return null;
+    }
+
+    fn resolver(self: *StackTestModuleSet) ModuleResolver {
+        return .{ .ctx = self, .resolve_fn = resolveType, .module_source_fn = StackTestResolver.source, .resolve_value_fn = resolve };
+    }
+};
+
+/// `c1` and `c2` import `K` from `leaf`, which holds a chain far longer than
+/// `budget` allows.  `main` is queried once within the budget and cut in
+/// `leaf`, then again without it, when `q` (`c2.r`) has to be complete.
+fn expectSecondImporterRecovers(budget: usize, main: []const u8, leaf_head: []const u8, leaf_tail: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, leaf_head);
+    try src.appendSlice(a, "var x0 = class { q = 1; static q = 1 };\n");
+    for (1..1000) |k| try src.print(a, "var x{d} = x{d};\n", .{ k, k - 1 });
+    try src.appendSlice(a, "export const K = x999;\n");
+    try src.appendSlice(a, leaf_tail);
+    const importer = "import { K } from './leaf'; export const r = new K().q;";
+
+    var files: [4]StackTestFile = undefined;
+    for (&files, [_][]const u8{ src.items, importer, importer, main }) |*f, source| try f.init(a, source, budget);
+    defer for (&files) |*f| f.deinit();
+    const leaf, const c1, const c2, const root = .{ &files[0], &files[1], &files[2], &files[3] };
+    var set: StackTestModuleSet = .{ .specs = &.{ "./leaf", "./c1", "./c2" }, .checkers = &.{ &leaf.checker, &c1.checker, &c2.checker } };
+    for (&files) |*f| {
+        f.checker.module_resolver = set.resolver();
+        f.checker.file_path = "/p/m.ts";
+    }
+    const both = root.nth(.array_literal, 0);
+    _ = root.checker.typeOf(both);
+    try std.testing.expect(leaf.checker.depthLimitStatus().incomplete());
+
+    for (&files) |*f| f.checker.checker_opts.max_stack_bytes = big_test_stack - 1024 * 1024;
+    _ = root.checker.typeOf(both);
+    const q = root.checker.typeOf(root.identNamed("q", 1));
+    try std.testing.expectEqualStrings("number", try root.checker.typeToString(q));
+}
+
+test "stack cache: a second importer of a module holding a cut is not kept" {
+    // `c1.r` is cut in `leaf`; `c2.r` is then answered from what `leaf` kept,
+    // without a cut of its own.
+    const main = "import { r as p } from './c1'; import { r as q } from './c2';\n[p, q];";
+    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, "", "" });
+}
+
+test "stack cache: a module asked back in an import cycle tells the asker about a cut" {
+    // `leaf` imports `c2.r`, so building `w` asks `c2` while `c2`'s own query
+    // is waiting for `leaf`.
+    const main = "import { w } from './leaf'; import { r as q } from './c2';\n[w, q];";
+    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, "import { r } from './c2';\n", "export const w = [K, r];\n" });
 }
 
 test "stack cache: a contextual property key is not kept by a cut query" {
