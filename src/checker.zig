@@ -1434,6 +1434,10 @@ pub const Checker = struct {
     /// to the resolve-depth limit × per-key branching — bounded but catastrophically
     /// slow.  Cap shallow so recursive aliases DEFER (stay symbolic) instead.
     computed_eval_depth: u8 = 0,
+    // Members evaluated by distributed conditionals below one outermost
+    // conditional, and whether that passed `max_distribution_work`.
+    distribution_work: u32 = 0,
+    distribution_cut: bool = false,
     // Recursion guard for resolving a NESTED context-sensitive call's expected
     // type by instantiating the enclosing call's type params.
     nested_ctx_depth: u8 = 0,
@@ -15378,6 +15382,10 @@ pub const Checker = struct {
         if (self.subst_depth > 16) return tymod.ID_UNKNOWN;
         self.subst_depth += 1;
         defer self.subst_depth -= 1;
+        if (self.subst_depth == 1) {
+            self.distribution_work = 0;
+            self.distribution_cut = false;
+        }
         const data = self.ast_ref.nodeData(ty_node);
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
         if (slice.len < 4) return tymod.ID_UNKNOWN;
@@ -15674,6 +15682,10 @@ pub const Checker = struct {
         return self.condExtendsAssignable(check_ty, extends_ty, 0);
     }
 
+    /// Limit on the members evaluated by distributed conditionals below one
+    /// outermost conditional.
+    const max_distribution_work = 20_000;
+
     /// Distribute `T extends U ? A : B` over each member of a union check type.
     fn distributeConditional(
         self: *Checker,
@@ -15691,7 +15703,15 @@ pub const Checker = struct {
         var result_buf: [16]TypeId = undefined;
         var n_results: usize = 0;
 
+        // A branch evaluated without `infer` bindings sees the same names for
+        // every member, so it is resolved once. Resolving it per member costs
+        // members^depth for a chain of conditionals.
+        var true_once: ?TypeId = null;
+        var false_once: ?TypeId = null;
         for (members) |member_ty| {
+            self.distribution_work +|= 1;
+            if (self.distribution_work > max_distribution_work) self.distribution_cut = true;
+            if (self.distribution_cut) return tymod.ID_UNKNOWN;
             if (n_results >= result_buf.len) break;
 
             var infer_keys_buf: [4][]const u8 = undefined;
@@ -15710,7 +15730,10 @@ pub const Checker = struct {
 
             const branch_ty: TypeId = switch (matched) {
                 .yes => blk: {
-                    if (infer_count == 0) break :blk self.resolveTypeNodeWithSubst(true_node, keys, vals);
+                    if (infer_count == 0) {
+                        if (true_once == null) true_once = self.resolveTypeNodeWithSubst(true_node, keys, vals);
+                        break :blk true_once.?;
+                    }
                     var mk: [8][]const u8 = undefined;
                     var mv: [8]TypeId = undefined;
                     var nm: usize = 0;
@@ -15728,12 +15751,18 @@ pub const Checker = struct {
                     }
                     break :blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                 },
-                .no => self.resolveTypeNodeWithSubst(false_node, keys, vals),
+                .no => blk: {
+                    if (false_once == null) false_once = self.resolveTypeNodeWithSubst(false_node, keys, vals);
+                    break :blk false_once.?;
+                },
                 .unknown => blk: {
                     // Merge any infer bindings captured during the match before
                     // resolving true_node (mirrors .yes handling above and the
                     // analogous path in resolveConditionalTypeWithSubst).
-                    const a = if (infer_count == 0) self.resolveTypeNodeWithSubst(true_node, keys, vals) else a_blk: {
+                    const a = if (infer_count == 0) once: {
+                        if (true_once == null) true_once = self.resolveTypeNodeWithSubst(true_node, keys, vals);
+                        break :once true_once.?;
+                    } else a_blk: {
                         var mk: [8][]const u8 = undefined;
                         var mv: [8]TypeId = undefined;
                         var nm: usize = 0;
@@ -15751,7 +15780,8 @@ pub const Checker = struct {
                         }
                         break :a_blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                     };
-                    const b = self.resolveTypeNodeWithSubst(false_node, keys, vals);
+                    if (false_once == null) false_once = self.resolveTypeNodeWithSubst(false_node, keys, vals);
+                    const b = false_once.?;
                     if (a.eq(b)) break :blk a;
                     break :blk self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
                 },
@@ -35220,4 +35250,56 @@ test "isConditionalAliasRef: only an unexpanded reference to a conditional alias
         const id = c.typeOf(file.nth(.grouping_expr, i));
         try std.testing.expectEqual(expected, c.isConditionalAliasRef(id));
     }
+}
+
+/// `"m0" | "m1" | … | "m12"`.
+const thirteen_members = blk: {
+    var u: []const u8 = "\"m0\"";
+    for (1..13) |i| u = u ++ std.fmt.comptimePrint(" | \"m{d}\"", .{i});
+    break :blk u;
+};
+
+test "distributed conditional: a chain resolves each branch once" {
+    // Resolving a branch for every member would take 13^12 evaluations.
+    const chain = comptime blk: {
+        var body: []const u8 = "";
+        var want: []const u8 = "";
+        for (0..12) |i| {
+            body = body ++ std.fmt.comptimePrint("T extends \"m{d}\" ? {d} : ", .{ i, i });
+            want = want ++ std.fmt.comptimePrint("{d} | ", .{i});
+        }
+        break :blk .{ .src = "type F<T> = " ++ body ++ "T;\n", .want = "(" ++ want ++ thirteen_members ++ ")[]" };
+    };
+    try expectNodeDisplay(
+        chain.src ++ "declare const v: F<" ++ thirteen_members ++ ">;\n[v];",
+        .array_literal,
+        0,
+        chain.want,
+    );
+}
+
+test "distributed conditional: `infer` branches stop at the work limit" {
+    // Each member binds `infer` on its own, so nothing is reused and the
+    // result is unknown once the limit is passed.
+    const body = comptime blk: {
+        var s: []const u8 = "T";
+        for (0..12) |i| s = std.fmt.comptimePrint("T extends infer U{d} ? {s} : never", .{ i, s });
+        break :blk s;
+    };
+    const src = "type F<T> = " ++ body ++ ";\ndeclare const v: F<" ++ thirteen_members ++ ">;\n";
+    try expectNodeDisplay(src ++ "[v];", .array_literal, 0, "any[]");
+    // The count starts again at the next outermost conditional.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src ++
+        \\type G<T> = T extends "a" ? 1 : 2;
+        \\declare const w: G<"a" | "b">;
+        \\[v];
+        \\[w];
+    , null);
+    defer file.deinit();
+    const c = &file.checker;
+    try std.testing.expectEqualStrings("any[]", try c.typeToString(c.typeOf(file.nth(.array_literal, 0))));
+    try std.testing.expectEqualStrings("(1 | 2)[]", try c.typeToString(c.typeOf(file.nth(.array_literal, 1))));
 }
