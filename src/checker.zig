@@ -15394,10 +15394,13 @@ pub const Checker = struct {
         // "c"))` prints unreduced even though the member is uninhabited.
         if (self.emptyLiteralIntersection(check_ty)) check_ty = tymod.ID_NEVER;
 
-        // Distributive: union check type → map conditional over members.
+        // Distributive: a naked type parameter bound to a union maps the
+        // conditional over its members.  Any other check type is related whole.
         const check_kind = self.store.get(check_ty).kind;
         if (check_kind == .union_t) {
-            return self.distributeConditional(check_ty, extends_node, true_node, false_node, keys, vals);
+            if (self.nakedTypeParamIndex(check_node, keys)) |param| {
+                return self.distributeConditional(check_ty, param, extends_node, true_node, false_node, keys, vals);
+            }
         }
 
         var infer_keys_buf: [4][]const u8 = undefined;
@@ -15674,25 +15677,45 @@ pub const Checker = struct {
         return self.condExtendsAssignable(check_ty, extends_ty, 0);
     }
 
-    /// Distribute `T extends U ? A : B` over each member of a union check type.
+    /// The index in `names` of the type parameter `node` is, when `node` is
+    /// that bare name (parentheses aside): `T`, not `keyof T`, `T[K]` or `[T]`.
+    fn nakedTypeParamIndex(self: *Checker, node: NodeIndex, names: []const []const u8) ?usize {
+        var n = node;
+        while (self.ast_ref.nodeTag(n) == .ts_parenthesized_type) n = self.ast_ref.nodeData(n).lhs;
+        if (self.ast_ref.nodeTag(n) != .ts_type_reference) return null;
+        const data = self.ast_ref.nodeData(n);
+        if (data.rhs != .none) return null;
+        if (data.lhs != .none and self.ast_ref.nodeTag(data.lhs) == .member_expr) return null;
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(n));
+        for (names, 0..) |candidate, i| {
+            if (std.mem.eql(u8, candidate, name)) return i;
+        }
+        return null;
+    }
+
+    /// Distribute `T extends U ? A : B` over each member of the union bound to
+    /// `T` (`keys[param]`), which is that member while its branch is evaluated.
     fn distributeConditional(
         self: *Checker,
         check_union_ty: TypeId,
+        param: usize,
         extends_node: NodeIndex,
         true_node: NodeIndex,
         false_node: NodeIndex,
         keys: []const []const u8,
-        vals: []const TypeId,
+        outer_vals: []const TypeId,
     ) TypeId {
         const check_t = self.store.get(check_union_ty);
         const members = self.store.idsOf(check_t.list_data);
         if (members.len == 0) return tymod.ID_UNKNOWN;
 
-        var result_buf: [16]TypeId = undefined;
-        var n_results: usize = 0;
+        const vals = self.gpa.dupe(TypeId, outer_vals) catch return tymod.ID_UNKNOWN;
+        defer self.gpa.free(vals);
+        var results: std.ArrayList(TypeId) = .empty;
+        defer results.deinit(self.gpa);
 
         for (members) |member_ty| {
-            if (n_results >= result_buf.len) break;
+            vals[param] = member_ty;
 
             var infer_keys_buf: [4][]const u8 = undefined;
             var infer_vals_buf: [4]TypeId = undefined;
@@ -15756,24 +15779,13 @@ pub const Checker = struct {
                     break :blk self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
                 },
             };
-            result_buf[n_results] = branch_ty;
-            n_results += 1;
+            // `never` drops out of the union (exclude-style conditionals).
+            if (!branch_ty.eq(tymod.ID_NEVER)) results.append(self.gpa, branch_ty) catch return tymod.ID_UNKNOWN;
         }
 
-        if (n_results == 0) return tymod.ID_UNKNOWN;
-        if (n_results == 1) return result_buf[0];
-        // Collapse `never` members — they arise from exclude-style conditionals.
-        var non_never: [16]TypeId = undefined;
-        var nn: usize = 0;
-        for (result_buf[0..n_results]) |r| {
-            if (!r.eq(tymod.ID_NEVER) and nn < non_never.len) {
-                non_never[nn] = r;
-                nn += 1;
-            }
-        }
-        if (nn == 0) return tymod.ID_NEVER;
-        if (nn == 1) return non_never[0];
-        return self.store.unionOf(non_never[0..nn]) catch tymod.ID_UNKNOWN;
+        if (results.items.len == 0) return tymod.ID_NEVER;
+        if (results.items.len == 1) return results.items[0];
+        return self.store.unionOf(results.items) catch tymod.ID_UNKNOWN;
     }
 
     /// True when `name` is a conditional type alias whose declared body `body`
@@ -15970,6 +15982,33 @@ pub const Checker = struct {
         if (recursive) self.alias_expansion_count += 1;
         defer self.alias_expansion_depth -= 1;
         return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..nsub], args);
+    }
+
+    /// True when the conditional alias `ad`, referenced as `ref_node`, is
+    /// distributed over a union type argument.  A union with a type parameter
+    /// member is not fully known, so it does not count.
+    fn distributesOverArg(self: *Checker, ref_node: NodeIndex, ad: ast.TypeAliasData) bool {
+        var body = ad.type_node;
+        while (self.ast_ref.nodeTag(body) == .ts_parenthesized_type) body = self.ast_ref.nodeData(body).lhs;
+        const data = self.ast_ref.nodeData(body);
+        const parts = self.directRange(data.lhs, data.rhs) orelse return false;
+        const args = self.safeSubRange(self.ast_ref.nodeData(ref_node).rhs) orelse return false;
+        const count = @min(ad.type_params_end - ad.type_params, args.end - args.start);
+        for (0..count) |i| {
+            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + i]));
+            if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
+            const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
+            if (self.nakedTypeParamIndex(@fromBackingInt(@intCast(parts[0])), &.{name}) == null) continue;
+            const arg: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[args.start + i]));
+            if (self.argIsInScopeTypeParam(arg)) return false;
+            const bound = self.store.get(self.resolveTypeNode(arg));
+            if (bound.kind != .union_t) return false;
+            for (self.store.idsOf(bound.list_data)) |m| {
+                if (self.store.get(m).kind == .type_param) return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     /// True when the type-position AST node references a name we
@@ -18317,7 +18356,12 @@ pub const Checker = struct {
                     const ta_ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(ta_dd.lhs));
                     var result = resolved;
                     if (self.isConditionalBody(ta_ad.type_node)) {
-                        if (self.resolveConditionalAliasWithArgs(decl, ty_node, ta_ad)) |inst| result = inst;
+                        if (self.resolveConditionalAliasWithArgs(decl, ty_node, ta_ad)) |inst| {
+                            // A distributed result is its members, not an
+                            // instantiation to print by the alias name.
+                            if (!self.isConditionalAliasRef(inst) and self.distributesOverArg(ty_node, ta_ad)) return inst;
+                            result = inst;
+                        }
                     } else {
                         if (self.substituteAliasArgs(decl, ty_node, resolved)) |inst| result = inst;
                     }
@@ -35220,4 +35264,63 @@ test "isConditionalAliasRef: only an unexpanded reference to a conditional alias
         const id = c.typeOf(file.nth(.grouping_expr, i));
         try std.testing.expectEqual(expected, c.isConditionalAliasRef(id));
     }
+}
+
+fn expectShownType(src: []const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    const shown = try c.typeToString(c.typeOf(file.nth(.grouping_expr, 0)));
+    try std.testing.expectEqualStrings(expected, shown);
+}
+
+test "conditional type: a naked type parameter distributes over a union" {
+    try expectShownType(
+        \\type A<T> = T extends string ? T[] : never;
+        \\declare const v: A<"p" | "q">;
+        \\(v);
+    , "\"p\"[] | \"q\"[]");
+}
+
+test "conditional type: an argument with a type parameter keeps the alias name" {
+    try expectShownType(
+        \\type C<T> = T extends unknown ? T | undefined : never;
+        \\declare function f<T>(x: C<C<T>>): [T];
+        \\(f);
+    , "<T>(x: C<C<T>>) => [T]");
+}
+
+test "conditional type: every member of a long union is distributed" {
+    try expectShownType(
+        \\type A<T> = T extends string ? T[] : never;
+        \\type L = "a"|"b"|"c"|"d"|"e"|"f"|"g"|"h"|"i";
+        \\type R = "j"|"k"|"l"|"m"|"n"|"o"|"p"|"q"|"r";
+        \\declare const v: A<L | R>;
+        \\(v);
+    , "\"a\"[] | \"b\"[] | \"c\"[] | \"d\"[] | \"e\"[] | \"f\"[] | \"g\"[] | \"h\"[] | \"i\"[] | \"j\"[] | \"k\"[] | \"l\"[] | \"m\"[] | \"n\"[] | \"o\"[] | \"p\"[] | \"q\"[] | \"r\"[]");
+}
+
+test "conditional type: keyof a type parameter does not distribute" {
+    try expectShownType(
+        \\type K<T> = keyof T extends string ? [keyof T] : never;
+        \\declare const v: K<{ a: 1; b: 2 }>;
+        \\(v);
+    , "[\"a\" | \"b\"]");
+}
+
+test "conditional type: chained conditionals over a union evaluate each member once per level" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(),
+        \\type C<T> = T extends "a" ? 0 : T extends "b" ? 1 : T extends "c" ? 2 : T extends "d" ? 3 : T extends "e" ? 4 : T extends "f" ? 5 : T extends "g" ? 6 : T extends "h" ? 7 : never;
+        \\declare const v: C<"p"|"q"|"r"|"s"|"t"|"u"|"v"|"w"|"x"|"y"|"z"|"m"|"h">;
+        \\(v);
+    , null);
+    defer file.deinit();
+    const c = &file.checker;
+    try std.testing.expect(!c.typeOf(file.nth(.grouping_expr, 0)).eq(tymod.ID_UNKNOWN));
 }
