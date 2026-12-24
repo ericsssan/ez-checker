@@ -12332,8 +12332,22 @@ pub const Checker = struct {
         if (kind == .intersection_t or kind == .union_t) {
             var buf: [16]TypeId = undefined;
             var n: usize = 0;
-            for (self.store.idsOf(t.list_data)) |m| {
-                if (n >= buf.len) return tymod.ID_STRING;
+            // Copied: `keyofOf` can grow the pool the member slice points into.
+            var members: [16]TypeId = undefined;
+            const list = self.store.idsOf(t.list_data);
+            if (list.len > members.len) return tymod.ID_STRING;
+            const len = list.len;
+            @memcpy(members[0..len], list);
+            // In a union, a recursive conditional alias has no keys to read,
+            // so the other members decide, when there are any.
+            var skip_refs = false;
+            if (kind == .union_t) {
+                for (members[0..len]) |m| {
+                    if (!self.hasConditionalAliasRef(m, 0)) skip_refs = true;
+                }
+            }
+            for (members[0..len]) |m| {
+                if (skip_refs and self.hasConditionalAliasRef(m, 0)) continue;
                 buf[n] = self.keyofOf(m);
                 n += 1;
             }
@@ -28069,13 +28083,16 @@ pub const Checker = struct {
                     return self.inferComputedMember(subst, key_node, obj_node);
                 }
             }
+            // A user's alias under one of the lib names below is not that
+            // lib type.
+            if (self.isConditionalAlias(ref_name2)) return tymod.ID_ANY;
             // `ArrayLike<T>` / `Array<T>` / `ReadonlyArray<T>`: numeric
             // index returns the type argument.
             if (std.mem.eql(u8, ref_name2, "ArrayLike") or
                 std.mem.eql(u8, ref_name2, "Array") or
                 std.mem.eql(u8, ref_name2, "ReadonlyArray"))
             {
-                const args = self.store.idsOf(obj2.list_data);
+                const args = self.store.idsOf(self.store.get(obj_ty).list_data);
                 if (args.len > 0) return args[0];
             }
             // RegExpMatchArray is Array<string> — numeric index returns string
@@ -28084,7 +28101,7 @@ pub const Checker = struct {
             }
             // Record<K, V>: any key access returns V (the value type, arg[1]).
             if (std.mem.eql(u8, ref_name2, "Record")) {
-                const args = self.store.idsOf(obj2.list_data);
+                const args = self.store.idsOf(self.store.get(obj_ty).list_data);
                 if (args.len > 1) return args[1];
             }
             // Unresolved/unmodeled type_ref: computed access yields any.
@@ -35110,6 +35127,26 @@ test "recursive conditional alias: keyof the alias finishes" {
         _ = try c.typeToString(c.typeOf(file.nth(.array_literal, 0)));
         try std.testing.expect(!c.depthLimitStatus().incomplete());
     }
+}
+
+test "recursive conditional alias: keyof takes the keys of the other branches" {
+    const d = "type D<T> = T extends string ? D<number> : { id: T };\n";
+    try expectNodeDisplay(d ++ "declare const o: { v: keyof D<boolean> };\no.v;", .member_expr, 0, "\"id\"");
+    // With no other branch the operand stays symbolic.
+    try expectNodeDisplay(
+        \\type L<T> = T extends string ? L<number> : L<boolean>;
+        \\declare const k: keyof L<boolean>;
+        \\[k];
+    , .array_literal, 0, "keyof L[]");
+}
+
+test "recursive conditional alias: a lib type's name lends it no element type" {
+    const sources = [_][]const u8{
+        "type Array<T> = T extends string ? Array<number> : { id: T };\ndeclare const v: Array<string>;\nv[0];",
+        "type Record<K, V> = K extends string ? Record<number, V> : Record<K, V>;\ndeclare const v: Record<string, number>;\nv['a'];",
+        "type RegExpMatchArray<T> = T extends string ? RegExpMatchArray<number> : RegExpMatchArray<T>;\ndeclare const v: RegExpMatchArray<string>;\nv[0];",
+    };
+    for (sources) |src| try expectNodeDisplay(src, .computed_member_expr, 0, "any");
 }
 
 test "recursive conditional alias: reading through the reference finishes" {
