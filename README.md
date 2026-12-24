@@ -274,10 +274,9 @@ A type that was cut, or built from one by any checker in the same query, serves
 only that query, so a later query that needs less stack can still complete it.
 The checker you asked drops such types when the outermost query returns. A
 checker of an imported module keeps them until its next use after that, so that
-the running query builds them once. An imported declared type, and what is
-built from it, is the exception (see below). So are some import cycles: when
-two modules ask each other back a second time (A, B, A, B), a type built from a
-cut can be kept.
+the running query builds them once. This holds in import cycles too. An
+imported declared type, and what is built from it, is the exception (see
+below).
 
 Each checker is tied to the AST passed to `Checker.init`. To reuse the same
 variable for another file, call `deinit` and assign a fresh `Checker.init`
