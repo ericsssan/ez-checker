@@ -1434,6 +1434,8 @@ pub const Checker = struct {
     /// to the resolve-depth limit × per-key branching — bounded but catastrophically
     /// slow.  Cap shallow so recursive aliases DEFER (stay symbolic) instead.
     computed_eval_depth: u8 = 0,
+    // Non-zero while a branch of a distributed conditional is evaluated.
+    distributing_depth: u32 = 0,
     // Recursion guard for resolving a NESTED context-sensitive call's expected
     // type by instantiating the enclosing call's type params.
     nested_ctx_depth: u8 = 0,
@@ -11287,6 +11289,35 @@ pub const Checker = struct {
         }
     }
 
+    fn elementAtInUnion(self: *Checker, id: TypeId, idx: usize) ?TypeId {
+        var results: std.ArrayList(TypeId) = .empty;
+        defer results.deinit(self.gpa);
+        var i: usize = 0;
+        while (i < self.store.idsOf(self.store.get(id).list_data).len) : (i += 1) {
+            const m = self.store.idsOf(self.store.get(id).list_data)[i];
+            const e = self.tupleOrArrayElement(m, idx) orelse return null;
+            results.append(self.gpa, e) catch return null;
+        }
+        if (results.items.len == 1) return results.items[0];
+        return self.store.unionOf(results.items) catch null;
+    }
+
+    /// A union whose element and property reads take every member: its members
+    /// are arrays, or came out of a distributed conditional.  Other unions may
+    /// be narrowed by their use, which these reads do not follow.
+    fn readsEveryMember(self: *Checker, id: TypeId) bool {
+        const t = self.store.get(id);
+        if (t.kind != .union_t) return false;
+        for (self.store.idsOf(t.list_data)) |m| {
+            const mt = self.store.get(m);
+            switch (mt.kind) {
+                .array_t, .readonly_array_t, .null_t, .undefined_t => {},
+                else => if (!mt.from_distribution) return false,
+            }
+        }
+        return true;
+    }
+
     /// Does the destructuring SOURCE (the RHS of the enclosing declarator
     /// that `pattern_ancestor` — an `assignment_pattern` or similar wrapper
     /// node — sits within) resolve to `any`/`unknown`/error? Used to
@@ -11418,8 +11449,14 @@ pub const Checker = struct {
                                 };
                             }
                         }
+                        // A union source: the element at the index in every member.
+                        if (self.arrayOfUnionElements(rhs_type) != null and self.readsEveryMember(rhs_type)) {
+                            if (self.findBindingIndexInPattern(binding, @fromBackingInt(@intCast(cur)))) |idx| {
+                                if (self.elementAtInUnion(rhs_type, idx)) |elem_ty| return elem_ty;
+                            }
+                        }
                         // Object destructuring: `const { j } = obj`
-                        if (rhs_t.kind == .object_t) {
+                        if (rhs_t.kind == .object_t or self.readsEveryMember(rhs_type)) {
                             if (self.findBindingPropertyName(binding, pattern_node)) |key| {
                                 if (self.propertyTypeOfTypeId(rhs_type, key)) |prop_ty| {
                                     // Widen literal types for object destructuring too
@@ -12165,6 +12202,38 @@ pub const Checker = struct {
             },
             else => return null,
         }
+    }
+
+    /// `(A | B)[]` for a distributed `A[] | B[]`, and `Promise<A | B>` for a
+    /// distributed `Promise<A> | Promise<B>`.
+    fn mergedDistributed(self: *Checker, id: TypeId) ?TypeId {
+        const t = self.store.get(id);
+        if (t.kind != .union_t) return null;
+        var arrays = true;
+        for (self.store.idsOf(t.list_data)) |m| {
+            const mt = self.store.get(m);
+            if (!mt.from_distribution) return null;
+            if (mt.kind != .array_t and mt.kind != .readonly_array_t) arrays = false;
+        }
+        return if (arrays) self.arrayOfUnionElements(id) else self.promiseOfUnion(id);
+    }
+
+    /// `E1 | E2` as an array, for a union whose members are all arrays or
+    /// tuples.
+    fn arrayOfUnionElements(self: *Checker, id: TypeId) ?TypeId {
+        if (self.store.get(id).kind != .union_t) return null;
+        var readonly = false;
+        var i: usize = 0;
+        while (i < self.store.idsOf(self.store.get(id).list_data).len) : (i += 1) {
+            const m = self.store.get(self.store.idsOf(self.store.get(id).list_data)[i]);
+            switch (m.kind) {
+                .array_t, .tuple_t => {},
+                .readonly_array_t => readonly = true,
+                else => return null,
+            }
+        }
+        const elem = self.arrayMethodElementTypeOf(id) orelse return null;
+        return (if (readonly) self.store.readonlyArrayOf(elem) else self.store.arrayOf(elem)) catch null;
     }
 
     /// The yield (iteration) type of a `yield* <expr>` delegate: the first type
@@ -15193,6 +15262,11 @@ pub const Checker = struct {
                 if (self.computed_eval_depth > 0) {
                     if (self.resolveTypeRefArgsWithSubst(ty_node, nm, keys, vals)) |t| return t;
                 }
+                // A distributed branch sees one member, also inside the type
+                // arguments of a reference (`Box<T>`, `Promise<T>`).
+                if (self.distributing_depth > 0 and self.ast_ref.nodeData(ty_node).rhs != .none) {
+                    return self.substituteTypeId(self.resolveTypeNode(ty_node), keys, vals);
+                }
                 return self.resolveTypeNode(ty_node);
             },
             .ts_conditional_type => return self.resolveConditionalTypeWithSubst(ty_node, keys, vals),
@@ -15562,6 +15636,14 @@ pub const Checker = struct {
             return .yes;
         }
 
+        // A union checked whole matches an `infer` pattern when every member
+        // does; each name then binds the union of the members' matches.
+        if (tag == .ts_type_reference or tag == .ts_function_type or
+            tag == .ts_constructor_type or tag == .ts_tuple_type)
+        {
+            if (self.matchUnionInfer(check_ty, n, keys, vals, infer_keys, infer_vals, infer_count)) return .yes;
+        }
+
         // `Array<infer E>` / `ReadonlyArray<infer E>` pattern.
         if (tag == .ts_type_reference) {
             const nm = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(n));
@@ -15677,6 +15759,44 @@ pub const Checker = struct {
         return self.condExtendsAssignable(check_ty, extends_ty, 0);
     }
 
+    fn matchUnionInfer(
+        self: *Checker,
+        check_ty: TypeId,
+        pattern: NodeIndex,
+        keys: []const []const u8,
+        vals: []const TypeId,
+        infer_keys: *[4][]const u8,
+        infer_vals: *[4]TypeId,
+        infer_count: *usize,
+    ) bool {
+        const t = self.store.get(check_ty);
+        if (t.kind != .union_t) return false;
+        var found_keys: [4][]const u8 = undefined;
+        var found_vals: [4]TypeId = undefined;
+        var found: usize = 0;
+        var i: usize = 0;
+        while (i < self.store.idsOf(t.list_data).len) : (i += 1) {
+            const member = self.store.idsOf(self.store.get(check_ty).list_data)[i];
+            var mk: [4][]const u8 = undefined;
+            var mv: [4]TypeId = undefined;
+            var n: usize = 0;
+            if (self.matchConditionalExtends(member, pattern, keys, vals, &mk, &mv, &n) != .yes) return false;
+            if (n == 0 or (i > 0 and n != found)) return false;
+            for (mk[0..n], mv[0..n], 0..) |k, v, j| {
+                found_keys[j] = k;
+                found_vals[j] = if (i == 0) v else self.store.unionOf(&.{ found_vals[j], v }) catch return false;
+            }
+            found = n;
+        }
+        for (found_keys[0..found], found_vals[0..found]) |k, v| {
+            if (infer_count.* >= infer_keys.len) break;
+            infer_keys[infer_count.*] = k;
+            infer_vals[infer_count.*] = v;
+            infer_count.* += 1;
+        }
+        return found > 0;
+    }
+
     /// The index in `names` of the type parameter `node` is, when `node` is
     /// that bare name (parentheses aside): `T`, not `keyof T`, `T[K]` or `[T]`.
     fn nakedTypeParamIndex(self: *Checker, node: NodeIndex, names: []const []const u8) ?usize {
@@ -15714,6 +15834,8 @@ pub const Checker = struct {
         var results: std.ArrayList(TypeId) = .empty;
         defer results.deinit(self.gpa);
 
+        self.distributing_depth += 1;
+        defer self.distributing_depth -= 1;
         for (members) |member_ty| {
             vals[param] = member_ty;
 
@@ -15785,7 +15907,35 @@ pub const Checker = struct {
 
         if (results.items.len == 0) return tymod.ID_NEVER;
         if (results.items.len == 1) return results.items[0];
+        for (results.items) |*r| r.* = self.markDistributed(r.*);
         return self.store.unionOf(results.items) catch tymod.ID_UNKNOWN;
+    }
+
+    /// `id`, or each member of the union `id`, marked as one member of a
+    /// distributed result.
+    fn markDistributed(self: *Checker, id: TypeId) TypeId {
+        const t = self.store.get(id);
+        switch (t.kind) {
+            .object_t, .tuple_t, .array_t, .readonly_array_t, .type_ref, .function_t => {
+                var copy = t.*;
+                copy.from_distribution = true;
+                return self.store.add(copy) catch id;
+            },
+            .union_t => {
+                var members: std.ArrayList(TypeId) = .empty;
+                defer members.deinit(self.gpa);
+                members.appendSlice(self.gpa, self.store.idsOf(t.list_data)) catch return id;
+                var changed = false;
+                for (members.items) |*m| {
+                    const marked = self.markDistributed(m.*);
+                    changed = changed or !marked.eq(m.*);
+                    m.* = marked;
+                }
+                if (!changed) return id;
+                return self.store.unionOf(members.items) catch id;
+            },
+            else => return id,
+        }
     }
 
     /// True when `name` is a conditional type alias whose declared body `body`
@@ -15932,6 +16082,7 @@ pub const Checker = struct {
         decl: NodeIndex,
         ref_node: NodeIndex,
         ad: ast.TypeAliasData,
+        distributed: *bool,
     ) ?TypeId {
         if (ad.type_params_end <= ad.type_params) return null;
         const ref_rhs = self.ast_ref.nodeData(ref_node).rhs;
@@ -15981,34 +16132,36 @@ pub const Checker = struct {
         self.alias_expansion_depth += 1;
         if (recursive) self.alias_expansion_count += 1;
         defer self.alias_expansion_depth -= 1;
+        distributed.* = self.distributesToMembers(ad, keys_buf[0..nsub], args);
         return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..nsub], args);
     }
 
-    /// True when the conditional alias `ad`, referenced as `ref_node`, is
-    /// distributed over a union type argument.  A union with a type parameter
-    /// member is not fully known, so it does not count.
-    fn distributesOverArg(self: *Checker, ref_node: NodeIndex, ad: ast.TypeAliasData) bool {
+    /// True when the conditional alias `ad`, instantiated with `args`, is
+    /// distributed over a union argument and its members can be shown in place
+    /// of the alias name.  A union with a type parameter member is not fully
+    /// known, and a type parameter is not substituted into a mapped or template
+    /// literal type, so neither counts.
+    fn distributesToMembers(self: *Checker, ad: ast.TypeAliasData, names: []const []const u8, args: []const TypeId) bool {
         var body = ad.type_node;
         while (self.ast_ref.nodeTag(body) == .ts_parenthesized_type) body = self.ast_ref.nodeData(body).lhs;
         const data = self.ast_ref.nodeData(body);
         const parts = self.directRange(data.lhs, data.rhs) orelse return false;
-        const args = self.safeSubRange(self.ast_ref.nodeData(ref_node).rhs) orelse return false;
-        const count = @min(ad.type_params_end - ad.type_params, args.end - args.start);
-        for (0..count) |i| {
-            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + i]));
-            if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
-            const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
-            if (self.nakedTypeParamIndex(@fromBackingInt(@intCast(parts[0])), &.{name}) == null) continue;
-            const arg: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[args.start + i]));
-            if (self.argIsInScopeTypeParam(arg)) return false;
-            const bound = self.store.get(self.resolveTypeNode(arg));
-            if (bound.kind != .union_t) return false;
-            for (self.store.idsOf(bound.list_data)) |m| {
-                if (self.store.get(m).kind == .type_param) return false;
-            }
-            return true;
+        const i = self.nakedTypeParamIndex(@fromBackingInt(@intCast(parts[0])), names) orelse return false;
+        const bound = self.store.get(args[i]);
+        if (bound.kind != .union_t) return false;
+        for (self.store.idsOf(bound.list_data)) |m| {
+            if (self.store.get(m).kind == .type_param) return false;
         }
-        return false;
+        // The parser adds a node after its children, so the branches lie
+        // between the check type and the conditional.
+        var n: u32 = parts[0];
+        while (n < body.toInt()) : (n += 1) {
+            switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(n)))) {
+                .ts_mapped_type, .ts_template_literal_type => return false,
+                else => {},
+            }
+        }
+        return true;
     }
 
     /// True when the type-position AST node references a name we
@@ -16086,18 +16239,6 @@ pub const Checker = struct {
         if (t.kind == .string and s.kind == .string_literal) return .yes;
         if (t.kind == .boolean and s.kind == .boolean_literal) return .yes;
         if (t.kind == .bigint and s.kind == .bigint_literal) return .yes;
-        // Union targets: assignable if assignable to any member.
-        if (t.kind == .union_t) {
-            var any_unknown = false;
-            for (self.store.idsOf(t.list_data)) |m| {
-                switch (self.simpleAssignable(source, m)) {
-                    .yes => return .yes,
-                    .unknown => any_unknown = true,
-                    .no => {},
-                }
-            }
-            return if (any_unknown) .unknown else .no;
-        }
         // Union sources: assignable if EVERY member is assignable.
         if (s.kind == .union_t) {
             var any_unknown = false;
@@ -16109,6 +16250,18 @@ pub const Checker = struct {
                 }
             }
             return if (any_unknown) .unknown else .yes;
+        }
+        // Union targets: assignable if assignable to any member.
+        if (t.kind == .union_t) {
+            var any_unknown = false;
+            for (self.store.idsOf(t.list_data)) |m| {
+                switch (self.simpleAssignable(source, m)) {
+                    .yes => return .yes,
+                    .unknown => any_unknown = true,
+                    .no => {},
+                }
+            }
+            return if (any_unknown) .unknown else .no;
         }
         return .unknown;
     }
@@ -16501,7 +16654,19 @@ pub const Checker = struct {
             }
             return null;
         }
-        if (t.kind == .union_t or t.kind == .intersection_t) {
+        if (t.kind == .union_t) {
+            var results: std.ArrayList(TypeId) = .empty;
+            defer results.deinit(self.gpa);
+            var i: usize = 0;
+            while (i < self.store.idsOf(self.store.get(obj_ty).list_data).len) : (i += 1) {
+                const m = self.store.idsOf(self.store.get(obj_ty).list_data)[i];
+                if (self.propertyTypeOfTypeId(m, key)) |r| results.append(self.gpa, r) catch return r;
+            }
+            if (results.items.len == 0) return null;
+            if (results.items.len == 1) return results.items[0];
+            return self.store.unionOf(results.items) catch results.items[0];
+        }
+        if (t.kind == .intersection_t) {
             for (self.store.idsOf(t.list_data)) |m| {
                 if (self.propertyTypeOfTypeId(m, key)) |r| return r;
             }
@@ -17793,6 +17958,17 @@ pub const Checker = struct {
         return self.store.add(copy) catch id;
     }
 
+    /// Record on a distributed union which alias produced it and with what
+    /// arguments, so `M<U>` can infer `U` from it.  It prints as its members.
+    fn tagDistributed(self: *Checker, id: TypeId, name: []const u8, args: []const TypeId) TypeId {
+        const t = self.store.get(id);
+        if (t.kind != .union_t or args.len == 0 or t.alias_name.len > 0) return id;
+        var copy = t.*;
+        copy.distributed_alias = name;
+        copy.alias_args = self.store.appendTypeIds(args) catch return id;
+        return self.store.add(copy) catch id;
+    }
+
     /// Stamp a structurally-resolved utility type (`Record<string, number>`,
     /// `Partial<Foo>`, ...) with its display name, since tsc renders these
     /// by name rather than expanding them.
@@ -18356,10 +18532,14 @@ pub const Checker = struct {
                     const ta_ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(ta_dd.lhs));
                     var result = resolved;
                     if (self.isConditionalBody(ta_ad.type_node)) {
-                        if (self.resolveConditionalAliasWithArgs(decl, ty_node, ta_ad)) |inst| {
+                        var distributed = false;
+                        if (self.resolveConditionalAliasWithArgs(decl, ty_node, ta_ad, &distributed)) |inst| {
                             // A distributed result is its members, not an
                             // instantiation to print by the alias name.
-                            if (!self.isConditionalAliasRef(inst) and self.distributesOverArg(ty_node, ta_ad)) return inst;
+                            if (distributed and !self.isConditionalAliasRef(inst) and !self.typeMentionsTypeParam(inst)) {
+                                var dist_args_buf: [8]TypeId = undefined;
+                                return self.tagDistributed(inst, name, self.collectTypeArgsParamAware(ty_node, &dist_args_buf));
+                            }
                             result = inst;
                         }
                     } else {
@@ -22600,6 +22780,102 @@ pub const Checker = struct {
         return self.store.typeRef(recv, &.{ab}) catch null;
     }
 
+    /// The method a call on a union of arrays resolves against when its
+    /// signatures are generic or overloaded: the one on the array of the
+    /// elements.  The member itself still prints per union member.
+    fn unionArrayMethod(self: *Checker, callee: NodeIndex) ?TypeId {
+        if (self.ast_ref.nodeTag(callee) != .member_expr) return null;
+        const d = self.ast_ref.nodeData(callee);
+        if (d.rhs == .none) return null;
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.rhs));
+        if (!eqAny(name, &.{ "map", "flatMap", "filter", "find", "findLast", "findIndex", "findLastIndex", "reduce", "reduceRight", "every", "concat" })) return null;
+        const receiver = self.typeOf(d.lhs);
+        const view = self.arrayOfUnionElements(receiver) orelse return null;
+        // A tuple's elements and a named type guard's narrowing are not
+        // modelled on the merged array.
+        for (self.store.idsOf(self.store.get(receiver).list_data)) |m| {
+            if (self.store.get(m).kind == .tuple_t) return null;
+        }
+        if (eqAny(name, &.{ "filter", "find", "findLast", "every" }) and !self.firstArgIsFunctionLiteral(callee)) return null;
+        return self.memberOnApparentType(view, name, d.lhs);
+    }
+
+    /// `Promise<A | B>` for `Promise<A> | Promise<B>`.
+    fn promiseOfUnion(self: *Checker, id: TypeId) ?TypeId {
+        const t = self.store.get(id);
+        if (t.kind != .union_t) return null;
+        var values: std.ArrayList(TypeId) = .empty;
+        defer values.deinit(self.gpa);
+        for (self.store.idsOf(t.list_data)) |m| {
+            const mt = self.store.get(m);
+            if (mt.kind != .type_ref or !std.mem.eql(u8, mt.name, "Promise")) return null;
+            const args = self.store.idsOf(mt.list_data);
+            if (args.len != 1) return null;
+            values.append(self.gpa, args[0]) catch return null;
+        }
+        const value = self.store.unionOf(values.items) catch return null;
+        return self.store.typeRef("Promise", &.{value}) catch null;
+    }
+
+    fn firstArgIsFunctionLiteral(self: *Checker, callee: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        if (callee.toInt() >= parents.len) return false;
+        const call: NodeIndex = @fromBackingInt(@intCast(parents[callee.toInt()]));
+        if (call == .none) return false;
+        const args = self.safeSubRange(self.ast_ref.nodeData(call).rhs) orelse return false;
+        if (args.end <= args.start) return false;
+        return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(self.ast_ref.extra_data[args.start])))) {
+            .arrow_fn, .fn_expr => true,
+            else => false,
+        };
+    }
+
+    /// The return of a call on a union of single-signature functions that
+    /// take the same parameters.  Null otherwise, and when one returns `void`,
+    /// which needs subtype reduction.
+    fn unionCallReturn(self: *Checker, id: TypeId) ?TypeId {
+        var params: ?[]const TypeId = null;
+        var results: std.ArrayList(TypeId) = .empty;
+        defer results.deinit(self.gpa);
+        for (self.store.idsOf(self.store.get(id).list_data)) |m| {
+            const mt = self.store.get(m);
+            if (mt.kind != .function_t or mt.signatures.end - mt.signatures.start != 1) return null;
+            const sig = self.store.signaturesOf(mt.signatures)[0];
+            const sig_params = self.store.signatureParamsOf(sig);
+            if (params) |first| {
+                if (first.len != sig_params.len) return null;
+                // A distributed function differs only in the member it names.
+                if (!mt.from_distribution) {
+                    for (first, sig_params) |a, b| if (!a.eq(b)) return null;
+                }
+            }
+            params = sig_params;
+            const ret = sig.return_type;
+            if (ret.eq(tymod.ID_VOID) or self.typeMentionsTypeParam(ret)) return null;
+            results.append(self.gpa, ret) catch return null;
+        }
+        // `undefined` and `null` print last.
+        var tail: std.ArrayList(TypeId) = .empty;
+        defer tail.deinit(self.gpa);
+        var i: usize = 0;
+        while (i < results.items.len) {
+            const r = self.store.get(results.items[i]);
+            if (r.kind == .union_t) {
+                const parts = self.store.idsOf(r.list_data);
+                _ = results.orderedRemove(i);
+                results.insertSlice(self.gpa, i, parts) catch return null;
+                continue;
+            }
+            if (r.kind == .undefined_t or r.kind == .null_t) {
+                tail.append(self.gpa, results.orderedRemove(i)) catch return null;
+                continue;
+            }
+            i += 1;
+        }
+        results.appendSlice(self.gpa, tail.items) catch return null;
+        return self.store.unionOf(results.items) catch null;
+    }
+
     fn inferCallReturn(self: *Checker, node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(node);
         const callee = data.lhs;
@@ -22718,7 +22994,8 @@ pub const Checker = struct {
         const node_tag = self.ast_ref.nodeTag(node);
         const in_optional_chain = node_tag == .optional_call_expr or
             self.calleeIsInOptionalChain(callee);
-        const lookup_ty = if (in_optional_chain) self.stripNullishForLookup(callee_ty) else callee_ty;
+        const lookup_ty = self.unionArrayMethod(callee) orelse
+            if (in_optional_chain) self.stripNullishForLookup(callee_ty) else callee_ty;
         const t = self.store.get(lookup_ty);
         const callee_unresolved = lookup_ty.eq(tymod.ID_UNKNOWN) or lookup_ty.eq(tymod.ID_ERROR);
         var result: TypeId = tymod.ID_UNKNOWN;
@@ -22754,6 +23031,11 @@ pub const Checker = struct {
                     result = tymod.ID_ANY;
                 }
             }
+        }
+        // A union of single-signature functions returns the union of their
+        // returns.
+        if (t.kind == .union_t) {
+            if (self.unionCallReturn(lookup_ty)) |r| result = r;
         }
         // Generic call-site inference — if the callee is a generic
         // function declaration in this file, infer its type parameters
@@ -23861,11 +24143,9 @@ pub const Checker = struct {
                 // callback (`let f: Mapper<string, number> = wrap(s => …)`).
                 {
                     const aa = self.store.idsOf(arg_t.alias_args);
-                    if (aa.len > 0 and arg_t.alias_name.len > 0) {
-                        const base = if (std.mem.indexOfScalar(u8, arg_t.alias_name, '<')) |lt|
-                            arg_t.alias_name[0..lt]
-                        else
-                            arg_t.alias_name;
+                    const tagged = if (arg_t.alias_name.len > 0) arg_t.alias_name else arg_t.distributed_alias;
+                    if (aa.len > 0 and tagged.len > 0) {
+                        const base = if (std.mem.indexOfScalar(u8, tagged, '<')) |lt| tagged[0..lt] else tagged;
                         if (std.mem.eql(u8, base, tname)) {
                             for (type_arg_nodes, 0..) |raw, ai| {
                                 if (ai >= aa.len) break;
@@ -23897,7 +24177,7 @@ pub const Checker = struct {
         if (tag == .ts_array_type) {
             // `T[]` matched against `arg_ty[]` — bind T to the element
             // type of arg_ty when arg_ty is an array.
-            const at = self.store.get(arg_ty);
+            const at = self.store.get(self.arrayOfUnionElements(arg_ty) orelse arg_ty);
             if (at.kind == .array_t or at.kind == .readonly_array_t or at.kind == .tuple_t) {
                 const elems = self.store.idsOf(at.list_data);
                 if (elems.len > 0) {
@@ -24904,7 +25184,7 @@ pub const Checker = struct {
                 has_spread = true;
                 // Best-effort: if spread source is array, peel; else any.
                 const inner = self.typeOf(self.ast_ref.nodeData(elem_node).lhs);
-                const t = self.store.get(inner);
+                const t = self.store.get(self.arrayOfUnionElements(inner) orelse inner);
                 if (t.kind == .array_t or t.kind == .readonly_array_t) {
                     const elems = self.store.idsOf(t.list_data);
                     buf[n_used] = if (elems.len == 0) tymod.ID_ANY else elems[0];
@@ -28158,6 +28438,24 @@ pub const Checker = struct {
             // Unresolved/unmodeled type_ref: computed access yields any.
             return tymod.ID_ANY;
         }
+        // A union reads the key from every member.  When a member has no
+        // answer, fall back to the first one that does.
+        if (obj.kind == .union_t and self.readsEveryMember(obj_ty)) {
+            var results: std.ArrayList(TypeId) = .empty;
+            defer results.deinit(self.gpa);
+            var i: usize = 0;
+            while (i < self.store.idsOf(self.store.get(obj_ty).list_data).len) : (i += 1) {
+                const m = self.store.idsOf(self.store.get(obj_ty).list_data)[i];
+                const mk = self.store.get(m).kind;
+                if (mk == .null_t or mk == .undefined_t or mk == .void_t) continue;
+                const t = self.inferComputedMember(m, key_node, obj_node);
+                if (tymod.isUnknown(&self.store, t)) break;
+                results.append(self.gpa, t) catch break;
+            } else {
+                if (results.items.len == 1) return results.items[0];
+                if (results.items.len > 1) return self.store.unionOf(results.items) catch results.items[0];
+            }
+        }
         // Union/intersection: walk members, take first concrete result.
         if (obj.kind == .union_t or obj.kind == .intersection_t) {
             for (self.store.idsOf(obj.list_data)) |m| {
@@ -28756,6 +29054,13 @@ pub const Checker = struct {
         const input_was_unknown = obj_ty.eq(tymod.ID_UNKNOWN) or obj_ty.eq(tymod.ID_ERROR);
         // Composite receivers: walk members.
         if (obj.kind == .union_t) {
+            // A distributed union of arrays or promises reads members as the
+            // array or promise of the whole union would.
+            if (!std.mem.eql(u8, prop_name, "length")) {
+                if (self.mergedDistributed(obj_ty)) |view| {
+                    return self.memberOnApparentType(view, prop_name, obj_node);
+                }
+            }
             // Per TS: every union member must have the property.  We
             // union each member's projected type — `({type:'A'} |
             // {type:'B'}).type` becomes `'A' | 'B'`.  Nullish members
@@ -29304,7 +29609,7 @@ pub const Checker = struct {
         // so an instantiated alias keeps its name instead of expanding.
         alias: {
             const aargs = self.store.idsOf(t.alias_args);
-            if (aargs.len == 0 or aargs.len > 8) break :alias;
+            if (t.alias_name.len == 0 or aargs.len == 0 or aargs.len > 8) break :alias;
             // Capture everything off `t` BEFORE any store mutation (substituteTypeId
             // / store.add realloc the types array and dangle `t`).
             const alias_name = t.alias_name; // slice into the (stable) string pool
@@ -35322,5 +35627,59 @@ test "conditional type: chained conditionals over a union evaluate each member o
     , null);
     defer file.deinit();
     const c = &file.checker;
-    try std.testing.expect(!c.typeOf(file.nth(.grouping_expr, 0)).eq(tymod.ID_UNKNOWN));
+    // tsc gives `7`: a literal that does not match is not yet decided, so every
+    // branch is kept.
+    try std.testing.expectEqualStrings("0 | 1 | 2 | 3 | 4 | 5 | 6 | 7", try c.typeToString(c.typeOf(file.nth(.grouping_expr, 0))));
+}
+
+test "conditional type: a distributed union of arrays reads like an array" {
+    const head =
+        \\type A<T> = T extends string ? T[] : never;
+        \\declare const v: A<"p" | "q">;
+        \\
+    ;
+    try expectShownType(head ++ "(v[0]);", "\"p\" | \"q\"");
+    try expectShownType(head ++ "const [d] = v;\n(d);", "\"p\" | \"q\"");
+    try expectShownType(head ++ "([...v]);", "(\"p\" | \"q\")[]");
+    try expectShownType(head ++ "(v.map(x => x));", "(\"p\" | \"q\")[]");
+    try expectShownType(head ++ "(v.pop());", "\"p\" | \"q\" | undefined");
+}
+
+test "conditional type: lookups on a distributed union of objects read every member" {
+    const head =
+        \\type M<T> = T extends string ? { v: T } : never;
+        \\declare function un<U>(m: M<U>): U;
+        \\declare const m: M<"p" | "q">;
+        \\
+    ;
+    try expectShownType(head ++ "(un(m));", "\"p\" | \"q\"");
+    try expectShownType(head ++ "(m[\"v\"]);", "\"p\" | \"q\"");
+    try expectShownType(head ++ "declare const i: M<\"p\" | \"q\">[\"v\"];\n(i);", "\"p\" | \"q\"");
+    try expectShownType(head ++ "const { v } = m;\n(v);", "\"p\" | \"q\"");
+}
+
+test "conditional type: a distributed branch substitutes reference arguments or keeps the alias name" {
+    try expectShownType(
+        \\type B<T> = T extends string ? Promise<T> : never;
+        \\declare const v: B<"p" | "q">;
+        \\(v);
+    , "Promise<\"p\"> | Promise<\"q\">");
+    try expectShownType(
+        \\type C<T> = T extends string ? `x${T}` : never;
+        \\declare const v: C<"p" | "q">;
+        \\(v);
+    , "C<\"p\" | \"q\">");
+}
+
+test "conditional type: a union that is not distributed is matched whole" {
+    try expectShownType(
+        \\type P<T> = keyof T extends "a" | "b" | "c" ? 1 : 0;
+        \\declare const v: P<{ a: 1; b: 2 }>;
+        \\(v);
+    , "1");
+    try expectShownType(
+        \\type H<T> = (T | never) extends Promise<infer R> ? R : "no";
+        \\declare const v: H<Promise<1> | Promise<2>>;
+        \\(v);
+    , "1 | 2");
 }

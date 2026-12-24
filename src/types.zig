@@ -191,6 +191,12 @@ pub const Type = struct {
     /// stored structurally so substitution (`Box<T>` → `Box<string>`) can update
     /// them and re-render `alias_name`.  Empty for non-generic / untagged types.
     alias_args: TypeIdList = .empty,
+    /// The conditional alias a distributed union came from, with `alias_args`
+    /// holding its arguments.  Not printed.
+    distributed_alias: []const u8 = "",
+    /// An object or tuple that is one member of a distributed conditional's
+    /// result.
+    from_distribution: bool = false,
     /// When non-empty, this literal is an enum *member* of the named enum
     /// (`Fruit.Apple` → enum_name = "Fruit"). Surfaced to the facade so it
     /// can OR-in ts.TypeFlags.EnumLiteral and synthesize an EnumMember symbol
@@ -349,6 +355,8 @@ pub const InternContext = struct {
         h.update(t.name);
         if (t.tp_owner != 0) h.update(std.mem.asBytes(&t.tp_owner));
         h.update(t.alias_name);
+        h.update(t.distributed_alias);
+        h.update(&.{@intFromBool(t.from_distribution)});
         h.update(t.display_name);
         h.update(t.symbol_scope);
         for (self.store.idsOf(t.alias_args)) |a| {
@@ -415,6 +423,8 @@ pub const InternContext = struct {
         if (!std.mem.eql(u8, ta.name, tb.name)) return false;
         if (ta.tp_owner != tb.tp_owner) return false;
         if (!std.mem.eql(u8, ta.alias_name, tb.alias_name)) return false;
+        if (!std.mem.eql(u8, ta.distributed_alias, tb.distributed_alias)) return false;
+        if (ta.from_distribution != tb.from_distribution) return false;
         if (!std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
         if (!std.mem.eql(u8, ta.symbol_scope, tb.symbol_scope)) return false;
         {
@@ -777,6 +787,7 @@ pub const TypeStore = struct {
         };
         if (t.name.len > 0) nt.name = try self.gpa.dupe(u8, t.name);
         if (t.alias_name.len > 0) nt.alias_name = try self.gpa.dupe(u8, t.alias_name);
+        if (t.distributed_alias.len > 0) nt.distributed_alias = try self.gpa.dupe(u8, t.distributed_alias);
         if (t.display_name.len > 0) nt.display_name = try self.gpa.dupe(u8, t.display_name);
         if (t.enum_name.len > 0) nt.enum_name = try self.gpa.dupe(u8, t.enum_name);
         if (t.symbol_scope.len > 0) nt.symbol_scope = try self.gpa.dupe(u8, t.symbol_scope);
