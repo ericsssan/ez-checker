@@ -15762,16 +15762,20 @@ pub const Checker = struct {
         return self.store.unionOf(non_never[0..nn]) catch tymod.ID_UNKNOWN;
     }
 
-    /// True when `id` is a conditional alias reference whose declared body
-    /// `resolved` is, or has as a member, another such reference: following it
-    /// can come back to `id`.  ez asks this before following a reference.
-    pub fn declaredBodyLoops(self: *Checker, id: TypeId, resolved: TypeId) bool {
-        return self.isConditionalAliasRef(id) and self.hasConditionalAliasRef(resolved, 0);
+    /// True when `name` is a conditional type alias whose declared body `body`
+    /// is, or has as a member, a reference to a conditional alias.  That body
+    /// resolves both branches with the type parameters unbound, so it is no
+    /// instantiation of the alias, and following the reference in it by name
+    /// can come back to the same reference.
+    fn declaredBodyLoops(self: *Checker, name: []const u8, body: TypeId) bool {
+        return self.isConditionalAlias(name) and self.hasConditionalAliasRef(body, 0);
     }
 
     fn hasConditionalAliasRef(self: *Checker, id: TypeId, depth: u8) bool {
         const t = self.store.get(id);
-        if (t.kind == .type_ref) return self.isConditionalAliasRef(id);
+        if (t.kind == .type_ref) {
+            return self.store.idsOf(t.list_data).len != 0 and self.isConditionalAlias(t.name);
+        }
         if (t.kind != .union_t and t.kind != .intersection_t) return false;
         if (depth == 8) return true;
         for (self.store.idsOf(t.list_data)) |m| {
@@ -15780,12 +15784,8 @@ pub const Checker = struct {
         return false;
     }
 
-    /// True for a `type_ref` `Name<args>` where `Name` is a conditional type
-    /// alias.
-    fn isConditionalAliasRef(self: *Checker, id: TypeId) bool {
-        const t = self.store.get(id);
-        if (t.kind != .type_ref or self.store.idsOf(t.list_data).len == 0) return false;
-        const decl = self.decl_index.primaryDecl(t.name) orelse return false;
+    fn isConditionalAlias(self: *Checker, name: []const u8) bool {
+        const decl = self.decl_index.primaryDecl(name) orelse return false;
         if (self.ast_ref.nodeTag(decl) != .ts_type_alias_decl) return false;
         const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         return self.isConditionalBody(ad.type_node);
@@ -18187,8 +18187,9 @@ pub const Checker = struct {
                 }
             }
         }
-        // User-declared enum/namespace/type-alias → resolve structurally.
-        if (self.resolveDeclaredType(name)) |resolved| {
+        // User-declared enum/namespace/type-alias → resolve structurally.  The
+        // unfiltered body: a conditional alias is instantiated below.
+        if (self.buildDeclaredType(name, null)) |resolved| {
             // Qualified type `A.B`: if `A` resolved to a namespace object_t,
             // look up the property `B` on it — `A.B` is the member type, not
             // the namespace type itself.
@@ -19654,14 +19655,23 @@ pub const Checker = struct {
         return self.resolveDeclaredTypeIn(name, null);
     }
 
-    /// THE declared-type resolver, keyed by (scope, name).  Runs inside a query.
+    /// THE declared-type lookup, keyed by (scope, name).  Null also for an
+    /// alias whose body must not be followed (`declaredBodyLoops`).
+    fn resolveDeclaredTypeIn(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
+        const body = self.buildDeclaredType(name, scope) orelse return null;
+        // A scoped lookup builds interfaces and classes only.
+        if (scope == null and self.declaredBodyLoops(name, body)) return null;
+        return body;
+    }
+
+    /// The declared-type resolver behind the lookup.  Runs inside a query.
     ///   * scope == null → AMBIENT: build from the `type_decl_nodes` primary,
     ///     merging ALL same-named declarations (legacy scope-blind behavior),
     ///     plus cross-file import fallback.
     ///   * scope != null → SCOPED: build only the scope-local declaration group
     ///     (interfaces/single class) of `name` whose namespace scope == scope.
     /// One cache, one recursion sentinel, one build dispatch.
-    fn resolveDeclaredTypeIn(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
+    fn buildDeclaredType(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
         if (self.typeCacheGet(name, scope)) |cached| return cached; // resolved or recursion sentinel
         if (self.provisionalType(name, scope)) |cut| return cut;
         // `interface Ik extends Ik-1` / alias links nest one build per level.
@@ -28054,7 +28064,7 @@ pub const Checker = struct {
             // not before the next call).
             const ref_name2 = self.store.get(obj_ty).name;
             if (self.resolveDeclaredType(ref_name2)) |resolved| {
-                if (!resolved.eq(obj_ty) and !self.declaredBodyLoops(obj_ty, resolved)) {
+                if (!resolved.eq(obj_ty)) {
                     const subst = self.applyDeclTypeArgs(obj_ty, ref_name2, resolved);
                     return self.inferComputedMember(subst, key_node, obj_node);
                 }
@@ -28260,7 +28270,7 @@ pub const Checker = struct {
                     return null;
                 }
                 if (self.resolveDeclaredType(ref_name)) |resolved| {
-                    if (!resolved.eq(obj_ty) and !self.declaredBodyLoops(obj_ty, resolved)) {
+                    if (!resolved.eq(obj_ty)) {
                         const subst = self.applyDeclTypeArgs(obj_ty, ref_name, resolved);
                         return self.memberWriteType(subst, prop_name, obj_node, readonly_to_any);
                     }
@@ -28753,11 +28763,9 @@ pub const Checker = struct {
                     if (!tymod.isUnknown(&self.store, t)) return t;
                 }
             }
-            // User-declared types — resolve via the declared cache.  Not a
-            // conditional alias with arguments: its declared body is not this
-            // instantiation, and can contain this reference again.
+            // User-declared types — resolve via the declared cache.
             if (self.resolveDeclaredType(ref_name)) |resolved| {
-                if (!resolved.eq(obj_ty) and !self.declaredBodyLoops(obj_ty, resolved)) {
+                if (!resolved.eq(obj_ty)) {
                     // Apply generic type arg substitution: e.g. TaggedPair<number> →
                     // substitute T=number throughout the resolved structural type before lookup.
                     const subst = self.applyDeclTypeArgs(obj_ty, ref_name, resolved);
@@ -35059,7 +35067,7 @@ test "recursive conditional alias: finite recursion keeps its display" {
 
 test "recursive conditional alias: a deferred alias with many branches" {
     // Matching the branches grows the type store while the check type is in
-    // use.  The page allocator unmaps the old buffer, so a read of it faults.
+    // use.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -35084,7 +35092,34 @@ test "recursive conditional alias: a property write through the reference is any
     try expectNodeDisplay(src, .member_expr, 0, "any");
 }
 
-test "recursive conditional alias: declaredBodyLoops tells which references not to follow" {
+test "recursive conditional alias: keyof the alias finishes" {
+    const d = "type D<T> = T extends string ? D<number> : { a: T };\n";
+    const sources = [_][]const u8{
+        d ++ "declare const k: keyof D<string>;\n[k];",
+        d ++ "type M = { [K in keyof D<string>]: 1 };\ndeclare const m: M;\n[m];",
+        d ++ "declare const k: keyof (D<string> & { z: 1 });\n[k];",
+        d ++ "function f<T>() { const k = null as any as ({ a: D<T[]> }[\"a\"] | keyof D<T>); [k]; }",
+    };
+    for (sources) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const c = &file.checker;
+        _ = try c.typeToString(c.typeOf(file.nth(.array_literal, 0)));
+        try std.testing.expect(!c.depthLimitStatus().incomplete());
+    }
+}
+
+test "recursive conditional alias: reading through the reference finishes" {
+    const d = "type D<T> = T extends string ? D<number> : { a: T };\n" ++
+        "declare const v: { a: D<number[]> }[\"a\"];\n";
+    try expectNodeDisplay(d ++ "v.a;", .member_expr, 0, "any");
+    try expectNodeDisplay(d ++ "v['a'];", .computed_member_expr, 0, "any");
+}
+
+test "recursive conditional alias: no declared type to follow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var file: StackTestFile = undefined;
@@ -35094,10 +35129,9 @@ test "recursive conditional alias: declaredBodyLoops tells which references not 
     , null);
     defer file.deinit();
     const c = &file.checker;
-    const trim = try c.store.typeRef("Trim", &.{tymod.ID_STRING});
-    try std.testing.expect(c.declaredBodyLoops(trim, c.resolveDeclaredTypePub("Trim").?));
-    const box = try c.store.typeRef("Box", &.{tymod.ID_STRING});
-    try std.testing.expect(!c.declaredBodyLoops(box, c.resolveDeclaredTypePub("Box").?));
+    try std.testing.expectEqual(null, c.resolveDeclaredTypePub("Trim"));
+    try std.testing.expectEqual(null, c.resolveDeclaredTypePub("Trim"));
+    try std.testing.expect(c.resolveDeclaredTypePub("Box") != null);
 }
 
 test "recursive conditional alias: only instantiations inside the same alias count" {
