@@ -6,6 +6,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Added
 
+- `Checker.isConditionalAliasRef(id)` tells a lint rule that a type is an unexpanded reference `Name<args>` to a conditional alias of the file, whose result is not known. ([ericsssan/ez#127](https://github.com/ericsssan/ez/issues/127))
 - `Checker.depthLimitStatus()` reports stack-budget cuts with a per-file count and the first affected query location. The CLI reports incomplete types on stderr, and the oracle includes a stack-limit hit count. ([#47](https://github.com/ericsssan/ez-checker/issues/47))
 - `Checker.canParseHere()` tells a module resolver whether enough of the running query's stack budget is left to parse a module. The CLI uses it: a dependency is parsed only while enough of the budget is left. ([#91](https://github.com/ericsssan/ez-checker/issues/91))
 
