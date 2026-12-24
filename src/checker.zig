@@ -1396,7 +1396,7 @@ pub const Checker = struct {
     /// is expanding right now, outermost first.
     alias_expansions: [max_alias_expansion_depth]AliasExpansion = undefined,
     alias_expansion_depth: u8 = 0,
-    /// Instantiations made since `alias_expansions` was last empty.
+    /// Recursive instantiations made since `alias_expansions` was last empty.
     alias_expansion_count: u16 = 0,
 
     /// When > 0, resolveTypeRef returns type_param TypeIds for in-scope type parameters
@@ -15381,8 +15381,8 @@ pub const Checker = struct {
         if (self.emptyLiteralIntersection(check_ty)) check_ty = tymod.ID_NEVER;
 
         // Distributive: union check type → map conditional over members.
-        const check_t = self.store.get(check_ty);
-        if (check_t.kind == .union_t) {
+        const check_kind = self.store.get(check_ty).kind;
+        if (check_kind == .union_t) {
             return self.distributeConditional(check_ty, extends_node, true_node, false_node, keys, vals);
         }
 
@@ -15428,7 +15428,7 @@ pub const Checker = struct {
                 // Evaluating both branches would yield a `branch | never` union
                 // whose `any` branch makes the whole thing read as `any` — a
                 // false positive for the no-unsafe-* rules. Keep it unknown.
-                if (check_t.kind == .type_param) {
+                if (check_kind == .type_param) {
                     // Deferred conditional — display it symbolically with the
                     // substituted parts (`T extends U ? X : Y`).
                     const ex = self.resolveTypeNodeWithSubst(extends_node, keys, vals);
@@ -15762,7 +15762,24 @@ pub const Checker = struct {
         return self.store.unionOf(non_never[0..nn]) catch tymod.ID_UNKNOWN;
     }
 
-    /// True when `ty_node` (possibly parenthesized) is a ts_conditional_type.
+    /// True when `id` is a conditional alias reference whose declared body
+    /// `resolved` is, or has as a member, another such reference: following it
+    /// can come back to `id`.  ez asks this before following a reference.
+    pub fn declaredBodyLoops(self: *Checker, id: TypeId, resolved: TypeId) bool {
+        return self.isConditionalAliasRef(id) and self.hasConditionalAliasRef(resolved, 0);
+    }
+
+    fn hasConditionalAliasRef(self: *Checker, id: TypeId, depth: u8) bool {
+        const t = self.store.get(id);
+        if (t.kind == .type_ref) return self.isConditionalAliasRef(id);
+        if (t.kind != .union_t and t.kind != .intersection_t) return false;
+        if (depth == 8) return true;
+        for (self.store.idsOf(t.list_data)) |m| {
+            if (self.hasConditionalAliasRef(m, depth + 1)) return true;
+        }
+        return false;
+    }
+
     /// True for a `type_ref` `Name<args>` where `Name` is a conditional type
     /// alias.
     fn isConditionalAliasRef(self: *Checker, id: TypeId) bool {
@@ -15774,6 +15791,7 @@ pub const Checker = struct {
         return self.isConditionalBody(ad.type_node);
     }
 
+    /// True when `ty_node` (possibly parenthesized) is a ts_conditional_type.
     fn isConditionalBody(self: *Checker, ty_node: NodeIndex) bool {
         if (ty_node == .none) return false;
         var n = ty_node;
@@ -15848,8 +15866,9 @@ pub const Checker = struct {
     /// Nesting limit for recursion whose arguments differ at every level
     /// (`F<T[]>` inside `F<T>`).
     const max_alias_expansion_depth = 50;
-    /// Limit on the instantiations below one outermost expansion: a body with
-    /// several such references multiplies at every level.
+    /// Limit on the instantiations of an alias inside its own expansion, below
+    /// one outermost expansion: a body with several such references multiplies
+    /// at every level.
     const max_alias_expansion_count = 1000;
 
     /// True when `decl` is already being expanded with `args`.  Arguments are
@@ -15914,8 +15933,12 @@ pub const Checker = struct {
         if (nsub == 0) return null;
         const args = vals_buf[0..nsub];
         if (self.alias_expansion_depth == 0) self.alias_expansion_count = 0;
+        var recursive = false;
+        for (self.alias_expansions[0..self.alias_expansion_depth]) |frame| {
+            if (frame.decl == decl) recursive = true;
+        }
         if (self.alias_expansion_depth == max_alias_expansion_depth or
-            self.alias_expansion_count == max_alias_expansion_count or
+            (recursive and self.alias_expansion_count == max_alias_expansion_count) or
             self.aliasExpansionActive(decl, args))
         {
             const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ref_node));
@@ -15923,7 +15946,7 @@ pub const Checker = struct {
         }
         self.alias_expansions[self.alias_expansion_depth] = .{ .decl = decl, .args = vals_buf, .len = @intCast(nsub) };
         self.alias_expansion_depth += 1;
-        self.alias_expansion_count += 1;
+        if (recursive) self.alias_expansion_count += 1;
         defer self.alias_expansion_depth -= 1;
         return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..nsub], args);
     }
@@ -28031,7 +28054,7 @@ pub const Checker = struct {
             // not before the next call).
             const ref_name2 = self.store.get(obj_ty).name;
             if (self.resolveDeclaredType(ref_name2)) |resolved| {
-                if (!resolved.eq(obj_ty) and !self.isConditionalAliasRef(obj_ty)) {
+                if (!resolved.eq(obj_ty) and !self.declaredBodyLoops(obj_ty, resolved)) {
                     const subst = self.applyDeclTypeArgs(obj_ty, ref_name2, resolved);
                     return self.inferComputedMember(subst, key_node, obj_node);
                 }
@@ -28237,7 +28260,7 @@ pub const Checker = struct {
                     return null;
                 }
                 if (self.resolveDeclaredType(ref_name)) |resolved| {
-                    if (!resolved.eq(obj_ty)) {
+                    if (!resolved.eq(obj_ty) and !self.declaredBodyLoops(obj_ty, resolved)) {
                         const subst = self.applyDeclTypeArgs(obj_ty, ref_name, resolved);
                         return self.memberWriteType(subst, prop_name, obj_node, readonly_to_any);
                     }
@@ -28734,7 +28757,7 @@ pub const Checker = struct {
             // conditional alias with arguments: its declared body is not this
             // instantiation, and can contain this reference again.
             if (self.resolveDeclaredType(ref_name)) |resolved| {
-                if (!resolved.eq(obj_ty) and !self.isConditionalAliasRef(obj_ty)) {
+                if (!resolved.eq(obj_ty) and !self.declaredBodyLoops(obj_ty, resolved)) {
                     // Apply generic type arg substitution: e.g. TaggedPair<number> →
                     // substitute T=number throughout the resolved structural type before lookup.
                     const subst = self.applyDeclTypeArgs(obj_ty, ref_name, resolved);
@@ -35032,4 +35055,68 @@ test "recursive conditional alias: finite recursion keeps its display" {
         \\declare const a: Flatten<number[][][][]>;
         \\[a];
     , .array_literal, 0, "Flatten<number[][][][]>[]");
+}
+
+test "recursive conditional alias: a deferred alias with many branches" {
+    // Matching the branches grows the type store while the check type is in
+    // use.  The page allocator unmaps the old buffer, so a read of it faults.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "type M<T> = ");
+    for (0..17) |i| {
+        try src.appendSlice(a, try std.fmt.allocPrint(a, "T extends {{ k{d}: 'v{d}' }} ? M<T> | {{ a{d}: T }} : ", .{ i, i, i }));
+    }
+    try src.appendSlice(a, "T;\nfunction f<T>(x: unknown) { const m = x as M<T>; [m]; }\n");
+    var file: StackTestFile = undefined;
+    try file.init(a, src.items, null);
+    defer file.deinit();
+    var c = try Checker.init(std.heap.page_allocator, &file.tree, &file.sem, .{});
+    defer c.deinit();
+    const shown = try c.typeToString(c.typeOf(file.nth(.array_literal, 0)));
+    try std.testing.expectEqualStrings("M<T>[]", shown);
+}
+
+test "recursive conditional alias: a property write through the reference is any" {
+    const src = "type D<T> = T extends string ? D<number> : { n: T };\n" ++
+        "declare const d: D<string>;\nd.n = 1;\n";
+    try expectNodeDisplay(src, .member_expr, 0, "any");
+}
+
+test "recursive conditional alias: declaredBodyLoops tells which references not to follow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(),
+        \\type Trim<S extends string> = S extends ` ${infer R}` ? Trim<R> : S;
+        \\type Box<T> = T extends string ? { v: T } : never;
+    , null);
+    defer file.deinit();
+    const c = &file.checker;
+    const trim = try c.store.typeRef("Trim", &.{tymod.ID_STRING});
+    try std.testing.expect(c.declaredBodyLoops(trim, c.resolveDeclaredTypePub("Trim").?));
+    const box = try c.store.typeRef("Box", &.{tymod.ID_STRING});
+    try std.testing.expect(!c.declaredBodyLoops(box, c.resolveDeclaredTypePub("Box").?));
+}
+
+test "recursive conditional alias: only instantiations inside the same alias count" {
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(std.testing.allocator);
+    try src.appendSlice(std.testing.allocator, "type B0<T> = T extends string ? [T] : never;\n");
+    for (1..11) |i| {
+        const line = try std.fmt.allocPrint(std.testing.allocator, "type B{d}<T> = T extends string ? [B{d}<T>, B{d}<`${{T}}a`>] : never;\n", .{ i, i - 1, i - 1 });
+        defer std.testing.allocator.free(line);
+        try src.appendSlice(std.testing.allocator, line);
+    }
+    try src.appendSlice(std.testing.allocator, "declare const b: B10<'x'>;\n[b];\n");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src.items, null);
+    defer file.deinit();
+    const c = &file.checker;
+    const shown = try c.typeToString(c.typeOf(file.nth(.array_literal, 0)));
+    // The second element is expanded, not left as a reference.
+    try std.testing.expect(std.mem.startsWith(u8, shown, "[B9<T>, [B8<T>, [B7<T>, "));
 }
