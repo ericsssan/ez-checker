@@ -1016,12 +1016,8 @@ pub const Checker = struct {
     /// Declared types of this file built from possibly cut results, under
     /// their `type_cache` keys.  Reused by the running outermost query and
     /// dropped with `trip_provisional`, so a later one can recover.
-    /// Every reuse counts in `cut_marks`.
+    /// Every reuse counts in `query_cuts`.
     trip_provisional_types: std.StringHashMapUnmanaged(TypeId) = .empty,
-    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry, and
-    /// cuts in other checkers of the running query: a result is free of cuts
-    /// only if this did not move while computing it.
-    cut_marks: u64 = 0,
     /// Chain-link nodes whose types `prewarmSpine` stored only for the
     /// duration of the enclosing query because they were computed in a
     /// state where `typeOf` doesn't normally persist results.  Cleared (back
@@ -1042,10 +1038,6 @@ pub const Checker = struct {
     /// Source offset of the query that was cut first (see `queryOffset`).
     /// Never changes once set; null while nothing was cut.
     first_cut_offset: ?u32 = null,
-    /// `cut_marks` when the current outermost query started. Once
-    /// it differs, anything computed in this query may have read a cut
-    /// (provisional) result, so caches that outlive the query skip it.
-    query_trips_start: u64 = 0,
     /// Upward flow walks (narrowAtUse / narrowMemberAtUse): the top of a long
     /// run of chain links (see `chainRunTop`), so each walk crosses a
     /// 100,000-link chain in a few steps instead of one per link.
@@ -1907,17 +1899,28 @@ pub const Checker = struct {
     /// checkers of a query use one native stack, so they share its budget.
     threadlocal var running_query: ?*Checker = null;
 
+    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry in
+    /// the running outermost query, by any checker.  One count for all of
+    /// them: in an import cycle a module is asked again while it answers, and
+    /// can then read a cut result along a path `running_query` does not show.
+    threadlocal var query_cuts: u64 = 0;
+
+    /// Calls made after such a cut, any of which may answer from a cut result
+    /// without counting one.  `resolveDeclaredTypeIn` compares it around an
+    /// import.
+    threadlocal var calls_after_cut: u64 = 0;
+
     /// Start a query at `frame`, the caller's frame address, unless this
     /// checker already runs one: a nested call keeps the budget it is in.
     /// Every public function that can build types calls this first, and
     /// `endQuery` on return if the result is true.
     noinline fn beginQuery(self: *Checker, frame: usize, origin: QueryOrigin) bool {
-        if (self.in_query) {
-            if (running_query) |asker| {
-                if (asker != self and self.queryTripped()) asker.cut_marks +%= 1;
-            }
-            return false;
+        if (running_query == null) {
+            query_cuts = 0;
+        } else if (query_cuts != 0) {
+            calls_after_cut +%= 1;
         }
+        if (self.in_query) return false;
         if (self.held_cut != 0) self.dropStaleCut();
         self.in_query = true;
         self.outer_query = running_query;
@@ -1928,12 +1931,6 @@ pub const Checker = struct {
             self.query_top = outer.query_top;
         }
         running_query = self;
-        self.query_trips_start = self.cut_marks;
-        // Started after a cut: it can read the cut result from the checker
-        // that has it, without a cut of its own.
-        if (self.outer_query) |outer| {
-            if (outer.queryTripped()) self.cut_marks +%= 1;
-        }
         self.query_origin = origin;
         return true;
     }
@@ -1950,9 +1947,6 @@ pub const Checker = struct {
                 const root = outermostQuery(outer);
                 if (root.cut_query == 0) root.cut_query = next_cut_query.fetchAdd(1, .monotonic);
                 self.held_cut = root.cut_query;
-                // It can answer the next importer from these without a cut,
-                // so tell this one what it read.
-                outer.cut_marks +%= 1;
             }
         } else {
             self.dropCut();
@@ -2022,10 +2016,11 @@ pub const Checker = struct {
         return self.ast_ref.tokenStart(self.ast_ref.nodeMainToken(node));
     }
 
-    /// True when the current query has been cut short anywhere so far: its
-    /// results may be (or depend on) truncated types and must not outlive it.
+    /// True when the running outermost query has been cut short anywhere so
+    /// far: results may be (or depend on) truncated types and must not
+    /// outlive it.
     fn queryTripped(self: *const Checker) bool {
-        return self.in_query and self.cut_marks != self.query_trips_start;
+        return self.in_query and query_cuts != 0;
     }
 
     /// True once the current query has used up its native stack budget (see
@@ -2043,13 +2038,7 @@ pub const Checker = struct {
         if (!self.depth_limit_hit) self.first_cut_offset = self.queryOffset();
         self.depth_limit_hit = true;
         self.depth_limit_trips +%= 1;
-        self.cut_marks +%= 1;
-        // The other checkers in this query must not keep what they build
-        // from it either.
-        var waiting = running_query;
-        while (waiting) |c| : (waiting = c.outer_query) {
-            if (c != self) c.cut_marks +%= 1;
-        }
+        query_cuts +%= 1;
     }
 
     /// The lowest frame address a query starting at `frame` may reach under
@@ -19550,7 +19539,7 @@ pub const Checker = struct {
         var kb: [384]u8 = undefined;
         const key = typeCacheKey(&kb, name, scope) orelse return null;
         const val = self.trip_provisional_types.get(key) orelse return null;
-        self.cut_marks +%= 1;
+        query_cuts +%= 1;
         return val;
     }
 
@@ -19618,7 +19607,7 @@ pub const Checker = struct {
 
         // AMBIENT build.
         const decl = self.decl_index.primaryDecl(name) orelse {
-            const marks_before = self.cut_marks;
+            const cuts_before = query_cuts +% calls_after_cut;
             // Not declared locally — try cross-file import resolution.  The
             // answer is kept for good even when a stack budget cut it: asking
             // again per query copies the type each time, and multiplies the
@@ -19634,7 +19623,7 @@ pub const Checker = struct {
                 const tr = self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
                 // Refused for lack of stack (`canParseHere`): ask again in a
                 // later query.
-                if (self.cut_marks != marks_before) {
+                if (query_cuts +% calls_after_cut != cuts_before) {
                     self.finishDeclaredType(name, null, tr);
                 } else {
                     self.typeCachePut(name, null, tr);
@@ -34397,11 +34386,10 @@ test "stack cache: a cut declared type is built once per query and then dropped"
     try file.init(a, src.items, 512 * 1024);
     defer file.deinit();
     for (1..4) |n| {
-        const marks = file.checker.cut_marks;
         _ = file.checker.resolveDeclaredTypePub("A11").?;
         try std.testing.expectEqual(n, file.checker.depthLimitStatus().hits);
         // One cut, then one reuse for the second reference in each of `A1`..`A11`.
-        try std.testing.expectEqual(1 + 11, file.checker.cut_marks - marks);
+        try std.testing.expectEqual(1 + 11, Checker.query_cuts);
         try std.testing.expectEqual(0, file.checker.trip_provisional_types.count());
     }
 }
@@ -34629,7 +34617,7 @@ const StackTestModuleSet = struct {
 /// `c1` and `c2` import `K` from `leaf`, which holds a chain far longer than
 /// `budget` allows.  `main` is queried once within the budget and cut in
 /// `leaf`, then again without it, when `q` (`c2.r`) has to be complete.
-fn expectSecondImporterRecovers(budget: usize, main: []const u8, leaf_head: []const u8, leaf_tail: []const u8) !void {
+fn expectSecondImporterRecovers(budget: usize, main: []const u8, c2_src: ?[]const u8, leaf_head: []const u8, leaf_tail: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -34642,7 +34630,7 @@ fn expectSecondImporterRecovers(budget: usize, main: []const u8, leaf_head: []co
     const importer = "import { K } from './leaf'; export const r = new K().q;";
 
     var files: [4]StackTestFile = undefined;
-    for (&files, [_][]const u8{ src.items, importer, importer, main }) |*f, source| try f.init(a, source, budget);
+    for (&files, [_][]const u8{ src.items, importer, c2_src orelse importer, main }) |*f, source| try f.init(a, source, budget);
     defer for (&files) |*f| f.deinit();
     const leaf, const c1, const c2, const root = .{ &files[0], &files[1], &files[2], &files[3] };
     var set: StackTestModuleSet = .{ .specs = &.{ "./leaf", "./c1", "./c2" }, .checkers = &.{ &leaf.checker, &c1.checker, &c2.checker } };
@@ -34664,14 +34652,21 @@ test "stack cache: a second importer of a module holding a cut is not kept" {
     // `c1.r` is cut in `leaf`; `c2.r` is then answered from what `leaf` kept,
     // without a cut of its own.
     const main = "import { r as p } from './c1'; import { r as q } from './c2';\n[p, q];";
-    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, "", "" });
+    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, null, "", "" });
 }
 
 test "stack cache: a module asked back in an import cycle tells the asker about a cut" {
     // `leaf` imports `c2.r`, so building `w` asks `c2` while `c2`'s own query
     // is waiting for `leaf`.
     const main = "import { w } from './leaf'; import { r as q } from './c2';\n[w, q];";
-    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, "import { r } from './c2';\n", "export const w = [K, r];\n" });
+    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, null, "import { r } from './c2';\n", "export const w = [K, r];\n" });
+}
+
+test "stack cache: a module asked twice through an import cycle keeps no cut result" {
+    // `c2.x` asks `leaf.w`, which asks back for `c2.r`, which asks `leaf` again.
+    const main = "import { x, r as q } from './c2';\n[x, q];";
+    const c2 = "import { K, w } from './leaf'; export const r = new K().q; export const x = [w];";
+    try onBigStack(expectSecondImporterRecovers, .{ 1024 * 1024, main, c2, "import { r } from './c2';\n", "export const w = [K, r];\n" });
 }
 
 test "stack cache: a contextual property key is not kept by a cut query" {
@@ -34920,10 +34915,9 @@ test "stack cache: a cut declared type is built once inside a typeOf query" {
     try file.init(a, src.items, 512 * 1024);
     defer file.deinit();
     for (1..4) |n| {
-        const marks = file.checker.cut_marks;
         _ = file.checker.typeOf(file.nth(.computed_member_expr, 0));
         try std.testing.expectEqual(n, file.checker.depthLimitStatus().hits);
-        try std.testing.expectEqual(1 + 11, file.checker.cut_marks - marks);
+        try std.testing.expectEqual(1 + 11, Checker.query_cuts);
         try std.testing.expectEqual(0, file.checker.trip_provisional_types.count());
     }
 }
