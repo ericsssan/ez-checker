@@ -475,27 +475,76 @@ pub const InternContext = struct {
     }
 };
 
+/// Append-only list whose elements never move out from under a reader.  Growth
+/// allocates a larger buffer and retires the old one until `deinit`, so a
+/// pointer or slice taken from `items` stays readable however much is appended
+/// afterwards, and `appendSlice` accepts a slice of the list itself.  A held
+/// pointer may address a retired copy: it does not see later in-place writes.
+///
+/// Capacity doubles, so the retired buffers together are smaller than the
+/// live one.
+pub fn StableList(comptime T: type) type {
+    return struct {
+        items: []T = &.{},
+        capacity: usize = 0,
+        retired: std.ArrayList([]T) = .empty,
+
+        const Self = @This();
+
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            for (self.retired.items) |buf| gpa.free(buf);
+            self.retired.deinit(gpa);
+            gpa.free(self.items.ptr[0..self.capacity]);
+            self.* = .{};
+        }
+
+        pub fn append(self: *Self, gpa: std.mem.Allocator, item: T) !void {
+            try self.appendSlice(gpa, &.{item});
+        }
+
+        pub fn appendSlice(self: *Self, gpa: std.mem.Allocator, new: []const T) !void {
+            const len = self.items.len;
+            const needed = len + new.len;
+            if (needed > self.capacity) try self.grow(gpa, needed);
+            self.items.len = needed;
+            @memcpy(self.items[len..], new);
+        }
+
+        fn grow(self: *Self, gpa: std.mem.Allocator, needed: usize) !void {
+            try self.retired.ensureUnusedCapacity(gpa, 1);
+            const buf = try gpa.alloc(T, @max(needed, self.capacity * 2, 16));
+            @memcpy(buf[0..self.items.len], self.items);
+            if (self.capacity > 0) self.retired.appendAssumeCapacity(self.items.ptr[0..self.capacity]);
+            self.items.ptr = buf.ptr;
+            self.capacity = buf.len;
+        }
+    };
+}
+
+/// Pointers returned by `get`, and slices returned by `idsOf`, `propsOf`,
+/// `signaturesOf` and the signature-param accessors, stay valid until
+/// `deinit`, also across later adds and appends.
 pub const TypeStore = struct {
     gpa: std.mem.Allocator,
-    types: std.ArrayList(Type) = .empty,
+    types: StableList(Type) = .{},
     /// Structural-interning index: dedups identical types so independently-
     /// built-but-equal types share one slot.  Without it, generic/mapped-type
     /// expansion produced hundreds of thousands of duplicate types.
     intern: std.HashMapUnmanaged(TypeId, void, InternContext, std.hash_map.default_max_load_percentage) = .empty,
     /// Backing storage for TypeIdList payloads (union/intersection/tuple).
-    type_id_pool: std.ArrayList(TypeId) = .empty,
+    type_id_pool: StableList(TypeId) = .{},
     /// Backing storage for object_props.
-    object_prop_pool: std.ArrayList(ObjectProp) = .empty,
+    object_prop_pool: StableList(ObjectProp) = .{},
     /// Backing storage for signature_params (TypeIds packed).
-    signature_pool: std.ArrayList(Signature) = .empty,
-    signature_param_pool: std.ArrayList(TypeId) = .empty,
+    signature_pool: StableList(Signature) = .{},
+    signature_param_pool: StableList(TypeId) = .{},
     /// Parallel to signature_param_pool: source-text name for each param slot.
     /// Slices point into the AST source buffer (no allocation needed).
     /// Indexed by the same params_start..params_end range as signature_param_pool.
-    signature_param_name_pool: std.ArrayList([]const u8) = .empty,
+    signature_param_name_pool: StableList([]const u8) = .{},
     /// Parallel to signature_param_pool: whether each param is optional (has `?`
     /// or a default value).  Indexed by the same params_start..params_end range.
-    signature_param_optional_pool: std.ArrayList(bool) = .empty,
+    signature_param_optional_pool: StableList(bool) = .{},
 
     /// "Committed" pool lengths — the prefix referenced by KEPT (interned)
     /// types. The dedup reclaim in `add` may only give back tail ranges that lie
@@ -510,7 +559,6 @@ pub const TypeStore = struct {
     pub fn init(gpa: std.mem.Allocator) !TypeStore {
         var self: TypeStore = .{ .gpa = gpa };
         errdefer self.deinit();
-        try self.types.ensureTotalCapacity(gpa, SINGLETON_COUNT);
         // Order MUST match the ID_* constants above.
         try self.types.append(gpa, .{ .kind = .any });
         try self.types.append(gpa, .{ .kind = .unknown });
@@ -551,37 +599,7 @@ pub const TypeStore = struct {
         return &self.types.items[i];
     }
 
-    /// DEBUG SWEEP ONLY: force `types` to move on every add, so any pointer or
-    /// name slice held across a store mutation dangles deterministically instead
-    /// of surviving by luck of the allocator.  Flip on, run the corpus, fix what
-    /// crashes.  Must be `false` in committed code.
-    const paranoid_realloc = false;
-
-    /// How often the array is moved when the sweep is on.  1 catches every
-    /// dangling read but is O(n) per add — the full corpus exhausts memory, so
-    /// run per-file-family at 1, or the whole corpus at 16.
-    const paranoid_every: u32 = 1;
-
-    var paranoid_tick: u32 = 0;
-
-    fn forceMove(self: *TypeStore) void {
-        if (!paranoid_realloc) return;
-        // Moving on EVERY add is O(n) per add and exhausts memory on the full
-        // corpus; every 16th still guarantees a move between a binding and a
-        // later use in any non-trivial call chain.
-        paranoid_tick +%= 1;
-        if (paranoid_tick % paranoid_every != 0) return;
-        const n = self.types.items.len;
-        const fresh = self.gpa.alloc(Type, n + 8) catch return;
-        @memcpy(fresh[0..n], self.types.items[0..n]);
-        self.gpa.free(self.types.allocatedSlice());
-        self.types.items.ptr = fresh.ptr;
-        self.types.items.len = n;
-        self.types.capacity = fresh.len;
-    }
-
     pub fn add(self: *TypeStore, ty: Type) !TypeId {
-        defer self.forceMove();
         // Tentatively append so the intern context can hash/compare it, then
         // dedup.  On a hit, discard the tentative type and reclaim the pool
         // tails it just appended (append-then-add ⇒ those ranges are the tail).
@@ -1722,3 +1740,54 @@ test "typeParamConstraint / apparentType resolve constrained type params" {
     try std.testing.expect(apparentType(&store, ID_NUMBER).eq(ID_NUMBER));
 }
 
+test "TypeStore pointers and slices stay valid as the store grows" {
+    var store = try TypeStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const ids = try store.appendTypeIds(&.{ ID_NUMBER, ID_STRING });
+    const props = try store.appendObjectProps(&.{.{ .name = "a", .type_id = ID_NUMBER }});
+    const params = try store.appendSignatureParamsFull(&.{ID_STRING}, &.{"x"}, &.{true});
+    const sigs = try store.appendSignatures(&.{.{ .params_start = params.start, .params_end = params.end, .return_type = ID_VOID }});
+    const obj = try store.add(.{ .kind = .object_t, .list_data = ids, .object_props = props, .signatures = sigs });
+
+    const t = store.get(obj);
+    const held_ids = store.idsOf(ids);
+    const held_props = store.propsOf(props);
+    const held_sigs = store.signaturesOf(sigs);
+    const held_params = store.signatureParamsOf(held_sigs[0]);
+    const held_names = store.signatureParamNamesOf(held_sigs[0]);
+    const held_optionals = store.signatureParamOptionalsOf(held_sigs[0]);
+
+    // Large enough that every list outgrows its buffer many times.
+    for (0..20_000) |i| {
+        _ = try store.numberLiteral(@floatFromInt(i));
+        _ = try store.appendTypeIds(&.{ID_ANY});
+        _ = try store.appendObjectProps(&.{.{ .name = "b", .type_id = ID_ANY }});
+        const p = try store.appendSignatureParams(&.{ID_ANY}, &.{});
+        _ = try store.appendSignatures(&.{.{ .params_start = p.start, .params_end = p.end, .return_type = ID_ANY }});
+    }
+
+    try std.testing.expectEqual(TypeKind.object_t, t.kind);
+    try std.testing.expectEqualSlices(TypeId, &.{ ID_NUMBER, ID_STRING }, held_ids);
+    try std.testing.expectEqualStrings("a", held_props[0].name);
+    try std.testing.expect(held_sigs[0].return_type.eq(ID_VOID));
+    try std.testing.expectEqualSlices(TypeId, &.{ID_STRING}, held_params);
+    try std.testing.expectEqualStrings("x", held_names[0]);
+    try std.testing.expect(held_optionals[0]);
+}
+
+test "TypeStore appends a slice of its own list across growth" {
+    var store = try TypeStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    // Each round doubles the list, so every append has to grow it.
+    var list = try store.appendTypeIds(&.{ ID_NUMBER, ID_STRING });
+    for (0..14) |_| {
+        const start: u32 = @intCast(store.type_id_pool.items.len);
+        _ = try store.appendTypeIds(store.idsOf(list));
+        _ = try store.appendTypeIds(store.idsOf(list));
+        list = .{ .start = start, .end = @intCast(store.type_id_pool.items.len) };
+    }
+    for (store.idsOf(list), 0..) |id, i|
+        try std.testing.expect(id.eq(if (i % 2 == 0) ID_NUMBER else ID_STRING));
+}
