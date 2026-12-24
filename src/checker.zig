@@ -15785,11 +15785,18 @@ pub const Checker = struct {
         return self.isConditionalAlias(name) and self.hasConditionalAliasRef(body, 0);
     }
 
+    /// True when `id` is a reference `Name<args>` to a conditional type alias
+    /// declared in this file, left unexpanded.  What it evaluates to is not
+    /// known, so a lint rule should treat it like `any`.
+    pub fn isConditionalAliasRef(self: *Checker, id: TypeId) bool {
+        const t = self.store.get(id);
+        if (t.kind != .type_ref) return false;
+        return self.store.idsOf(t.list_data).len != 0 and self.isConditionalAlias(t.name);
+    }
+
     fn hasConditionalAliasRef(self: *Checker, id: TypeId, depth: u8) bool {
         const t = self.store.get(id);
-        if (t.kind == .type_ref) {
-            return self.store.idsOf(t.list_data).len != 0 and self.isConditionalAlias(t.name);
-        }
+        if (t.kind == .type_ref) return self.isConditionalAliasRef(id);
         if (t.kind != .union_t and t.kind != .intersection_t) return false;
         if (depth == 8) return true;
         for (self.store.idsOf(t.list_data)) |m| {
@@ -35190,4 +35197,27 @@ test "recursive conditional alias: only instantiations inside the same alias cou
     const shown = try c.typeToString(c.typeOf(file.nth(.array_literal, 0)));
     // The second element is expanded, not left as a reference.
     try std.testing.expect(std.mem.startsWith(u8, shown, "[B9<T>, [B8<T>, [B7<T>, "));
+}
+
+test "isConditionalAliasRef: only an unexpanded reference to a conditional alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(),
+        \\type Unwrap<T> = T extends Promise<infer U> ? Unwrap<U> : T;
+        \\type Box<T> = { v: T };
+        \\declare const a: Unwrap<Promise<Promise<string>>>;
+        \\declare const b: Box<string>;
+        \\declare const c: string;
+        \\(a);
+        \\(b);
+        \\(c);
+    , null);
+    defer file.deinit();
+    const c = &file.checker;
+    const want = [_]bool{ true, false, false };
+    for (want, 0..) |expected, i| {
+        const id = c.typeOf(file.nth(.grouping_expr, i));
+        try std.testing.expectEqual(expected, c.isConditionalAliasRef(id));
+    }
 }
