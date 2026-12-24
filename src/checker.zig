@@ -1392,6 +1392,13 @@ pub const Checker = struct {
     /// total depth and bails to `unknown` (a safe leaf) before the native stack
     /// overflows.  The cap is far above any real annotation's nesting.
     resolve_depth: u16 = 0,
+    /// The conditional alias instantiations `resolveConditionalAliasWithArgs`
+    /// is expanding right now, outermost first.
+    alias_expansions: [max_alias_expansion_depth]AliasExpansion = undefined,
+    alias_expansion_depth: u8 = 0,
+    /// Instantiations made since `alias_expansions` was last empty.
+    alias_expansion_count: u16 = 0,
+
     /// When > 0, resolveTypeRef returns type_param TypeIds for in-scope type parameters
     /// instead of resolving to their constraints.  Set during resolveFunctionType so
     /// ts_function_type params and return types display as `T` rather than `any`.
@@ -15756,6 +15763,17 @@ pub const Checker = struct {
     }
 
     /// True when `ty_node` (possibly parenthesized) is a ts_conditional_type.
+    /// True for a `type_ref` `Name<args>` where `Name` is a conditional type
+    /// alias.
+    fn isConditionalAliasRef(self: *Checker, id: TypeId) bool {
+        const t = self.store.get(id);
+        if (t.kind != .type_ref or self.store.idsOf(t.list_data).len == 0) return false;
+        const decl = self.decl_index.primaryDecl(t.name) orelse return false;
+        if (self.ast_ref.nodeTag(decl) != .ts_type_alias_decl) return false;
+        const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(self.ast_ref.nodeData(decl).lhs));
+        return self.isConditionalBody(ad.type_node);
+    }
+
     fn isConditionalBody(self: *Checker, ty_node: NodeIndex) bool {
         if (ty_node == .none) return false;
         var n = ty_node;
@@ -15826,12 +15844,40 @@ pub const Checker = struct {
         return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..n], vals_buf[0..n]);
     }
 
+    const AliasExpansion = struct { decl: NodeIndex, args: [4]TypeId, len: u8 };
+    /// Nesting limit for recursion whose arguments differ at every level
+    /// (`F<T[]>` inside `F<T>`).
+    const max_alias_expansion_depth = 50;
+    /// Limit on the instantiations below one outermost expansion: a body with
+    /// several such references multiplies at every level.
+    const max_alias_expansion_count = 1000;
+
+    /// True when `decl` is already being expanded with `args`.  Arguments are
+    /// compared as printed: equal types need not share a TypeId.
+    fn aliasExpansionActive(self: *Checker, decl: NodeIndex, args: []const TypeId) bool {
+        frames: for (self.alias_expansions[0..self.alias_expansion_depth]) |frame| {
+            if (frame.decl != decl or frame.len != args.len) continue;
+            for (frame.args[0..frame.len], args) |a, b| {
+                if (a.eq(b)) continue;
+                const as = self.typeToString(a) catch continue :frames;
+                defer self.gpa.free(as);
+                const bs = self.typeToString(b) catch continue :frames;
+                defer self.gpa.free(bs);
+                if (!std.mem.eql(u8, as, bs)) continue :frames;
+            }
+            return true;
+        }
+        return false;
+    }
+
     /// Resolve a conditional type alias by building the substitution map from
     /// the call-site type args and evaluating the body with resolveTypeNodeWithSubst.
+    /// An instantiation met again inside its own expansion, or past the
+    /// expansion limits, stays the reference `Name<args>`.
     /// Returns null when there are no type params / args, or args don't match.
     fn resolveConditionalAliasWithArgs(
         self: *Checker,
-        _: NodeIndex,
+        decl: NodeIndex,
         ref_node: NodeIndex,
         ad: ast.TypeAliasData,
     ) ?TypeId {
@@ -15866,7 +15912,20 @@ pub const Checker = struct {
             nsub += 1;
         }
         if (nsub == 0) return null;
-        return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..nsub], vals_buf[0..nsub]);
+        const args = vals_buf[0..nsub];
+        if (self.alias_expansion_depth == 0) self.alias_expansion_count = 0;
+        if (self.alias_expansion_depth == max_alias_expansion_depth or
+            self.alias_expansion_count == max_alias_expansion_count or
+            self.aliasExpansionActive(decl, args))
+        {
+            const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ref_node));
+            return self.store.typeRef(name, args) catch tymod.ID_UNKNOWN;
+        }
+        self.alias_expansions[self.alias_expansion_depth] = .{ .decl = decl, .args = vals_buf, .len = @intCast(nsub) };
+        self.alias_expansion_depth += 1;
+        self.alias_expansion_count += 1;
+        defer self.alias_expansion_depth -= 1;
+        return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..nsub], args);
     }
 
     /// True when the type-position AST node references a name we
@@ -27972,7 +28031,7 @@ pub const Checker = struct {
             // not before the next call).
             const ref_name2 = self.store.get(obj_ty).name;
             if (self.resolveDeclaredType(ref_name2)) |resolved| {
-                if (!resolved.eq(obj_ty)) {
+                if (!resolved.eq(obj_ty) and !self.isConditionalAliasRef(obj_ty)) {
                     const subst = self.applyDeclTypeArgs(obj_ty, ref_name2, resolved);
                     return self.inferComputedMember(subst, key_node, obj_node);
                 }
@@ -28671,9 +28730,11 @@ pub const Checker = struct {
                     if (!tymod.isUnknown(&self.store, t)) return t;
                 }
             }
-            // User-declared types — resolve via the declared cache.
+            // User-declared types — resolve via the declared cache.  Not a
+            // conditional alias with arguments: its declared body is not this
+            // instantiation, and can contain this reference again.
             if (self.resolveDeclaredType(ref_name)) |resolved| {
-                if (!resolved.eq(obj_ty)) {
+                if (!resolved.eq(obj_ty) and !self.isConditionalAliasRef(obj_ty)) {
                     // Apply generic type arg substitution: e.g. TaggedPair<number> →
                     // substitute T=number throughout the resolved structural type before lookup.
                     const subst = self.applyDeclTypeArgs(obj_ty, ref_name, resolved);
@@ -34920,4 +34981,55 @@ test "stack cache: a cut declared type is built once inside a typeOf query" {
         try std.testing.expectEqual(1 + 11, Checker.query_cuts);
         try std.testing.expectEqual(0, file.checker.trip_provisional_types.count());
     }
+}
+
+/// The display of the `index`th `tag` node's type in `src`, which must check
+/// without hitting a depth limit.
+fn expectNodeDisplay(src: []const u8, tag: ast.Node.Tag, index: usize, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    try std.testing.expectEqualStrings(expected, try c.typeToString(c.typeOf(file.nth(tag, index))));
+    try std.testing.expect(!c.depthLimitStatus().incomplete());
+}
+
+test "recursive conditional alias: an instantiation inside itself stays a reference" {
+    // Without the cut each of these expands without finishing.
+    try expectNodeDisplay(
+        \\type D<T> = T extends O<infer S> ? n.O<{ [K in keyof S]: n.P<D<S[K]>> }> : T;
+        \\function f<T>(x: unknown): D<T> { return x as D<T>; }
+    , .ts_as_expr, 0, "D<T>");
+    const self_ref = "type V<T> = T extends string ? V<number> : T extends number ? V<boolean> : { done: T };\n" ++
+        "declare const v: V<string>;\n";
+    try expectNodeDisplay(self_ref ++ "[v];", .array_literal, 0, "V<string>[]");
+    // The reference has no members of its own to look through.
+    try expectNodeDisplay(self_ref ++ "v.done;", .member_expr, 0, "any");
+    try expectNodeDisplay(self_ref ++ "v['done'];", .computed_member_expr, 0, "any");
+    try expectNodeDisplay(self_ref ++ "v[0][0];", .computed_member_expr, 0, "any");
+}
+
+test "recursive conditional alias: arguments that differ at every level are bounded" {
+    try expectNodeDisplay(
+        \\type C<T> = T extends string ? Box<C<T[]>> | Box<C<T[][]>> : C<T[]> | C<T>;
+        \\declare const c: C<string>;
+        \\[c];
+    , .array_literal, 0, "C<string>[]");
+    // Under a mapped alias the arguments are substituted level by level.
+    try expectNodeDisplay(
+        \\type D<T> = T extends string ? Box<D<T[]>> | Box<D<T[][]>> : D<T[]> | D<T[][]>;
+        \\type M<T> = { [K in keyof T]: D<T[K]> };
+        \\declare const m: M<{ a: string }>;
+        \\[m];
+    , .array_literal, 0, "M<{ a: string; }>[]");
+}
+
+test "recursive conditional alias: finite recursion keeps its display" {
+    try expectNodeDisplay(
+        \\type Flatten<T> = T extends (infer U)[] ? Flatten<U> : T;
+        \\declare const a: Flatten<number[][][][]>;
+        \\[a];
+    , .array_literal, 0, "Flatten<number[][][][]>[]");
 }
