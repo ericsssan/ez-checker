@@ -15691,6 +15691,10 @@ pub const Checker = struct {
         var result_buf: [16]TypeId = undefined;
         var n_results: usize = 0;
 
+        // A branch evaluated without `infer` bindings sees the same names for
+        // every member, so it is resolved once.
+        var true_once: ?TypeId = null;
+        var false_once: ?TypeId = null;
         for (members) |member_ty| {
             if (n_results >= result_buf.len) break;
 
@@ -15710,7 +15714,10 @@ pub const Checker = struct {
 
             const branch_ty: TypeId = switch (matched) {
                 .yes => blk: {
-                    if (infer_count == 0) break :blk self.resolveTypeNodeWithSubst(true_node, keys, vals);
+                    if (infer_count == 0) {
+                        if (true_once == null) true_once = self.resolveTypeNodeWithSubst(true_node, keys, vals);
+                        break :blk true_once.?;
+                    }
                     var mk: [8][]const u8 = undefined;
                     var mv: [8]TypeId = undefined;
                     var nm: usize = 0;
@@ -15728,12 +15735,18 @@ pub const Checker = struct {
                     }
                     break :blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                 },
-                .no => self.resolveTypeNodeWithSubst(false_node, keys, vals),
+                .no => blk: {
+                    if (false_once == null) false_once = self.resolveTypeNodeWithSubst(false_node, keys, vals);
+                    break :blk false_once.?;
+                },
                 .unknown => blk: {
                     // Merge any infer bindings captured during the match before
                     // resolving true_node (mirrors .yes handling above and the
                     // analogous path in resolveConditionalTypeWithSubst).
-                    const a = if (infer_count == 0) self.resolveTypeNodeWithSubst(true_node, keys, vals) else a_blk: {
+                    const a = if (infer_count == 0) once: {
+                        if (true_once == null) true_once = self.resolveTypeNodeWithSubst(true_node, keys, vals);
+                        break :once true_once.?;
+                    } else a_blk: {
                         var mk: [8][]const u8 = undefined;
                         var mv: [8]TypeId = undefined;
                         var nm: usize = 0;
@@ -15751,7 +15764,8 @@ pub const Checker = struct {
                         }
                         break :a_blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                     };
-                    const b = self.resolveTypeNodeWithSubst(false_node, keys, vals);
+                    if (false_once == null) false_once = self.resolveTypeNodeWithSubst(false_node, keys, vals);
+                    const b = false_once.?;
                     if (a.eq(b)) break :blk a;
                     break :blk self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
                 },
@@ -35220,4 +35234,29 @@ test "isConditionalAliasRef: only an unexpanded reference to a conditional alias
         const id = c.typeOf(file.nth(.grouping_expr, i));
         try std.testing.expectEqual(expected, c.isConditionalAliasRef(id));
     }
+}
+
+/// `"m0" | "m1" | … | "m12"`.
+const thirteen_members = blk: {
+    var u: []const u8 = "\"m0\"";
+    for (1..13) |i| u = u ++ std.fmt.comptimePrint(" | \"m{d}\"", .{i});
+    break :blk u;
+};
+
+test "distributed conditional: a chain resolves each branch once" {
+    const chain = comptime blk: {
+        var body: []const u8 = "";
+        var want: []const u8 = "";
+        for (0..12) |i| {
+            body = body ++ std.fmt.comptimePrint("T extends \"m{d}\" ? {d} : ", .{ i, i });
+            want = want ++ std.fmt.comptimePrint("{d} | ", .{i});
+        }
+        break :blk .{ .src = "type F<T> = " ++ body ++ "T;\n", .want = "(" ++ want ++ thirteen_members ++ ")[]" };
+    };
+    try expectNodeDisplay(
+        chain.src ++ "declare const v: F<" ++ thirteen_members ++ ">;\n[v];",
+        .array_literal,
+        0,
+        chain.want,
+    );
 }
