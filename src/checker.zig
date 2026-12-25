@@ -1017,7 +1017,7 @@ pub const Checker = struct {
     /// their `type_cache` keys.  Reused by the running outermost query and
     /// dropped with `trip_provisional`, so a later one can recover.
     /// Every reuse counts in `query_cuts`.
-    trip_provisional_types: std.StringHashMapUnmanaged(TypeId) = .empty,
+    trip_provisional_types: std.StringHashMapUnmanaged(ProvisionalType) = .empty,
     /// Chain-link nodes whose types `prewarmSpine` stored only for the
     /// duration of the enclosing query because they were computed in a
     /// state where `typeOf` doesn't normally persist results.  Cleared (back
@@ -1435,9 +1435,11 @@ pub const Checker = struct {
     /// slow.  Cap shallow so recursive aliases DEFER (stay symbolic) instead.
     computed_eval_depth: u8 = 0,
     // Members evaluated by distributed conditionals below one outermost
-    // conditional, and whether that passed `max_distribution_work`.
+    // conditional, whether that passed `max_distribution_work`, and the
+    // conditionals being resolved.  A declaration build starts its own.
     distribution_work: u32 = 0,
     distribution_cut: bool = false,
+    distribution_depth: u8 = 0,
     // Recursion guard for resolving a NESTED context-sensitive call's expected
     // type by instantiating the enclosing call's type params.
     nested_ctx_depth: u8 = 0,
@@ -1915,6 +1917,11 @@ pub const Checker = struct {
     /// them: in an import cycle a module is asked again while it answers, and
     /// can then read a cut result along a path `running_query` does not show.
     threadlocal var query_cuts: u64 = 0;
+
+    /// Distributions cut at `max_distribution_work` plus reuses of a declared
+    /// type built from one.  Only compared before and after a step, to tell
+    /// whether what it computed can be relied on.
+    threadlocal var distribution_cuts: u64 = 0;
 
     /// Calls made after such a cut, any of which may answer from a cut result
     /// without counting one.  `resolveDeclaredTypeIn` compares it around an
@@ -15149,8 +15156,11 @@ pub const Checker = struct {
             // conditional symbolic, e.g. `any[] extends T ? any[] : never`.
             return self.conditionalTypeDisplay(check_node, extends_node, true_node, false_node) orelse tymod.ID_UNKNOWN;
         }
+        const cuts_before = distribution_cuts;
         const check_ty = self.resolveTypeNode(check_node);
         const extends_ty = self.resolveTypeNode(extends_node);
+        // No branch is chosen from a cut type.
+        if (distribution_cuts != cuts_before) return tymod.ID_UNKNOWN;
         switch (self.simpleAssignable(check_ty, extends_ty)) {
             .yes => return self.resolveTypeNode(true_node),
             .no => return self.resolveTypeNode(false_node),
@@ -15382,10 +15392,25 @@ pub const Checker = struct {
         if (self.subst_depth > 16) return tymod.ID_UNKNOWN;
         self.subst_depth += 1;
         defer self.subst_depth -= 1;
-        if (self.subst_depth == 1) {
+        const outermost = self.distribution_depth == 0;
+        if (outermost) {
             self.distribution_work = 0;
             self.distribution_cut = false;
         }
+        if (self.distribution_cut) return tymod.ID_UNKNOWN;
+        self.distribution_depth += 1;
+        defer self.distribution_depth -= 1;
+        const result = self.evalConditionalWithSubst(ty_node, keys, vals);
+        // Past the limit the whole result is unknown, not what is left of it.
+        return if (self.distribution_cut) tymod.ID_UNKNOWN else result;
+    }
+
+    fn evalConditionalWithSubst(
+        self: *Checker,
+        ty_node: NodeIndex,
+        keys: []const []const u8,
+        vals: []const TypeId,
+    ) TypeId {
         const data = self.ast_ref.nodeData(ty_node);
         const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
         if (slice.len < 4) return tymod.ID_UNKNOWN;
@@ -15394,7 +15419,9 @@ pub const Checker = struct {
         const true_node: NodeIndex = @fromBackingInt(@intCast(slice[2]));
         const false_node: NodeIndex = @fromBackingInt(@intCast(slice[3]));
 
+        const cuts_before = distribution_cuts;
         var check_ty = self.resolveTypeNodeWithSubst(check_node, keys, vals);
+        if (distribution_cuts != cuts_before) return tymod.ID_UNKNOWN;
         // `keyof A & keyof B` with no shared keys IS `never`, and the whole
         // point of a `… extends never ?` check is to ask exactly that.  Reduced
         // HERE rather than in `intersectionOf`, because tsc keeps an intersection
@@ -15421,6 +15448,7 @@ pub const Checker = struct {
             &infer_vals_buf,
             &infer_count,
         );
+        if (distribution_cuts != cuts_before) return tymod.ID_UNKNOWN;
 
         switch (matched) {
             .yes => {
@@ -15684,7 +15712,7 @@ pub const Checker = struct {
 
     /// Limit on the members evaluated by distributed conditionals below one
     /// outermost conditional.
-    const max_distribution_work = 20_000;
+    const max_distribution_work = 200_000;
 
     /// Distribute `T extends U ? A : B` over each member of a union check type.
     fn distributeConditional(
@@ -15704,13 +15732,16 @@ pub const Checker = struct {
         var n_results: usize = 0;
 
         // A branch evaluated without `infer` bindings sees the same names for
-        // every member, so it is resolved once. Resolving it per member costs
-        // members^depth for a chain of conditionals.
+        // every member, so it is resolved once.
         var true_once: ?TypeId = null;
         var false_once: ?TypeId = null;
         for (members) |member_ty| {
             self.distribution_work +|= 1;
-            if (self.distribution_work > max_distribution_work) self.distribution_cut = true;
+            if (self.distribution_work > max_distribution_work and !self.distribution_cut) {
+                self.distribution_cut = true;
+                distribution_cuts +%= 1;
+                query_cuts +%= 1;
+            }
             if (self.distribution_cut) return tymod.ID_UNKNOWN;
             if (n_results >= result_buf.len) break;
 
@@ -15718,6 +15749,7 @@ pub const Checker = struct {
             var infer_vals_buf: [4]TypeId = undefined;
             var infer_count: usize = 0;
 
+            const cuts_before = distribution_cuts;
             const matched = self.matchConditionalExtends(
                 member_ty,
                 extends_node,
@@ -15727,6 +15759,7 @@ pub const Checker = struct {
                 &infer_vals_buf,
                 &infer_count,
             );
+            if (distribution_cuts != cuts_before) return tymod.ID_UNKNOWN;
 
             const branch_ty: TypeId = switch (matched) {
                 .yes => blk: {
@@ -15913,6 +15946,8 @@ pub const Checker = struct {
         return self.resolveTypeNodeWithSubst(ad.type_node, keys_buf[0..n], vals_buf[0..n]);
     }
 
+    const ProvisionalType = struct { ty: TypeId, distribution_cut: bool };
+
     const AliasExpansion = struct { decl: NodeIndex, args: [4]TypeId, len: u8 };
     /// Nesting limit for recursion whose arguments differ at every level
     /// (`F<T[]>` inside `F<T>`).
@@ -15962,6 +15997,7 @@ pub const Checker = struct {
         const tp_count = ad.type_params_end - ad.type_params;
         const arg_count = arg_range.end - arg_range.start;
         const n = @min(@min(tp_count, arg_count), keys_buf.len);
+        const cuts_before = distribution_cuts;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
             const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[ad.type_params + i]));
@@ -15982,6 +16018,8 @@ pub const Checker = struct {
             nsub += 1;
         }
         if (nsub == 0) return null;
+        // An argument was cut: the body is not evaluated with what is left.
+        if (distribution_cuts != cuts_before) return tymod.ID_UNKNOWN;
         const args = vals_buf[0..nsub];
         if (self.alias_expansion_depth == 0) self.alias_expansion_count = 0;
         var recursive = false;
@@ -19650,8 +19688,9 @@ pub const Checker = struct {
     }
 
     /// Store a finished declared-type build.  One that may have read a cut
-    /// result is kept only provisionally.
-    fn finishDeclaredType(self: *Checker, name: []const u8, scope: ?[]const u8, val: TypeId) void {
+    /// result is kept only provisionally.  `cuts_at_start` is
+    /// `distribution_cuts` from before the build.
+    fn finishDeclaredType(self: *Checker, name: []const u8, scope: ?[]const u8, val: TypeId, cuts_at_start: u64) void {
         if (!self.queryTripped()) {
             self.typeCachePut(name, scope, val);
             return;
@@ -19665,7 +19704,7 @@ pub const Checker = struct {
             return;
         };
         if (gop.found_existing) self.gpa.free(owned);
-        gop.value_ptr.* = val;
+        gop.value_ptr.* = .{ .ty = val, .distribution_cut = distribution_cuts != cuts_at_start };
     }
 
     fn provisionalType(self: *Checker, name: []const u8, scope: ?[]const u8) ?TypeId {
@@ -19674,7 +19713,8 @@ pub const Checker = struct {
         const key = typeCacheKey(&kb, name, scope) orelse return null;
         const val = self.trip_provisional_types.get(key) orelse return null;
         query_cuts +%= 1;
-        return val;
+        if (val.distribution_cut) distribution_cuts +%= 1;
+        return val.ty;
     }
 
     fn dropProvisionalTypes(self: *Checker) void {
@@ -19727,6 +19767,20 @@ pub const Checker = struct {
         if (self.provisionalType(name, scope)) |cut| return cut;
         // `interface Ik extends Ik-1` / alias links nest one build per level.
         if (self.stackExhausted()) return null;
+        // What is built here is cached, so it must not depend on the
+        // conditional that asked for it: it gets its own member count.
+        const work = self.distribution_work;
+        const cut = self.distribution_cut;
+        const depth = self.distribution_depth;
+        self.distribution_work = 0;
+        self.distribution_cut = false;
+        self.distribution_depth = 0;
+        defer {
+            self.distribution_work = work;
+            self.distribution_cut = cut;
+            self.distribution_depth = depth;
+        }
+        const cuts_at_start = distribution_cuts;
 
         if (scope) |s| {
             // SCOPED build: the chosen scope's first interface/class declaration,
@@ -19744,7 +19798,7 @@ pub const Checker = struct {
                     return null;
                 },
             };
-            self.finishDeclaredType(name, scope, result);
+            self.finishDeclaredType(name, scope, result, cuts_at_start);
             return result;
         }
 
@@ -19767,7 +19821,7 @@ pub const Checker = struct {
                 // Refused for lack of stack (`canParseHere`): ask again in a
                 // later query.
                 if (query_cuts +% calls_after_cut != cuts_before) {
-                    self.finishDeclaredType(name, null, tr);
+                    self.finishDeclaredType(name, null, tr, cuts_at_start);
                 } else {
                     self.typeCachePut(name, null, tr);
                 }
@@ -19822,7 +19876,7 @@ pub const Checker = struct {
                 return null;
             },
         };
-        self.finishDeclaredType(name, null, result);
+        self.finishDeclaredType(name, null, result, cuts_at_start);
         return result;
     }
 
@@ -35260,7 +35314,6 @@ const thirteen_members = blk: {
 };
 
 test "distributed conditional: a chain resolves each branch once" {
-    // Resolving a branch for every member would take 13^12 evaluations.
     const chain = comptime blk: {
         var body: []const u8 = "";
         var want: []const u8 = "";
@@ -35281,12 +35334,7 @@ test "distributed conditional: a chain resolves each branch once" {
 test "distributed conditional: `infer` branches stop at the work limit" {
     // Each member binds `infer` on its own, so nothing is reused and the
     // result is unknown once the limit is passed.
-    const body = comptime blk: {
-        var s: []const u8 = "T";
-        for (0..12) |i| s = std.fmt.comptimePrint("T extends infer U{d} ? {s} : never", .{ i, s });
-        break :blk s;
-    };
-    const src = "type F<T> = " ++ body ++ ";\ndeclare const v: F<" ++ thirteen_members ++ ">;\n";
+    const src = comptime nestedInfer(12) ++ "declare const v: F<" ++ thirteen_members ++ ">;\n";
     try expectNodeDisplay(src ++ "[v];", .array_literal, 0, "any[]");
     // The count starts again at the next outermost conditional.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -35302,4 +35350,70 @@ test "distributed conditional: `infer` branches stop at the work limit" {
     const c = &file.checker;
     try std.testing.expectEqualStrings("any[]", try c.typeToString(c.typeOf(file.nth(.array_literal, 0))));
     try std.testing.expectEqualStrings("(1 | 2)[]", try c.typeToString(c.typeOf(file.nth(.array_literal, 1))));
+}
+
+/// `levels` nested `infer` conditionals around `T`, as `type F<T>`.
+fn nestedInfer(comptime levels: usize) []const u8 {
+    return comptime blk: {
+        var s: []const u8 = "T";
+        for (0..levels) |i| s = std.fmt.comptimePrint("T extends infer U{d} ? {s} : never", .{ i, s });
+        break :blk "type F<T> = " ++ s ++ ";\n";
+    };
+}
+
+test "distributed conditional: what was cut is the same in any order and not cached" {
+    const src = comptime nestedInfer(12) ++ "type A = F<" ++ thirteen_members ++ ">;\n" ++
+        \\type P<T> = T extends string ? 1 : 2;
+        \\type G<T> = T extends "a" ? 1 : 2;
+        \\declare const a: A;
+        \\declare const r: P<A>;
+        \\
+    ++ "declare const q: P<F<" ++ thirteen_members ++ ">>;\n" ++
+        \\declare const w: G<"a" | "b">;
+        \\[a];
+        \\[r];
+        \\[q];
+        \\[w];
+        \\({ r, w });
+    ;
+    const want = [_][]const u8{ "any[]", "any[]", "any[]", "(1 | 2)[]" };
+    for ([_][4]usize{ .{ 0, 1, 2, 3 }, .{ 3, 2, 1, 0 } }) |order| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const c = &file.checker;
+        // A later conditional in the same query is not cut with the first.
+        try std.testing.expectEqualStrings(
+            "{ r: any; w: 1 | 2; }",
+            try c.typeToString(c.typeOf(file.nth(.object_literal, 0))),
+        );
+        for (order) |i| {
+            try std.testing.expectEqualStrings(want[i], try c.typeToString(c.typeOf(file.nth(.array_literal, i))));
+        }
+        try std.testing.expect(c.typeCacheGet("A", null) == null);
+        try std.testing.expectEqual(0, c.trip_provisional_types.count());
+    }
+}
+
+test "distributed conditional: a declaration built inside one has its own count" {
+    // `F` over ten members is under the limit once and over it twice: once
+    // for `I`, built while `H` matches against it, and once in `H` itself.
+    const ten = "\"m0\" | \"m1\" | \"m2\" | \"m3\" | \"m4\" | \"m5\" | \"m6\" | \"m7\" | \"m8\" | \"m9\"";
+    const src = comptime nestedInfer(5) ++ "interface I { p: F<" ++ ten ++ "> }\n" ++
+        "type H<T> = I extends { p: T | string } ? F<" ++ ten ++ "> : T;\n" ++
+        "declare const h: H<\"x\">;\ndeclare const i: I;\n[h];\n[i.p];";
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const c = &file.checker;
+        for (order) |n| {
+            const got = try c.typeToString(c.typeOf(file.nth(.array_literal, n)));
+            try std.testing.expect(std.mem.indexOf(u8, got, "any") == null);
+        }
+    }
 }
