@@ -1247,6 +1247,8 @@ pub const Checker = struct {
     evolving_index_built: bool = false,
     /// Symbols whose evolving type is mid-computation — guards self-reference
     /// (`a = a + 1`).
+    /// Set by `inferComputedMember` when nothing answers an element access.
+    computed_miss: bool = false,
     evolving_in_progress: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// node → CFG segment id (NONE_SEG = none), built once with the index.
     node_seg: []u32 = &.{},
@@ -5481,7 +5483,8 @@ pub const Checker = struct {
                         return self.maybeAddOptionalUndefined(wt, nullcheck_ty, in_chain);
                 }
                 const inner = self.memberOnApparentType(lookup_ty, prop_name, pdata.lhs);
-                const result = self.maybeAddOptionalUndefined(inner, nullcheck_ty, in_chain);
+                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.lacksMember(lookup_ty, 0)) tymod.ID_ANY else inner;
+                const result = self.maybeAddOptionalUndefined(found, nullcheck_ty, in_chain);
                 // Apply the same flow narrowing the full member expression gets
                 // (keyed on the parent member access), so the property-key node
                 // matches `obj.prop`'s narrowed type rather than the raw one.
@@ -13640,13 +13643,14 @@ pub const Checker = struct {
         if (is_generator) {
             if (!was_annotated) {
                 const gen_name: []const u8 = if (is_async) "AsyncGenerator" else "Generator";
-                // Generator<T, TReturn, TNext>: T = yielded type, TReturn = return type, TNext = unknown.
+                // Generator<T, TReturn, TNext>: T = yielded type, TReturn = return type.
                 const t_yield = if (body_for_inference != .none)
                     self.inferYieldType(body_for_inference, is_async)
                 else
                     tymod.ID_UNKNOWN;
                 const t_return = if (ret_ty.eq(tymod.ID_UNKNOWN)) tymod.ID_VOID else ret_ty;
-                ret_ty = self.store.typeRef(gen_name, &.{ t_yield, t_return, tymod.ID_UNKNOWN }) catch ret_ty;
+                const t_next = self.contextualNextType(body_for_inference) orelse tymod.ID_UNKNOWN;
+                ret_ty = self.store.typeRef(gen_name, &.{ t_yield, t_return, t_next }) catch ret_ty;
             }
         }
         // Async (non-generator) functions return Promise<T> at the call site
@@ -14298,6 +14302,66 @@ pub const Checker = struct {
             }
         }
         return if (result.eq(TypeId.none)) tymod.ID_NEVER else result;
+    }
+
+    /// TNext of a generator contextually typed by a function returning a
+    /// generator or iterable: its third type argument, `any` when omitted (the
+    /// lib default).  Null without such a context, where tsc infers `unknown`.
+    fn contextualNextType(self: *Checker, body: NodeIndex) ?TypeId {
+        const parents = self.semantic.parent_indices;
+        const NONE: u32 = @backingInt(NodeIndex.none);
+        if (body == .none or body.toInt() >= parents.len) return null;
+        const fn_idx = parents[body.toInt()];
+        if (fn_idx == NONE) return null;
+        const fn_node: NodeIndex = @fromBackingInt(@intCast(fn_idx));
+        const fn_tag = self.ast_ref.nodeTag(fn_node);
+        if (fn_tag != .generator_fn_expr and fn_tag != .async_generator_fn_expr) return null;
+        var child = fn_node;
+        var up = parents[fn_idx];
+        while (up != NONE and self.ast_ref.nodeTag(@fromBackingInt(@intCast(up))) == .grouping_expr) {
+            child = @fromBackingInt(@intCast(up));
+            up = parents[up];
+        }
+        if (up == NONE) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(up));
+        const ctx = switch (self.ast_ref.nodeTag(parent)) {
+            .declarator => blk: {
+                const binding = self.ast_ref.nodeData(parent).lhs;
+                if (binding == .none or self.ast_ref.nodeTag(binding) != .identifier) return null;
+                const annotation = self.ast_ref.nodeData(binding).rhs;
+                if (annotation == .none or self.ast_ref.nodeTag(annotation) != .ts_type_annotation) return null;
+                break :blk self.resolveTypeNode(self.ast_ref.nodeData(annotation).lhs);
+            },
+            .call_expr, .new_expr => self.callArgContextualType(parent, child) orelse return null,
+            else => return null,
+        };
+        const c = self.store.get(ctx);
+        if (c.kind != .function_t or c.signatures.end - c.signatures.start != 1) return null;
+        const r = self.store.get(self.store.signaturesOf(c.signatures)[0].return_type);
+        if (r.kind != .type_ref) return null;
+        if (!eqAny(r.name, &.{ "Generator", "AsyncGenerator", "Iterable", "AsyncIterable", "Iterator", "AsyncIterator", "IterableIterator", "AsyncIterableIterator" })) return null;
+        if (self.delegatesToArray(body)) return null;
+        const args = self.store.idsOf(r.list_data);
+        return if (args.len > 2) args[2] else tymod.ID_ANY;
+    }
+
+    /// Whether `body` has a `yield*` over an array: tsc then takes TNext from
+    /// the delegated iterator, not from the contextual type.
+    fn delegatesToArray(self: *Checker, body: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        const NONE: u32 = @backingInt(NodeIndex.none);
+        // A node inside `body` comes before it in the node list.
+        var i: u32 = 0;
+        while (i < body.toInt()) : (i += 1) {
+            const node: NodeIndex = @fromBackingInt(@intCast(i));
+            if (self.ast_ref.nodeTag(node) != .yield_delegate) continue;
+            var p = parents[i];
+            while (p != NONE and p != body.toInt()) : (p = parents[p]) {}
+            if (p == NONE) continue;
+            const arg = self.ast_ref.nodeData(node).lhs;
+            if (arg != .none and self.ast_ref.nodeTag(arg) == .array_literal) return true;
+        }
+        return false;
     }
 
     fn bodyCanFallThrough(self: *Checker, body: NodeIndex) bool {
@@ -22747,7 +22811,8 @@ pub const Checker = struct {
                 return self.store.unionOf(&.{ result, tymod.ID_UNDEFINED }) catch result;
             }
         }
-        if (callee_unresolved and result.eq(tymod.ID_UNKNOWN)) return tymod.ID_ANY;
+        // A callee with no call signature is an untyped or invalid call: `any`.
+        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or !self.mayReturnUnknown(lookup_ty, 0))) return tymod.ID_ANY;
         // Self-recursive return type expansion: `function f(): typeof f { return f; }`
         // stores an opaque `typeof f` as the return type.  Expand it once when the
         // `typeof X` name matches the callee so `f()` shows `() => typeof f`, not
@@ -25793,8 +25858,71 @@ pub const Checker = struct {
             }
             break :blk inner;
         };
-        const result = self.maybeAddOptionalUndefined(expanded_inner, nullcheck_ty, in_chain);
+        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.lacksMember(lookup_ty, 0))
+            tymod.ID_ANY
+        else
+            expanded_inner;
+        const result = self.maybeAddOptionalUndefined(found, nullcheck_ty, in_chain);
         return self.narrowMemberAtUse(node, result);
+    }
+
+    /// Whether calling a `ty` can give a declared or inferred `unknown`: it has
+    /// a call signature, or is a type parameter or named type that may have one.
+    fn mayReturnUnknown(self: *Checker, ty: TypeId, depth: u8) bool {
+        if (depth > 8) return true;
+        const t = self.store.get(ty);
+        switch (t.kind) {
+            .function_t, .type_param => return true,
+            .union_t, .intersection_t => {
+                for (self.store.idsOf(t.list_data)) |m| {
+                    if (self.mayReturnUnknown(m, depth + 1)) return true;
+                }
+                return false;
+            },
+            .type_ref => {
+                if (std.mem.startsWith(u8, t.name, "typeof ")) return false;
+                // A declared name that doesn't resolve to a type here (a
+                // generic interface) may still carry call signatures.
+                if (self.interfaceCallHasReturnAnnotation(t.name)) return true;
+                const resolved = self.resolveDeclaredType(t.name) orelse return self.decl_index.hasType(t.name);
+                if (resolved.eq(ty)) return true;
+                return self.mayReturnUnknown(resolved, depth + 1);
+            },
+            else => return false,
+        }
+    }
+
+    /// Whether interface `name` declares a call signature with a written
+    /// return type.  A generic one doesn't resolve to a function type here.
+    fn interfaceCallHasReturnAnnotation(self: *Checker, name: []const u8) bool {
+        const decl = self.decl_index.primaryDecl(name) orelse return false;
+        if (self.ast_ref.nodeTag(decl) != .ts_interface_decl) return false;
+        const data = self.ast_ref.nodeData(decl);
+        const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs));
+        if (id.body_end <= id.body_start) return false;
+        for (self.ast_ref.extra_data[id.body_start..id.body_end]) |raw| {
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (self.ast_ref.nodeTag(member) != .ts_call_signature) continue;
+            const mdata = self.ast_ref.nodeData(member);
+            if (mdata.lhs == .none) continue;
+            const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
+            if (sd.return_type != .none) return true;
+        }
+        return false;
+    }
+
+    /// Whether an `unknown` lookup on `ty` means there is no such property (tsc
+    /// reports it and gives `any`), not a property declared `unknown`.
+    fn lacksMember(self: *Checker, ty: TypeId, depth: u8) bool {
+        if (depth > 8) return false;
+        const t = self.store.get(ty);
+        return switch (t.kind) {
+            .string, .string_literal, .number, .number_literal, .boolean, .boolean_literal, .null_t, .undefined_t, .void_t, .bigint, .bigint_literal, .symbol => true,
+            .union_t => for (self.store.idsOf(t.list_data)) |m| {
+                if (self.lacksMember(m, depth + 1)) break true;
+            } else false,
+            else => false,
+        };
     }
 
     /// A cross-module member type, or null to leave it a coverage gap.
@@ -28130,9 +28258,17 @@ pub const Checker = struct {
         }
         // Union/intersection: walk members, take first concrete result.
         if (obj.kind == .union_t or obj.kind == .intersection_t) {
+            var declared_unknown = false;
             for (self.store.idsOf(obj.list_data)) |m| {
+                self.computed_miss = false;
                 const t = self.inferComputedMember(m, key_node, obj_node);
+                if (self.computed_miss) continue;
                 if (!tymod.isUnknown(&self.store, t)) return t;
+                declared_unknown = true;
+            }
+            if (declared_unknown) {
+                self.computed_miss = false;
+                return tymod.ID_UNKNOWN;
             }
         }
         // Primitive type (`string`, `number`, `boolean`, etc.) with a string-literal
@@ -28146,7 +28282,13 @@ pub const Checker = struct {
                 if (!tymod.isUnknown(&self.store, t)) return t;
             }
         }
-        return if (input_was_unknown) tymod.ID_ANY else tymod.ID_UNKNOWN;
+        // No element type, index signature or property answers this access:
+        // tsc's implicit-any rule.
+        self.computed_miss = true;
+        // `in`-narrowing of an `object` receiver isn't applied to element
+        // access, and a type parameter's constraint isn't looked through here.
+        if (obj.kind == .type_param or obj.kind == .object_keyword) return tymod.ID_UNKNOWN;
+        return tymod.ID_ANY;
     }
 
     /// Look up `prop_name` on the apparent type of `obj_ty`.  Handles:
@@ -35259,4 +35401,19 @@ test "distributed conditional: a chain resolves each branch once" {
         0,
         chain.want,
     );
+}
+
+test "implicit any: untyped member, element and call results are any" {
+    try expectNodeDisplay("let n = 1; n.foo;", .member_expr, 0, "any");
+    try expectNodeDisplay("let n = 1; n[0];", .computed_member_expr, 0, "any");
+    try expectNodeDisplay("let n = 1; n();", .call_expr, 0, "any");
+    try expectNodeDisplay("({})['zz'];", .computed_member_expr, 0, "any");
+    // A declared `unknown` stays.
+    try expectNodeDisplay("declare const r: { a: unknown }; r['a'];", .computed_member_expr, 0, "unknown");
+    try expectNodeDisplay("declare const f: () => unknown; f();", .call_expr, 0, "unknown");
+}
+
+test "implicit any: TNext of a contextually typed generator" {
+    try expectNodeDisplay("const g: () => Generator<null> = function* () { yield null; };", .generator_fn_expr, 0, "() => Generator<null, void, any>");
+    try expectNodeDisplay("const g = function* () { yield null; };", .generator_fn_expr, 0, "() => Generator<null, void, unknown>");
 }
