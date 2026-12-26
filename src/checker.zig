@@ -4273,6 +4273,35 @@ pub const Checker = struct {
         return !self.known_type_names.contains(self.ast_ref.tokenText(base));
     }
 
+    /// The name in `type F = (…) => T` shows as `F`. tsc shows the signature
+    /// instead for an alias local to a function, and for one written with a
+    /// leading `|` or `&`, whose alias belongs to the discarded union.
+    fn functionTypeAliasName(self: *Checker, node: NodeIndex) ?TypeId {
+        const parents = self.semantic.parent_indices;
+        const ni = node.toInt();
+        if (ni >= parents.len) return null;
+        const pidx = parents[ni];
+        if (pidx == @backingInt(NodeIndex.none) or pidx >= self.ast_ref.nodes.len) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
+        if (self.ast_ref.nodeTag(parent) != .ts_type_alias_decl) return null;
+        const data = self.ast_ref.nodeData(parent);
+        if (data.rhs != node or data.lhs == .none) return null;
+        const alias = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(data.lhs));
+        var up = parents[pidx];
+        while (up != @backingInt(NodeIndex.none) and up < self.ast_ref.nodes.len) : (up = parents[up]) {
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(up))) == .block_stmt) return null;
+        }
+        const first = self.ast_ref.nodeMainToken(alias.type_node);
+        if (first > 0) switch (self.ast_ref.tokens.items(.tag)[first - 1]) {
+            .pipe, .ampersand => return null,
+            else => {},
+        };
+        return switch (self.ast_ref.nodeTag(alias.type_node)) {
+            .ts_function_type, .ts_constructor_type => self.declaredTypeAtBinding(node),
+            else => null,
+        };
+    }
+
     fn inferIdentifier(self: *Checker, node: NodeIndex) TypeId {
         if (self.exportSpecifierBindingType(node)) |t| return t;
         if (self.heritageBaseOwner(node)) |owner| {
@@ -4304,6 +4333,7 @@ pub const Checker = struct {
             if (self.cjsExportsObjectType(node)) |t| return t;
             if (self.classExportIdentifierType(node)) |t| return t;
         }
+        if (self.functionTypeAliasName(node)) |t| return t;
         // Unannotated parameter in a type-only signature (interface method /
         // call / construct signature).  Without an annotation, `typeOfNameByAstSearch`
         // (the final fallback below) would find any outer variable with the same name
@@ -4314,6 +4344,7 @@ pub const Checker = struct {
         type_sig_param: {
             // Cheap filter: annotated params are handled correctly by the normal path.
             if (self.paramHasAnnotation(node)) break :type_sig_param;
+            if (self.typeSigDefaultType(node)) |t| return t;
             const parents = self.semantic.parent_indices;
             const ni = node.toInt();
             if (ni >= parents.len) break :type_sig_param;
@@ -10307,9 +10338,7 @@ pub const Checker = struct {
     /// explicitly annotated `: unknown`, so contextual typing only fills the
     /// former.
     fn paramHasAnnotation(self: *Checker, param: NodeIndex) bool {
-        var node = param;
-        if (self.ast_ref.nodeTag(node) == .assignment_pattern) node = self.ast_ref.nodeData(node).lhs;
-        if (self.ast_ref.nodeTag(node) == .ts_parameter_property) node = self.ast_ref.nodeData(node).lhs;
+        const node = self.paramBinding(param);
         const d = self.ast_ref.nodeData(node);
         return d.rhs != .none and self.ast_ref.nodeTag(d.rhs) == .ts_type_annotation;
     }
@@ -13457,6 +13486,7 @@ pub const Checker = struct {
         var param_buf: [16]tymod.TypeId = undefined;
         var name_buf: [16][]const u8 = undefined;
         var opt_buf: [16]bool = undefined;
+        var add_undefined: [16]bool = undefined;
         // Per-param simple-identifier binding node (NONE for patterns/rest),
         // used to scope contextual param types into return inference below.
         var ctx_node_buf: [16]u32 = undefined;
@@ -13466,15 +13496,13 @@ pub const Checker = struct {
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (params_start <= params_end and params_end <= ext_len) {
             const params = self.ast_ref.extra_data[params_start..params_end];
+            const required = self.requiredParamCount(params);
             for (params) |raw| {
                 if (count >= param_buf.len) break;
                 const param: NodeIndex = @fromBackingInt(@intCast(raw));
                 // Detect a rest parameter (`...args`) — peel default-value and
                 // parameter-property wrappers, then check for rest_element.
-                var pn = param;
-                const is_default = self.ast_ref.nodeTag(pn) == .assignment_pattern;
-                if (is_default) pn = self.ast_ref.nodeData(pn).lhs;
-                if (self.ast_ref.nodeTag(pn) == .ts_parameter_property) pn = self.ast_ref.nodeData(pn).lhs;
+                const pn = self.paramBinding(param);
                 const is_rest = self.ast_ref.nodeTag(pn) == .rest_element;
                 if (is_rest) rest_idx = @intCast(count);
                 var pty = self.paramDeclaredType(param);
@@ -13513,9 +13541,10 @@ pub const Checker = struct {
                     pn.toInt()
                 else
                     CTX_NONE;
-                // A param is optional if it has a default value, or has an
-                // explicit `?` marker between the identifier and the annotation.
-                opt_buf[count] = is_default or self.paramHasOptionalMarker(pn);
+                const has_default = self.paramHasDefault(param);
+                opt_buf[count] = self.paramHasQuestion(self.paramBinding(param)) or
+                    (has_default and count >= required);
+                add_undefined[count] = has_default and !opt_buf[count];
                 count += 1;
             }
         }
@@ -13667,6 +13696,10 @@ pub const Checker = struct {
             }
         } else if (is_async and !was_annotated and ret_ty.eq(tymod.ID_UNKNOWN)) {
             ret_ty = self.store.typeRef("Promise", &.{tymod.ID_UNKNOWN}) catch ret_ty;
+        }
+        // Applied after return inference: the body sees the declared type.
+        for (param_buf[0..count], add_undefined[0..count]) |*ty, add| {
+            if (add) ty.* = self.addDefaultUndefined(ty.*);
         }
         const param_range = self.store.appendSignatureParamsFull(param_buf[0..count], name_buf[0..count], opt_buf[0..count]) catch return null;
         return .{
@@ -14122,6 +14155,142 @@ pub const Checker = struct {
         }
     }
 
+    /// A parameter's binding, beneath the default and modifier wrappers.
+    fn paramBinding(self: *Checker, param: NodeIndex) NodeIndex {
+        var n = param;
+        while (true) {
+            switch (self.ast_ref.nodeTag(n)) {
+                .assignment_pattern, .ts_parameter_property => n = self.ast_ref.nodeData(n).lhs,
+                else => return n,
+            }
+        }
+    }
+
+    /// The default initializer of a parameter in a value signature.
+    fn paramDefaultValue(self: *Checker, param: NodeIndex) NodeIndex {
+        var n = param;
+        if (self.ast_ref.nodeTag(n) == .ts_parameter_property) n = self.ast_ref.nodeData(n).lhs;
+        if (self.ast_ref.nodeTag(n) != .assignment_pattern) return .none;
+        return self.ast_ref.nodeData(n).rhs;
+    }
+
+    /// Explicit `?` on a parameter, identifier or binding pattern.
+    fn paramHasQuestion(self: *Checker, binding: NodeIndex) bool {
+        const tag = self.ast_ref.nodeTag(binding);
+        if (tag != .object_pattern and tag != .array_pattern) return self.paramHasOptionalMarker(binding);
+        const token_tags = self.ast_ref.tokens.items(.tag);
+        var depth: u32 = 0;
+        var i: usize = self.ast_ref.nodeMainToken(binding);
+        while (i < token_tags.len) : (i += 1) {
+            switch (token_tags[i]) {
+                .l_brace, .l_bracket, .l_paren => depth += 1,
+                .r_brace, .r_bracket, .r_paren => {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                    if (depth == 0) return i + 1 < token_tags.len and token_tags[i + 1] == .question;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// The parser drops `= value` from parameters of type-only signatures, so
+    /// find it in the source. Returns the text from the value on. Scans
+    /// characters rather than tokens because the parser rewrites `>>` while
+    /// closing type argument lists.
+    fn typeSigDefaultSource(self: *Checker, binding: NodeIndex) ?[]const u8 {
+        if (self.ast_ref.nodeTag(binding) != .identifier) return null;
+        const parents = self.semantic.parent_indices;
+        const ni = binding.toInt();
+        if (ni >= parents.len) return null;
+        const pidx = parents[ni];
+        if (pidx == @backingInt(NodeIndex.none) or pidx >= self.ast_ref.nodes.len) return null;
+        switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(pidx)))) {
+            .ts_function_type, .ts_constructor_type, .ts_method_signature, .ts_call_signature, .ts_construct_signature => {},
+            else => return null,
+        }
+        const src = self.ast_ref.source;
+        var depth: u32 = 0;
+        var i: usize = self.ast_ref.nodeSpan(binding).end;
+        while (i < src.len) : (i += 1) {
+            const next: u8 = if (i + 1 < src.len) src[i + 1] else 0;
+            switch (src[i]) {
+                '{', '[', '(', '<' => depth += 1,
+                '}', ']', ')', '>' => {
+                    if (depth == 0) return null;
+                    depth -= 1;
+                },
+                ',', ';' => if (depth == 0) return null,
+                '=' => {
+                    if (next == '>') {
+                        i += 1;
+                    } else if (depth == 0) {
+                        return std.mem.trimStart(u8, src[i + 1 ..], " \t\r\n");
+                    }
+                },
+                '"', '\'', '`' => |quote| {
+                    i += 1;
+                    while (i < src.len and src[i] != quote) : (i += 1) {
+                        if (src[i] == '\\') i += 1;
+                    }
+                },
+                '/' => if (next == '/') {
+                    while (i < src.len and src[i] != '\n') i += 1;
+                } else if (next == '*') {
+                    i = (std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return null) + 1;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// Declared type of an unannotated type-signature parameter whose default
+    /// is a literal.
+    fn typeSigDefaultType(self: *Checker, binding: NodeIndex) ?TypeId {
+        if (self.paramHasAnnotation(binding)) return null;
+        var text = self.typeSigDefaultSource(binding) orelse return null;
+        if (text.len > 1 and text[0] == '-') text = text[1..];
+        if (text.len == 0) return null;
+        if (text[0] == '"' or text[0] == '\'' or text[0] == '`') return tymod.ID_STRING;
+        var end: usize = 0;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '.')) end += 1;
+        const word = text[0..end];
+        if (word.len == 0) return null;
+        if (std.mem.eql(u8, word, "true") or std.mem.eql(u8, word, "false")) return tymod.ID_BOOLEAN;
+        if (std.ascii.isDigit(word[0])) return if (word[word.len - 1] == 'n') tymod.ID_BIGINT else tymod.ID_NUMBER;
+        return null;
+    }
+
+    fn paramHasDefault(self: *Checker, param: NodeIndex) bool {
+        return self.paramDefaultValue(param) != .none or
+            self.typeSigDefaultSource(self.paramBinding(param)) != null;
+    }
+
+    /// One past the index of the last parameter a caller must pass: one with
+    /// no `?`, no default, and not a rest parameter.
+    fn requiredParamCount(self: *Checker, params: []const u32) usize {
+        var i = params.len;
+        while (i > 0) : (i -= 1) {
+            const param: NodeIndex = @fromBackingInt(@intCast(params[i - 1]));
+            const binding = self.paramBinding(param);
+            if (self.ast_ref.nodeTag(binding) == .rest_element) continue;
+            if (self.paramHasQuestion(binding) or self.paramHasDefault(param)) continue;
+            return i;
+        }
+        return 0;
+    }
+
+    /// The type a signature shows for a defaulted parameter that a later
+    /// required parameter keeps from being optional.
+    fn addDefaultUndefined(self: *Checker, ty: TypeId) TypeId {
+        if (self.checker_opts.strict_null_checks_explicit_off) return ty;
+        if (tymod.isAny(&self.store, ty) or ty.eq(tymod.ID_UNKNOWN)) return ty;
+        if (self.typeContainsUndefined(ty)) return ty;
+        return self.store.unionOf(&.{ ty, tymod.ID_UNDEFINED }) catch ty;
+    }
+
     /// True when an identifier-type param node has an explicit `?` optional marker.
     /// Checks both the token immediately after the identifier (`success?:` → next
     /// token is `?`) and the source-text fallback for robustness.
@@ -14422,6 +14591,7 @@ pub const Checker = struct {
             return self.impliedPatternType(node, 0);
         }
         if (ntag != .identifier) return tymod.ID_UNKNOWN;
+        if (self.typeSigDefaultType(node)) |t| return t;
         const bd = self.ast_ref.nodeData(node);
         if (bd.rhs != .none and self.ast_ref.nodeTag(bd.rhs) == .ts_type_annotation) {
             const ty = self.ast_ref.nodeData(bd.rhs).lhs;
@@ -14477,17 +14647,25 @@ pub const Checker = struct {
                     switch (self.ast_ref.nodeTag(child)) {
                         .shorthand_property => {
                             var keyn = self.ast_ref.nodeData(child).lhs;
-                            if (keyn != .none and self.ast_ref.nodeTag(keyn) == .assignment_pattern)
+                            var value: NodeIndex = .none;
+                            if (keyn != .none and self.ast_ref.nodeTag(keyn) == .assignment_pattern) {
+                                value = self.ast_ref.nodeData(keyn).rhs;
                                 keyn = self.ast_ref.nodeData(keyn).lhs;
-                            props[np] = .{ .name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(keyn)), .type_id = tymod.ID_ANY };
+                            }
+                            props[np] = self.impliedProp(self.ast_ref.tokenText(self.ast_ref.nodeMainToken(keyn)), value, tymod.ID_ANY);
                             np += 1;
                         },
                         .property => {
                             const pd = self.ast_ref.nodeData(child);
-                            props[np] = .{
-                                .name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pd.lhs)),
-                                .type_id = self.impliedPatternType(pd.rhs, depth + 1),
-                            };
+                            const value: NodeIndex = if (self.ast_ref.nodeTag(pd.rhs) == .assignment_pattern)
+                                self.ast_ref.nodeData(pd.rhs).rhs
+                            else
+                                .none;
+                            props[np] = self.impliedProp(
+                                self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pd.lhs)),
+                                value,
+                                self.impliedPatternType(pd.rhs, depth + 1),
+                            );
                             np += 1;
                         },
                         // Object rest (`{ ...r }`) — implied type isn't modelled.
@@ -14515,6 +14693,13 @@ pub const Checker = struct {
             },
             else => return tymod.ID_ANY,
         }
+    }
+
+    /// A property implied by a binding pattern element: optional and typed
+    /// from the default when it has one.
+    fn impliedProp(self: *Checker, name: []const u8, value: NodeIndex, ty: TypeId) tymod.ObjectProp {
+        if (value == .none) return .{ .name = name, .type_id = ty };
+        return .{ .name = name, .type_id = self.widenForParamDefault(self.typeOf(value), 0), .optional = true };
     }
 
     /// Widen the type of a parameter's default-value initializer the way tsc
@@ -14573,12 +14758,8 @@ pub const Checker = struct {
         var node = param;
         // Peel assignment_pattern (default value) — the binding side
         // is what carries the annotation.
-        var default_val: NodeIndex = .none;
-        if (self.ast_ref.nodeTag(node) == .assignment_pattern) {
-            const apd = self.ast_ref.nodeData(node);
-            default_val = apd.rhs;
-            node = apd.lhs;
-        }
+        const default_val = self.paramDefaultValue(param);
+        if (self.ast_ref.nodeTag(node) == .assignment_pattern) node = self.ast_ref.nodeData(node).lhs;
         // Peel ts_parameter_property (constructor access modifiers).
         // Save the property node: the parser sometimes fails to link the type
         // annotation to the inner identifier (stale node_data_ptr after fn_expr
@@ -14586,7 +14767,7 @@ pub const Checker = struct {
         var param_prop: NodeIndex = .none;
         if (self.ast_ref.nodeTag(node) == .ts_parameter_property) {
             param_prop = node;
-            node = self.ast_ref.nodeData(node).lhs;
+            node = self.paramBinding(node);
         }
         if (self.ast_ref.nodeTag(node) == .rest_element) {
             const rdata = self.ast_ref.nodeData(node);
@@ -14651,6 +14832,7 @@ pub const Checker = struct {
         // an unannotated param is contextually typed by the matching call
         // argument (widened: `"build"` → string).
         if (self.iifeArgParamType(param)) |t| return t;
+        if (self.typeSigDefaultType(node)) |t| return t;
         // Contextual parameter type from an expected callback signature
         // (`arr.map(x => …)` → `x` is the element type).
         if (self.contextualParamType(param)) |ct| return ct;
@@ -14755,17 +14937,17 @@ pub const Checker = struct {
         const ext_len: u32 = @intCast(self.ast_ref.extra_data.len);
         if (fd.params <= fd.params_end and fd.params_end <= ext_len) {
             const params = self.ast_ref.extra_data[fd.params..fd.params_end];
+            const required = self.requiredParamCount(params);
             for (params) |raw| {
                 if (count >= param_buf.len) break;
                 const param: NodeIndex = @fromBackingInt(@intCast(raw));
-                var pn = param;
-                const is_default = self.ast_ref.nodeTag(pn) == .assignment_pattern;
-                if (is_default) pn = self.ast_ref.nodeData(pn).lhs;
-                if (self.ast_ref.nodeTag(pn) == .ts_parameter_property) pn = self.ast_ref.nodeData(pn).lhs;
+                const pn = self.paramBinding(param);
                 if (self.ast_ref.nodeTag(pn) == .rest_element) rest_idx = @intCast(count);
                 param_buf[count] = self.paramDeclaredTypeParamAware(param);
                 name_buf[count] = self.paramDisplayName(param);
-                opt_buf[count] = is_default or self.paramHasOptionalMarker(pn);
+                const has_default = self.paramHasDefault(param);
+                opt_buf[count] = self.paramHasQuestion(pn) or (has_default and count >= required);
+                if (has_default and !opt_buf[count]) param_buf[count] = self.addDefaultUndefined(param_buf[count]);
                 count += 1;
             }
         }
@@ -35498,4 +35680,18 @@ test "implicit any: TNext of a contextually typed generator" {
     const generic = "declare function take<T>(f: () => Generator<T, void, T>): T; const t = take(function* () { yield 1; });";
     try expectNodeDisplay(generic, .call_expr, 0, "number");
     try expectNodeDisplay(generic, .generator_fn_expr, 0, "() => Generator<number, void, unknown>");
+}
+
+test "default parameters: optional unless a required parameter follows" {
+    try expectNodeDisplay("(a = 1, b = \"x\") => {};", .arrow_fn, 0, "(a?: number, b?: string) => void");
+    try expectNodeDisplay("(a = 1, b: string) => {};", .arrow_fn, 0, "(a: number | undefined, b: string) => void");
+    try expectNodeDisplay("(a = 1, b?: string, ...c: any[]) => {};", .arrow_fn, 0, "(a?: number, b?: string, ...c: any[]) => void");
+    try expectNodeDisplay("declare function f({ a }?: { a: number }): void; [f];", .array_literal, 0, "(({ a }?: { a: number; }) => void)[]");
+    try expectNodeDisplay("function f({ x = 0 }) {} [f];", .array_literal, 0, "(({ x }: { x?: number; }) => void)[]");
+}
+
+test "default parameters: type-only signatures" {
+    try expectNodeDisplay("let f: (a = 3) => number; [f];", .array_literal, 0, "((a?: number) => number)[]");
+    try expectNodeDisplay("let f: (a: Map<string, Set<number>> = m, b?: string) => void; [f];", .array_literal, 0, "((a?: Map<string, Set<number>>, b?: string) => void)[]");
+    try expectNodeDisplay("let f: (a: Array<Array<number>>, b: () => void) => void; [f];", .array_literal, 0, "((a: number[][], b: () => void) => void)[]");
 }
