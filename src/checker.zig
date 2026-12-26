@@ -11922,7 +11922,7 @@ pub const Checker = struct {
         const sig = sigs[0];
         const params_t = self.store.signatureParamsOf(sig);
         if (@as(usize, @intCast(arg_slot)) >= params_t.len) return null;
-        const cb_ty = params_t[@intCast(arg_slot)];
+        const cb_ty = self.expectedArgType(params_t[@intCast(arg_slot)]);
         // cb_ty should be a function type — take its param_slot-th param.
         const cb_t = self.store.get(cb_ty);
         if (cb_t.kind != .function_t) return null;
@@ -14699,7 +14699,30 @@ pub const Checker = struct {
     /// from the default when it has one.
     fn impliedProp(self: *Checker, name: []const u8, value: NodeIndex, ty: TypeId) tymod.ObjectProp {
         if (value == .none) return .{ .name = name, .type_id = ty };
-        return .{ .name = name, .type_id = self.widenForParamDefault(self.typeOf(value), 0), .optional = true };
+        const default_ty = self.widenForParamDefault(self.typeOf(value), 0);
+        return .{ .name = name, .type_id = self.padWithPattern(default_ty, ty), .optional = true };
+    }
+
+    /// The type of a nested object pattern with a default: the default's
+    /// properties, plus the ones only the pattern names, as optional.
+    fn padWithPattern(self: *Checker, default_ty: TypeId, pattern_ty: TypeId) TypeId {
+        const d = self.store.get(default_ty);
+        const p = self.store.get(pattern_ty);
+        if (d.kind != .object_t or p.kind != .object_t or d.alias_name.len > 0) return default_ty;
+        var buf: [32]tymod.ObjectProp = undefined;
+        const have = self.store.propsOf(d.object_props);
+        if (have.len > buf.len) return default_ty;
+        @memcpy(buf[0..have.len], have);
+        var n = have.len;
+        next: for (self.store.propsOf(p.object_props)) |prop| {
+            for (have) |h| if (std.mem.eql(u8, h.name, prop.name)) continue :next;
+            if (n == buf.len) return default_ty;
+            buf[n] = prop;
+            buf[n].optional = true;
+            n += 1;
+        }
+        if (n == have.len) return default_ty;
+        return self.store.objectOf(buf[0..n]) catch default_ty;
     }
 
     /// Widen the type of a parameter's default-value initializer the way tsc
@@ -32705,6 +32728,13 @@ pub const Checker = struct {
         return ty;
     }
 
+    /// An argument is contextually typed by its parameter's type without
+    /// `undefined` and `null`.
+    fn expectedArgType(self: *Checker, param_ty: TypeId) TypeId {
+        const stripped = self.stripNullAndUndefined(param_ty);
+        return if (stripped.eq(tymod.ID_NEVER)) param_ty else stripped;
+    }
+
     /// Parameter type the literal `arg` is contextually typed by as an argument
     /// of `call_node`. Null if the callee isn't a resolvable function.
     fn callArgContextualType(self: *Checker, call_node: NodeIndex, arg: NodeIndex) ?TypeId {
@@ -32735,7 +32765,7 @@ pub const Checker = struct {
             for (sigs) |s| {
                 const ps = self.store.signatureParamsOf(s);
                 if (ai < ps.len and n < buf.len) {
-                    buf[n] = ps[ai];
+                    buf[n] = self.expectedArgType(ps[ai]);
                     n += 1;
                 }
             }
@@ -32749,7 +32779,7 @@ pub const Checker = struct {
         // (pass-2 infer_ctx) so a nested call's expected type is concrete:
         // `arrayize(wrap(s=>…))`'s `wrap` sees `Mapper<string,number>`, not the
         // generic `Mapper<T,U>`.  No-op when no inference context is active.
-        const e = self.nonNullExpected(params[ai]) orelse return null;
+        const e = self.nonNullExpected(self.expectedArgType(params[ai])) orelse return null;
         const ctx = self.substituteThroughInferCtx(e);
         // A NESTED context-sensitive call (`arrayize(wrap(s=>…))`): its expected
         // type still mentions the OUTER call's type params (no active infer_ctx in
@@ -35694,4 +35724,18 @@ test "default parameters: type-only signatures" {
     try expectNodeDisplay("let f: (a = 3) => number; [f];", .array_literal, 0, "((a?: number) => number)[]");
     try expectNodeDisplay("let f: (a: Map<string, Set<number>> = m, b?: string) => void; [f];", .array_literal, 0, "((a?: Map<string, Set<number>>, b?: string) => void)[]");
     try expectNodeDisplay("let f: (a: Array<Array<number>>, b: () => void) => void; [f];", .array_literal, 0, "((a: number[][], b: () => void) => void)[]");
+}
+
+test "default parameters: arguments keep their contextual type" {
+    try expectNodeDisplay("function f(cb = (v: number) => v, n: number) {} f((z) => z, 1);", .arrow_fn, 1, "(z: number) => number");
+    try expectNodeDisplay("function f(o: { cb: (n: number) => void } = null!, z: number) {} f({ cb: (m) => m }, 1);", .arrow_fn, 0, "(m: number) => number");
+    try expectNodeDisplay("function f(cb: (s: string) => void = () => {}, z: number) {} f(a => a.length, 1);", .arrow_fn, 1, "(a: string) => number");
+    try expectNodeDisplay("function f(o: { cb: (n: number) => void } | undefined) {} f({ cb: (m) => m });", .arrow_fn, 0, "(m: number) => number");
+    try expectNodeDisplay("function f<T>(xs: T[], g: (x: T) => void = () => {}, z: number) {} f([1], x => [x], 1);", .array_literal, 1, "number[]");
+    try expectNodeDisplay("function f(t: [number, string] = [1, \"\"], z: number) {} f([2, \"x\"], 1);", .array_literal, 1, "[number, string]");
+}
+
+test "default parameters: nested binding pattern with a default" {
+    try expectNodeDisplay("function g({ a: { b = 1 } = {} }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b?: number; }; }) => void)[]");
+    try expectNodeDisplay("function g({ a: { b } = { b: 1 } }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b: number; }; }) => void)[]");
 }
