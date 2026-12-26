@@ -1,8 +1,8 @@
 # ez-checker
 
 [![CI](https://github.com/ericsssan/ez-checker/actions/workflows/ci.yml/badge.svg)](https://github.com/ericsssan/ez-checker/actions/workflows/ci.yml)
-[![TypeScript 7 corpus (normalised)](https://img.shields.io/badge/TypeScript_7_corpus_(normalised)-85.7%25-brightgreen)](#conformance)
-[![primitive types](https://img.shields.io/badge/primitive_types-91.6%25-brightgreen)](#conformance)
+[![TypeScript 7 corpus (normalised)](https://img.shields.io/badge/TypeScript_7_corpus_(normalised)-85.6%25-brightgreen)](#conformance)
+[![primitive types](https://img.shields.io/badge/primitive_types-91.5%25-brightgreen)](#conformance)
 
 A reimplementation of the TypeScript type checker. Just the type system: infer the type of any expression, resolve declarations, narrow through control flow. No emit, no diagnostics, no `tsconfig.json`.
 
@@ -166,8 +166,8 @@ The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744
 
 | Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
-| All expression types | **tsgo v7.0.2** | 508,627 | 593,681 | **85.7%** |
-| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,899 | 334,917 | **91.6%** |
+| All expression types | **tsgo v7.0.2** | 508,203 | 593,681 | **85.6%** |
+| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,505 | 334,917 | **91.5%** |
 | All expression types | tsc 6 (`7539c04d`) | 562,926 | 657,474 | 85.6% |
 | Primitive types (sub-metric) | tsc 6 (`7539c04d`) | 340,051 | 372,262 | 91.3% |
 

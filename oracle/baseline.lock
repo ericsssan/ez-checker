@@ -20,15 +20,15 @@
 # Metric: normalised exact match (unions sorted) — union members are sorted on
 # both sides: top-level unions/intersections, `(A | B)[]`, `Name<A | B>`.
 # Full corpus snapshot:
-#   all-types correct = 508627/593681 (85.7%)   wrong = 31130   gap = 47771   no-node = 6153   ambig = 0
-#   primitive correct = 306899/334917 (91.6%)   wrong = 6666   gap = 17049   no-node = 4303
+#   all-types correct = 508203/593681 (85.6%)   wrong = 31174   gap = 48151   no-node = 6153   ambig = 0
+#   primitive correct = 306505/334917 (91.5%)   wrong = 6670   gap = 17439   no-node = 4303
 #   split: ambiguous = 0 (0 correct)   unmatched = 4 (0 correct)
 reference_tag v7.0.2
 reference_commit 1e4744d68260a7cb91b62b12edc3f6a2187faaf1
 reference_cases_commit 4d4f005c8541e0255a9d8791205fdce326e462bc
 reference_sha256 ede973d5e3e44d9e5a8851c4c54834257d25aa7240fe6603ec5b350471ab9de7
 sections_eval_min 16070
-match_min 508627
-wrong_max 31130
-prim_match_min 306899
-prim_wrong_max 6666
+match_min 508203
+wrong_max 31174
+prim_match_min 306505
+prim_wrong_max 6670

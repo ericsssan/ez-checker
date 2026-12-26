@@ -1247,8 +1247,6 @@ pub const Checker = struct {
     evolving_index_built: bool = false,
     /// Symbols whose evolving type is mid-computation — guards self-reference
     /// (`a = a + 1`).
-    /// Set by `inferComputedMember` when nothing answers an element access.
-    computed_miss: bool = false,
     evolving_in_progress: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// node → CFG segment id (NONE_SEG = none), built once with the index.
     node_seg: []u32 = &.{},
@@ -5483,7 +5481,10 @@ pub const Checker = struct {
                         return self.maybeAddOptionalUndefined(wt, nullcheck_ty, in_chain);
                 }
                 const inner = self.memberOnApparentType(lookup_ty, prop_name, pdata.lhs);
-                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.lacksMember(lookup_ty, 0)) tymod.ID_ANY else inner;
+                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0))
+                    tymod.ID_ANY
+                else
+                    inner;
                 const result = self.maybeAddOptionalUndefined(found, nullcheck_ty, in_chain);
                 // Apply the same flow narrowing the full member expression gets
                 // (keyed on the parent member access), so the property-key node
@@ -14324,7 +14325,8 @@ pub const Checker = struct {
         }
         if (up == NONE) return null;
         const parent: NodeIndex = @fromBackingInt(@intCast(up));
-        const ctx = switch (self.ast_ref.nodeTag(parent)) {
+        const parent_tag = self.ast_ref.nodeTag(parent);
+        const ctx = switch (parent_tag) {
             .declarator => blk: {
                 const binding = self.ast_ref.nodeData(parent).lhs;
                 if (binding == .none or self.ast_ref.nodeTag(binding) != .identifier) return null;
@@ -14340,14 +14342,20 @@ pub const Checker = struct {
         const r = self.store.get(self.store.signaturesOf(c.signatures)[0].return_type);
         if (r.kind != .type_ref) return null;
         if (!eqAny(r.name, &.{ "Generator", "AsyncGenerator", "Iterable", "AsyncIterable", "Iterator", "AsyncIterator", "IterableIterator", "AsyncIterableIterator" })) return null;
-        if (self.delegatesToArray(body)) return null;
+        // A sync generator doesn't match an async context, or the reverse.
+        if (std.mem.startsWith(u8, r.name, "Async") != (fn_tag == .async_generator_fn_expr)) return null;
+        if (self.delegatesYield(body)) return null;
         const args = self.store.idsOf(r.list_data);
-        return if (args.len > 2) args[2] else tymod.ID_ANY;
+        if (args.len <= 2) return tymod.ID_ANY;
+        // A generic call infers its type arguments from the generator, so a
+        // parameter there is not yet a type.
+        if (parent_tag != .declarator and self.typeMentionsTypeParam(args[2])) return null;
+        return args[2];
     }
 
-    /// Whether `body` has a `yield*` over an array: tsc then takes TNext from
-    /// the delegated iterator, not from the contextual type.
-    fn delegatesToArray(self: *Checker, body: NodeIndex) bool {
+    /// Whether `body` has a `yield*`: tsc then takes TNext from the delegated
+    /// iterator too, not from the contextual type alone.
+    fn delegatesYield(self: *Checker, body: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
         const NONE: u32 = @backingInt(NodeIndex.none);
         // A node inside `body` comes before it in the node list.
@@ -14357,9 +14365,7 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(node) != .yield_delegate) continue;
             var p = parents[i];
             while (p != NONE and p != body.toInt()) : (p = parents[p]) {}
-            if (p == NONE) continue;
-            const arg = self.ast_ref.nodeData(node).lhs;
-            if (arg != .none and self.ast_ref.nodeTag(arg) == .array_literal) return true;
+            if (p != NONE) return true;
         }
         return false;
     }
@@ -22811,8 +22817,8 @@ pub const Checker = struct {
                 return self.store.unionOf(&.{ result, tymod.ID_UNDEFINED }) catch result;
             }
         }
-        // A callee with no call signature is an untyped or invalid call: `any`.
-        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or !self.mayReturnUnknown(lookup_ty, 0))) return tymod.ID_ANY;
+        // A callee proven to have no call signature is an invalid call: `any`.
+        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or self.provenAbsent(lookup_ty, .signature, 0))) return tymod.ID_ANY;
         // Self-recursive return type expansion: `function f(): typeof f { return f; }`
         // stores an opaque `typeof f` as the return type.  Expand it once when the
         // `typeof X` name matches the callee so `f()` shows `() => typeof f`, not
@@ -25772,7 +25778,8 @@ pub const Checker = struct {
         // and string-literal key indexing into object types.
         if (tag == .computed_member_expr or tag == .optional_computed_member_expr) {
             const lookup_obj = if (in_chain) self.stripNullishForLookup(obj_ty) else obj_ty;
-            const inner = self.inferComputedMember(lookup_obj, data.rhs, data.lhs);
+            var inner = self.inferComputedMember(lookup_obj, data.rhs, data.lhs);
+            if (inner.eq(tymod.ID_UNKNOWN)) inner = self.missingElementType(lookup_obj, data.rhs, data.lhs);
             return self.maybeAddOptionalUndefined(inner, nullcheck_ty, in_chain);
         }
         const prop_name: []const u8 = switch (tag) {
@@ -25858,7 +25865,7 @@ pub const Checker = struct {
             }
             break :blk inner;
         };
-        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.lacksMember(lookup_ty, 0))
+        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0))
             tymod.ID_ANY
         else
             expanded_inner;
@@ -25866,60 +25873,93 @@ pub const Checker = struct {
         return self.narrowMemberAtUse(node, result);
     }
 
-    /// Whether calling a `ty` can give a declared or inferred `unknown`: it has
-    /// a call signature, or is a type parameter or named type that may have one.
-    fn mayReturnUnknown(self: *Checker, ty: TypeId, depth: u8) bool {
-        if (depth > 8) return true;
-        const t = self.store.get(ty);
-        switch (t.kind) {
-            .function_t, .type_param => return true,
-            .union_t, .intersection_t => {
-                for (self.store.idsOf(t.list_data)) |m| {
-                    if (self.mayReturnUnknown(m, depth + 1)) return true;
-                }
-                return false;
-            },
-            .type_ref => {
-                if (std.mem.startsWith(u8, t.name, "typeof ")) return false;
-                // A declared name that doesn't resolve to a type here (a
-                // generic interface) may still carry call signatures.
-                if (self.interfaceCallHasReturnAnnotation(t.name)) return true;
-                const resolved = self.resolveDeclaredType(t.name) orelse return self.decl_index.hasType(t.name);
-                if (resolved.eq(ty)) return true;
-                return self.mayReturnUnknown(resolved, depth + 1);
-            },
-            else => return false,
-        }
-    }
+    /// What a lookup that came back `unknown` was looking for.
+    const Lookup = union(enum) { signature, member: []const u8 };
 
-    /// Whether interface `name` declares a call signature with a written
-    /// return type.  A generic one doesn't resolve to a function type here.
-    fn interfaceCallHasReturnAnnotation(self: *Checker, name: []const u8) bool {
-        const decl = self.decl_index.primaryDecl(name) orelse return false;
-        if (self.ast_ref.nodeTag(decl) != .ts_interface_decl) return false;
-        const data = self.ast_ref.nodeData(decl);
-        const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(data.lhs));
-        if (id.body_end <= id.body_start) return false;
-        for (self.ast_ref.extra_data[id.body_start..id.body_end]) |raw| {
-            const member: NodeIndex = @fromBackingInt(@intCast(raw));
-            if (self.ast_ref.nodeTag(member) != .ts_call_signature) continue;
-            const mdata = self.ast_ref.nodeData(member);
-            if (mdata.lhs == .none) continue;
-            const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(mdata.lhs));
-            if (sd.return_type != .none) return true;
-        }
-        return false;
-    }
-
-    /// Whether an `unknown` lookup on `ty` means there is no such property (tsc
-    /// reports it and gives `any`), not a property declared `unknown`.
-    fn lacksMember(self: *Checker, ty: TypeId, depth: u8) bool {
+    /// `unknown` from a lookup means either "declared `unknown`" or "not found
+    /// here".  True only when `ty` is a shape whose members and signatures are
+    /// all known and the one asked for is not among them, so tsc reports it and
+    /// gives `any`.  Object types and type references are never proven: they
+    /// can be resolved only in part.
+    fn provenAbsent(self: *Checker, ty: TypeId, lookup: Lookup, depth: u8) bool {
         if (depth > 8) return false;
         const t = self.store.get(ty);
+        const wrapper: []const u8 = switch (t.kind) {
+            .string, .string_literal => "String",
+            .number, .number_literal => "Number",
+            .boolean, .boolean_literal => "Boolean",
+            .bigint, .bigint_literal => "BigInt",
+            .symbol => "Symbol",
+            // Every member has to lack it: a union may still hold members that
+            // flow narrowing removes.  `null` and `undefined` don't count.
+            .union_t, .intersection_t => {
+                var proven = false;
+                for (self.store.idsOf(t.list_data)) |m| {
+                    const kind = self.store.get(m).kind;
+                    if (kind == .null_t or kind == .undefined_t or kind == .void_t) continue;
+                    if (!self.provenAbsent(m, lookup, depth + 1)) return false;
+                    proven = true;
+                }
+                return proven;
+            },
+            else => return false,
+        };
+        // A user augmentation may declare what the lib type lacks.
+        if (self.decl_index.hasType(wrapper) or self.decl_index.hasType("Object")) return false;
+        return switch (lookup) {
+            .signature => true,
+            // Not every lib member is modeled, and the receiver may be one that
+            // flow narrowing changes, so no lib member name of any primitive
+            // counts as absent.  Computed names (`[Symbol.iterator]`) neither.
+            .member => |name| !std.mem.startsWith(u8, name, "[") and !primitive_member_names.has(name),
+        };
+    }
+
+    /// Member names of the lib's `Object`, `String`, `Number`, `Boolean`,
+    /// `BigInt` and `Symbol` interfaces, through annex B.
+    const primitive_member_names = std.StaticStringMap(void).initComptime(.{
+        .{"constructor"},    .{"toString"},          .{"toLocaleString"},   .{"valueOf"},
+        .{"hasOwnProperty"}, .{"isPrototypeOf"},     .{"propertyIsEnumerable"}, .{"__proto__"},
+        .{"__defineGetter__"}, .{"__defineSetter__"}, .{"__lookupGetter__"}, .{"__lookupSetter__"},
+        .{"length"},         .{"at"},                .{"charAt"},           .{"charCodeAt"},
+        .{"codePointAt"},    .{"concat"},            .{"endsWith"},         .{"includes"},
+        .{"indexOf"},        .{"isWellFormed"},      .{"lastIndexOf"},      .{"localeCompare"},
+        .{"match"},          .{"matchAll"},          .{"normalize"},        .{"padEnd"},
+        .{"padStart"},       .{"repeat"},            .{"replace"},          .{"replaceAll"},
+        .{"search"},         .{"slice"},             .{"split"},            .{"startsWith"},
+        .{"substr"},         .{"substring"},         .{"toLocaleLowerCase"}, .{"toLocaleUpperCase"},
+        .{"toLowerCase"},    .{"toUpperCase"},       .{"toWellFormed"},     .{"trim"},
+        .{"trimEnd"},        .{"trimStart"},         .{"trimLeft"},         .{"trimRight"},
+        .{"anchor"},         .{"big"},               .{"blink"},            .{"bold"},
+        .{"fixed"},          .{"fontcolor"},         .{"fontsize"},         .{"italics"},
+        .{"link"},           .{"small"},             .{"strike"},           .{"sub"},
+        .{"sup"},            .{"toExponential"},     .{"toFixed"},          .{"toPrecision"},
+        .{"description"},
+    });
+
+    /// The type of an element access that resolved to `unknown`.  Only a
+    /// literal key names a member whose absence can be proven.
+    fn missingElementType(self: *Checker, obj_ty: TypeId, key: NodeIndex, obj_node: NodeIndex) TypeId {
+        if (key == .none) return tymod.ID_UNKNOWN;
+        const key_tag = self.ast_ref.nodeTag(key);
+        if (key_tag != .string_literal and key_tag != .number_literal) return tymod.ID_UNKNOWN;
+        var literal = obj_node;
+        while (literal != .none and self.ast_ref.nodeTag(literal) == .grouping_expr) literal = self.ast_ref.nodeData(literal).lhs;
+        if (self.isEmptyObjectLiteral(literal)) {
+            return if (self.checker_opts.no_implicit_any) tymod.ID_UNDEFINED else tymod.ID_ANY;
+        }
+        const name = self.staticPropertyKey(key) orelse self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key));
+        // Strings have a numeric index signature.
+        if (self.mayBeString(obj_ty) and (name.len == 0 or std.ascii.isDigit(name[0]))) return tymod.ID_UNKNOWN;
+        return if (self.provenAbsent(obj_ty, .{ .member = name }, 0)) tymod.ID_ANY else tymod.ID_UNKNOWN;
+    }
+
+    fn mayBeString(self: *Checker, ty: TypeId) bool {
+        const t = self.store.get(ty);
         return switch (t.kind) {
-            .string, .string_literal, .number, .number_literal, .boolean, .boolean_literal, .null_t, .undefined_t, .void_t, .bigint, .bigint_literal, .symbol => true,
-            .union_t => for (self.store.idsOf(t.list_data)) |m| {
-                if (self.lacksMember(m, depth + 1)) break true;
+            .string, .string_literal => true,
+            .union_t, .intersection_t => for (self.store.idsOf(t.list_data)) |m| {
+                if (self.mayBeString(m)) break true;
             } else false,
             else => false,
         };
@@ -28258,17 +28298,9 @@ pub const Checker = struct {
         }
         // Union/intersection: walk members, take first concrete result.
         if (obj.kind == .union_t or obj.kind == .intersection_t) {
-            var declared_unknown = false;
             for (self.store.idsOf(obj.list_data)) |m| {
-                self.computed_miss = false;
                 const t = self.inferComputedMember(m, key_node, obj_node);
-                if (self.computed_miss) continue;
                 if (!tymod.isUnknown(&self.store, t)) return t;
-                declared_unknown = true;
-            }
-            if (declared_unknown) {
-                self.computed_miss = false;
-                return tymod.ID_UNKNOWN;
             }
         }
         // Primitive type (`string`, `number`, `boolean`, etc.) with a string-literal
@@ -28282,13 +28314,7 @@ pub const Checker = struct {
                 if (!tymod.isUnknown(&self.store, t)) return t;
             }
         }
-        // No element type, index signature or property answers this access:
-        // tsc's implicit-any rule.
-        self.computed_miss = true;
-        // `in`-narrowing of an `object` receiver isn't applied to element
-        // access, and a type parameter's constraint isn't looked through here.
-        if (obj.kind == .type_param or obj.kind == .object_keyword) return tymod.ID_UNKNOWN;
-        return tymod.ID_ANY;
+        return if (input_was_unknown) tymod.ID_ANY else tymod.ID_UNKNOWN;
     }
 
     /// Look up `prop_name` on the apparent type of `obj_ty`.  Handles:
@@ -35403,17 +35429,73 @@ test "distributed conditional: a chain resolves each branch once" {
     );
 }
 
-test "implicit any: untyped member, element and call results are any" {
+test "implicit any: a member, element or signature proven absent is any" {
     try expectNodeDisplay("let n = 1; n.foo;", .member_expr, 0, "any");
     try expectNodeDisplay("let n = 1; n[0];", .computed_member_expr, 0, "any");
     try expectNodeDisplay("let n = 1; n();", .call_expr, 0, "any");
     try expectNodeDisplay("({})['zz'];", .computed_member_expr, 0, "any");
-    // A declared `unknown` stays.
-    try expectNodeDisplay("declare const r: { a: unknown }; r['a'];", .computed_member_expr, 0, "unknown");
-    try expectNodeDisplay("declare const f: () => unknown; f();", .call_expr, 0, "unknown");
+    try expectNodeDisplay("declare const x: number | boolean; x.zz;", .member_expr, 0, "any");
+}
+
+test "implicit any: a declared unknown call result stays unknown" {
+    const sources = [_][]const u8{
+        "declare const f: () => unknown; f();",
+        "declare const u: { (): unknown }; u();",
+        "declare const a: { <T>(): T }; a();",
+        "interface B { (): unknown } interface D extends B {} declare const d: D; d();",
+        "declare const e: Extract<(() => unknown) | string, Function>; e();",
+        "declare const i: InstanceType<new () => () => unknown>; i();",
+        "declare const o: { (a: string): unknown; (a: number): unknown }; o(1);",
+        "declare const m: (() => unknown) | undefined; m();",
+    };
+    for (sources) |src| try expectNodeDisplay(src, .call_expr, 0, "unknown");
+}
+
+test "implicit any: a member of a union that every member has stays unknown" {
+    try expectNodeDisplay("function f(x: { length: unknown } | string) { return x.length; }", .member_expr, 0, "unknown");
+    try expectNodeDisplay("declare const x: { p: unknown } | undefined; x.p;", .member_expr, 0, "unknown");
+    try expectNodeDisplay("declare const x: { p: unknown } | undefined; x['p'];", .computed_member_expr, 0, "unknown");
+}
+
+test "implicit any: a lib member of a primitive is not proven absent" {
+    try expectNodeDisplay("let n = 1; n.toFixed;", .member_expr, 0, "(fractionDigits?: number) => string");
+    try expectNodeDisplay("declare const s: string; s[0];", .computed_member_expr, 0, "unknown");
+}
+
+test "implicit any: an element access that may name an unknown member stays unknown" {
+    const sources = [_][]const u8{
+        "declare const r: { a: unknown }; r['a'];",
+        "class C { [k: string]: unknown } declare const c: C; c['x'];",
+        "declare const m: { [k: string]: unknown }; m['x'];",
+        "declare const o: {}; if ('zz' in o) { o['zz']; }",
+        "declare const u: { a: unknown; b: unknown }; declare const k: 'a' | 'b'; u[k];",
+        "declare const s: unique symbol; declare const o: { [s]: unknown }; o[s];",
+        "declare const x: string & { p: unknown }; x['p'];",
+    };
+    for (sources) |src| try expectNodeDisplay(src, .computed_member_expr, 0, "unknown");
 }
 
 test "implicit any: TNext of a contextually typed generator" {
     try expectNodeDisplay("const g: () => Generator<null> = function* () { yield null; };", .generator_fn_expr, 0, "() => Generator<null, void, any>");
     try expectNodeDisplay("const g = function* () { yield null; };", .generator_fn_expr, 0, "() => Generator<null, void, unknown>");
+    const delegating = [_][]const u8{
+        "declare const a: number[]; const g: () => Generator<any, void, string> = function* () { yield* a; };",
+        "declare function i(): Generator<1, void, unknown>; const g: () => Generator<any, void, string> = function* () { yield* i(); };",
+        "const g: () => Iterable<number> = function* () { yield* new Set([1]); };",
+    };
+    for (delegating) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const shown = try file.checker.typeToString(file.checker.typeOf(file.nth(.generator_fn_expr, 0)));
+        try std.testing.expect(std.mem.endsWith(u8, shown, ", void, unknown>"));
+    }
+    // A sync generator doesn't match an async context.
+    try expectNodeDisplay("const g: () => Generator<number, void, string> = async function* () { yield 1; };", .async_generator_fn_expr, 0, "() => AsyncGenerator<number, void, unknown>");
+    // The call infers T, so it is neither `any` nor leaked into the generator.
+    const generic = "declare function take<T>(f: () => Generator<T, void, T>): T; const t = take(function* () { yield 1; });";
+    try expectNodeDisplay(generic, .call_expr, 0, "number");
+    try expectNodeDisplay(generic, .generator_fn_expr, 0, "() => Generator<number, void, unknown>");
 }
