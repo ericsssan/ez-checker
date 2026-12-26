@@ -1,7 +1,7 @@
 # ez-checker
 
 [![CI](https://github.com/ericsssan/ez-checker/actions/workflows/ci.yml/badge.svg)](https://github.com/ericsssan/ez-checker/actions/workflows/ci.yml)
-[![TypeScript 7 corpus (normalised)](https://img.shields.io/badge/TypeScript_7_corpus_(normalised)-85.6%25-brightgreen)](#conformance)
+[![TypeScript 7 corpus (normalised)](https://img.shields.io/badge/TypeScript_7_corpus_(normalised)-85.7%25-brightgreen)](#conformance)
 [![primitive types](https://img.shields.io/badge/primitive_types-91.5%25-brightgreen)](#conformance)
 
 A reimplementation of the TypeScript type checker. Just the type system: infer the type of any expression, resolve declarations, narrow through control flow. No emit, no diagnostics, no `tsconfig.json`.
@@ -166,8 +166,8 @@ The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744
 
 | Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
-| All expression types | **tsgo v7.0.2** | 508,203 | 593,681 | **85.6%** |
-| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,505 | 334,917 | **91.5%** |
+| All expression types | **tsgo v7.0.2** | 508,628 | 593,681 | **85.7%** |
+| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,527 | 334,917 | **91.5%** |
 | All expression types | tsc 6 (`7539c04d`) | 562,926 | 657,474 | 85.6% |
 | Primitive types (sub-metric) | tsc 6 (`7539c04d`) | 340,051 | 372,262 | 91.3% |
 
@@ -187,7 +187,7 @@ above.
 - Cross-file resolution (opt-in via `ModuleResolver`) does not cover import-equals aliases, `node_modules` packages, or CommonJS `exports` shapes
 - JS-file semantics: a prototype-based constructor (`C.prototype.m = ...`, no `this.x` in the body) is not recognised as class-like, and plain JS functions have no polymorphic `this` type
 - Global built-in types are hand-curated (globals, DOM, `Intl`, `Temporal`, typed arrays). Anything unmodelled resolves to an opaque named type rather than a structural one — there is no full `lib.dom` / `lib.es*` ingest
-- Corpus-wide, ~9% of expressions still yield no type at all and ~5% yield one that differs from the reference; `zig build run-oracle` prints the breakdown by category
+- Corpus-wide, ~8% of expressions still yield no type at all and ~5% yield one that differs from the reference; `zig build run-oracle` prints the breakdown by category
 
 Implemented since this list was first written: `ConstructorParameters<T>` and
 `InstanceType<T>`, `as const` on object literals, optional-chaining `| undefined`,

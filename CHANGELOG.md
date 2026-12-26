@@ -12,6 +12,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- A parameter with a default is optional only when no required parameter follows it; otherwise its type in the signature includes `undefined`. `?` on a destructured parameter, defaults written in type-only signatures and the name of a function type alias now display as tsc does. A literal default in a type-only signature also types an unannotated parameter. Binding patterns with defaults keep their nested properties and mark defaulted ones optional; some still differ from tsc in where `?` appears. ([#35](https://github.com/ericsssan/ez-checker/issues/35))
+- An argument is contextually typed by its parameter's type without `undefined` and `null`, so callbacks and tuple literals passed to a `T | undefined` parameter are typed from `T`.
 - A member, element or signature that a primitive value (or a union of them) provably lacks gives `any` as tsc does, not `unknown`: reading it, calling the value or using `new` on it. So does a literal-key element of `{}`. A generator function contextually typed by a generator or iterable return takes its `TNext` from it (`any` when omitted). ([#37](https://github.com/ericsssan/ez-checker/issues/37))
 - A conditional type distributed over a union resolves each branch without `infer` bindings once instead of once per member.
 - Pointers and slices read from the type store (`TypeStore.get`, `idsOf`, `propsOf`, `signaturesOf` and the signature-param accessors) stay valid as the store grows. The store keeps outgrown buffers until it is freed, so it can hold more memory than before.
