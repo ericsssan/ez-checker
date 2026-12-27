@@ -26897,81 +26897,68 @@ pub const Checker = struct {
     }
 
     /// Whether the type read for `node` can be trusted enough to report a
-    /// member missing from it.  It can't when a call may have narrowed the
-    /// variable, or the type came from a choice between signatures that may
-    /// have picked the wrong one.
+    /// member missing from it.  Only where the primitive is written in the
+    /// source: a literal, a cast to a primitive type, a variable annotated
+    /// with one, or a variable initialized from one of these.  An inferred type
+    /// may come from a wrong overload or a narrowing that wasn't applied, so
+    /// every other form is uncertain.
     fn receiverTypeIsCertain(self: *Checker, node: NodeIndex, depth: u8) bool {
         if (node == .none or depth > 8) return false;
         const data = self.ast_ref.nodeData(node);
         switch (self.ast_ref.nodeTag(node)) {
-            .grouping_expr, .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr, .await_expr, .ts_non_null_expr => return self.receiverTypeIsCertain(data.lhs, depth + 1),
-            .call_expr, .optional_call_expr, .new_expr => return !self.signatureChoiceIsOpen(node, .result) and self.receiverTypeIsCertain(data.lhs, depth + 1),
+            .number_literal, .string_literal, .bigint_literal, .boolean_literal, .template_literal => return true,
+            .grouping_expr, .ts_non_null_expr => return self.receiverTypeIsCertain(data.lhs, depth + 1),
+            .ts_as_expr => return self.isWrittenPrimitive(data.rhs, depth + 1),
+            .ts_type_assertion => return self.isWrittenPrimitive(data.lhs, depth + 1),
             .identifier => {},
-            else => return true,
+            else => return false,
         }
-        const sym = self.symbolForIdentRef(node) orelse return true;
+        const sym = self.symbolForIdentRef(node) orelse return false;
         if (self.passedToCall(sym)) return false;
         const binding = self.semantic.symbols.getDeclNode(sym);
-        if (binding == .none or self.ast_ref.nodeTag(binding) != .identifier) return true;
-        if (self.ast_ref.nodeData(binding).rhs != .none) return true;
+        if (binding == .none or self.ast_ref.nodeTag(binding) != .identifier) return false;
+        const annotation = self.ast_ref.nodeData(binding).rhs;
+        if (annotation != .none) {
+            return self.ast_ref.nodeTag(annotation) == .ts_type_annotation and
+                self.isWrittenPrimitive(self.ast_ref.nodeData(annotation).lhs, depth + 1);
+        }
         const parents = self.semantic.parent_indices;
-        var child = binding;
-        var in_function = false;
-        // Out to the initializer, or through the enclosing function to the
-        // call that types its parameters.
-        for (0..8) |_| {
-            if (child.toInt() >= parents.len) return true;
-            const pidx = parents[child.toInt()];
-            if (pidx == @backingInt(NodeIndex.none)) return true;
-            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
-            switch (self.ast_ref.nodeTag(parent)) {
-                .declarator => if (!in_function) {
-                    const d = self.ast_ref.nodeData(parent);
-                    return d.lhs != child or d.rhs == .none or self.receiverTypeIsCertain(d.rhs, depth + 1);
-                },
-                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr => in_function = true,
-                .call_expr, .optional_call_expr, .new_expr => return !in_function or !self.signatureChoiceIsOpen(parent, .params),
-                .block_stmt, .root => return true,
-                else => {},
-            }
-            child = parent;
-        }
-        return true;
+        if (binding.toInt() >= parents.len or parents[binding.toInt()] == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(parents[binding.toInt()]));
+        if (self.ast_ref.nodeTag(parent) != .declarator) return false;
+        const decl = self.ast_ref.nodeData(parent);
+        return decl.lhs == binding and self.receiverTypeIsCertain(decl.rhs, depth + 1);
     }
 
-    /// Whether more than one signature of `call`'s callee takes this many
-    /// arguments, and they differ in what is read from them: the result type,
-    /// or for a callback's parameters the signature itself.
-    fn signatureChoiceIsOpen(self: *Checker, call: NodeIndex, reads: enum { result, params }) bool {
-        const data = self.ast_ref.nodeData(call);
-        if (data.lhs == .none) return false;
-        // Written type arguments rule signatures out; that isn't modelled.
-        if (self.ast_ref.nodeTag(data.lhs) == .ts_instantiation_expr) return true;
-        const args = self.safeSubRange(data.rhs);
-        const argc: usize = if (args) |r| r.end -| r.start else 0;
-        const callee = self.store.get(self.typeOf(data.lhs));
-        const is_new = self.ast_ref.nodeTag(call) == .new_expr;
-        var first: ?TypeId = null;
-        for (self.store.signaturesOf(callee.signatures)) |sig| {
-            if (sig.is_construct and !is_new) continue;
-            const params = self.store.signatureParamsOf(sig);
-            const takes = sig.rest_param_index != 0xFFFF or params.len == argc or
-                (params.len > argc and self.admitsUndefined(params[argc]));
-            if (!takes) continue;
-            if (first) |r| {
-                if (reads == .params or !r.eq(sig.return_type)) return true;
-            } else first = sig.return_type;
+    /// Whether a type node spells out primitives only: a keyword, a literal or
+    /// a union of them.  An alias or other reference could resolve wrongly.
+    fn isWrittenPrimitive(self: *Checker, ty_node: NodeIndex, depth: u8) bool {
+        if (ty_node == .none or depth > 8) return false;
+        const data = self.ast_ref.nodeData(ty_node);
+        switch (self.ast_ref.nodeTag(ty_node)) {
+            .ts_parenthesized_type => return self.isWrittenPrimitive(data.lhs, depth + 1),
+            .ts_union_type => {
+                const members = self.directRange(data.lhs, data.rhs) orelse return false;
+                for (members) |m| {
+                    if (!self.isWrittenPrimitive(@fromBackingInt(@intCast(m)), depth + 1)) return false;
+                }
+                return members.len > 0;
+            },
+            .ts_type_reference => {},
+            else => return false,
         }
-        return false;
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ty_node));
+        if (name.len == 0) return false;
+        return switch (name[0]) {
+            '\'', '"', '0'...'9', '-' => true,
+            else => written_primitive_names.has(name),
+        };
     }
 
-    fn admitsUndefined(self: *Checker, ty: TypeId) bool {
-        const t = self.store.get(ty);
-        if (t.kind != .union_t) return t.kind == .undefined_t;
-        return for (self.store.idsOf(t.list_data)) |m| {
-            if (self.store.get(m).kind == .undefined_t) break true;
-        } else false;
-    }
+    const written_primitive_names = std.StaticStringMap(void).initComptime(.{
+        .{"string"}, .{"number"}, .{"boolean"}, .{"bigint"}, .{"symbol"},
+        .{"null"},   .{"undefined"}, .{"true"}, .{"false"},
+    });
 
     /// Whether any use of `sym` is part of a call argument, where an assertion
     /// or type predicate may give it members its declared type lacks.
@@ -36891,6 +36878,25 @@ test "implicit any: a receiver type that may be wrong keeps unknown" {
         "[1, 2].reduce<number[]>((acc, v) => { acc.push(v); return acc; }, []);",
         "[1, 2].reduce((acc, v) => { acc.add(v); return acc; }, { add(n: number) {} });",
         "[1, 2].reduce((acc, v) => { acc.set(v, v); return acc; }, new Map<number, number>());",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; declare const c: boolean; (c ? ov([1]) : ov([2])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (0, ov([1])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (ov([1])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; let r; (r = ov([1])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (ov([1]) || ov([2])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (ov([1]) satisfies unknown).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; for (const x of [ov([1])]) x.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const o = { r: ov([1]) }; o.r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const a = [ov([1])]; a[0].push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const { r } = { r: ov([1]) }; r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const [r] = [ov([1])]; r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const r = ov([1]); const q = r; q.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; function wrap() { return ov([1]); } wrap().push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; [ov([1])].map(x => x).forEach(x => x.push(1));",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; Promise.resolve(ov([1])).then(x => x.push(1));",
+        "declare function ov(x: string, y?: boolean): string; declare function ov(x: number[]): number[]; ov([1]).push(1);",
+        "class C { x: number | string[] = 0; isArr(): asserts this is { x: string[] } {} f() { this.isArr(); this.x.push(\"\"); } }",
+        "declare function a(x: unknown): asserts x is string[]; function f(v: number) { a(v); v.push(\"\"); }",
+        "type N = number; function f(v: N) { v.zz; }",
     };
     for (sources) |src| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -36903,14 +36909,18 @@ test "implicit any: a receiver type that may be wrong keeps unknown" {
             const node: NodeIndex = @fromBackingInt(@intCast(i));
             if (file.checker.ast_ref.nodeTag(node) != .member_expr) continue;
             const shown = try file.checker.typeToString(file.checker.typeOf(node));
-try std.testing.expect(!std.mem.eql(u8, shown, "any"));
+    try std.testing.expect(!std.mem.eql(u8, shown, "any"));
         }
     }
 }
 
-test "implicit any: a declared primitive parameter still lacks the member" {
+test "implicit any: a written primitive still lacks the member" {
     try expectNodeDisplay("function f(v: number) { v.zz; }", .member_expr, 0, "any");
     try expectNodeDisplay("function f(v: string | number) { v.zz(); }", .member_expr, 0, "any");
-    // A callback of an unambiguous call is typed from that call.
-    try expectNodeDisplay("declare function f(o: { g: (s: string) => void }): void; f({ g: s => s.zz });", .member_expr, 0, "any");
+    try expectNodeDisplay("function f(v?: 'a' | 'b') { v!.zz; }", .member_expr, 0, "any");
+    try expectNodeDisplay("const v = 1; const w = v; w.zz;", .member_expr, 0, "any");
+    try expectNodeDisplay("declare const u: unknown; (u as string).zz;", .member_expr, 0, "any");
+    try expectNodeDisplay("'a'.zz;", .member_expr, 0, "any");
+    // A callback's parameter is typed from the call, which is not written there.
+    try expectNodeDisplay("declare function f(o: { g: (s: string) => void }): void; f({ g: s => s.zz });", .member_expr, 0, "unknown");
 }
