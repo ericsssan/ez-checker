@@ -1373,6 +1373,8 @@ pub const Checker = struct {
     /// which runs for EVERY declaration-site identifier, not just once per
     /// symbol via `sym_types`.
     circular_init_cache: std.StringHashMapUnmanaged(bool) = .empty,
+    /// `isModuleFile`, once computed.
+    is_module_file: ?bool = null,
     /// Guard: while a require-alias is being displayed as `typeof X`, member
     /// lookups through it must NOT resolve into the target module (see
     /// `memberOnApparentType`).
@@ -25305,8 +25307,8 @@ pub const Checker = struct {
                     return true;
                 }
                 if (ids.len == 0 or !eqAny(t.name, &.{
-                    "Set",       "ReadonlySet", "Iterable",       "IterableIterator", "Iterator",
-                    "Generator", "MapIterator", "SetIterator",    "ArrayIterator",    "Array",
+                    "Set",           "ReadonlySet", "Iterable",    "IterableIterator", "Iterator",
+                    "Generator",     "MapIterator", "SetIterator", "ArrayIterator",    "Array",
                     "ReadonlyArray",
                 })) return false;
                 if (!is_map) {
@@ -26956,8 +26958,8 @@ pub const Checker = struct {
     }
 
     const written_primitive_names = std.StaticStringMap(void).initComptime(.{
-        .{"string"}, .{"number"}, .{"boolean"}, .{"bigint"}, .{"symbol"},
-        .{"null"},   .{"undefined"}, .{"true"}, .{"false"},
+        .{"string"}, .{"number"},    .{"boolean"}, .{"bigint"}, .{"symbol"},
+        .{"null"},   .{"undefined"}, .{"true"},    .{"false"},
     });
 
     /// Whether any use of `sym` is part of a call argument, where an assertion
@@ -27044,22 +27046,22 @@ pub const Checker = struct {
     /// Member names of the lib's `Object`, `String`, `Number`, `Boolean`,
     /// `BigInt` and `Symbol` interfaces, through annex B.
     const primitive_member_names = std.StaticStringMap(void).initComptime(.{
-        .{"constructor"},    .{"toString"},          .{"toLocaleString"},   .{"valueOf"},
-        .{"hasOwnProperty"}, .{"isPrototypeOf"},     .{"propertyIsEnumerable"}, .{"__proto__"},
-        .{"__defineGetter__"}, .{"__defineSetter__"}, .{"__lookupGetter__"}, .{"__lookupSetter__"},
-        .{"length"},         .{"at"},                .{"charAt"},           .{"charCodeAt"},
-        .{"codePointAt"},    .{"concat"},            .{"endsWith"},         .{"includes"},
-        .{"indexOf"},        .{"isWellFormed"},      .{"lastIndexOf"},      .{"localeCompare"},
-        .{"match"},          .{"matchAll"},          .{"normalize"},        .{"padEnd"},
-        .{"padStart"},       .{"repeat"},            .{"replace"},          .{"replaceAll"},
-        .{"search"},         .{"slice"},             .{"split"},            .{"startsWith"},
-        .{"substr"},         .{"substring"},         .{"toLocaleLowerCase"}, .{"toLocaleUpperCase"},
-        .{"toLowerCase"},    .{"toUpperCase"},       .{"toWellFormed"},     .{"trim"},
-        .{"trimEnd"},        .{"trimStart"},         .{"trimLeft"},         .{"trimRight"},
-        .{"anchor"},         .{"big"},               .{"blink"},            .{"bold"},
-        .{"fixed"},          .{"fontcolor"},         .{"fontsize"},         .{"italics"},
-        .{"link"},           .{"small"},             .{"strike"},           .{"sub"},
-        .{"sup"},            .{"toExponential"},     .{"toFixed"},          .{"toPrecision"},
+        .{"constructor"},      .{"toString"},         .{"toLocaleString"},       .{"valueOf"},
+        .{"hasOwnProperty"},   .{"isPrototypeOf"},    .{"propertyIsEnumerable"}, .{"__proto__"},
+        .{"__defineGetter__"}, .{"__defineSetter__"}, .{"__lookupGetter__"},     .{"__lookupSetter__"},
+        .{"length"},           .{"at"},               .{"charAt"},               .{"charCodeAt"},
+        .{"codePointAt"},      .{"concat"},           .{"endsWith"},             .{"includes"},
+        .{"indexOf"},          .{"isWellFormed"},     .{"lastIndexOf"},          .{"localeCompare"},
+        .{"match"},            .{"matchAll"},         .{"normalize"},            .{"padEnd"},
+        .{"padStart"},         .{"repeat"},           .{"replace"},              .{"replaceAll"},
+        .{"search"},           .{"slice"},            .{"split"},                .{"startsWith"},
+        .{"substr"},           .{"substring"},        .{"toLocaleLowerCase"},    .{"toLocaleUpperCase"},
+        .{"toLowerCase"},      .{"toUpperCase"},      .{"toWellFormed"},         .{"trim"},
+        .{"trimEnd"},          .{"trimStart"},        .{"trimLeft"},             .{"trimRight"},
+        .{"anchor"},           .{"big"},              .{"blink"},                .{"bold"},
+        .{"fixed"},            .{"fontcolor"},        .{"fontsize"},             .{"italics"},
+        .{"link"},             .{"small"},            .{"strike"},               .{"sub"},
+        .{"sup"},              .{"toExponential"},    .{"toFixed"},              .{"toPrecision"},
         .{"description"},
     });
 
@@ -29999,7 +30001,187 @@ pub const Checker = struct {
         return member_ty;
     }
 
+    /// The type of `prop_name` on `obj_ty`.  A primitive also has the members
+    /// a `declare global` or a script in this file adds to its wrapper
+    /// interface, under names the lib lacks.
     fn memberOnApparentType(self: *Checker, obj_ty: TypeId, prop_name: []const u8, obj_node: NodeIndex) TypeId {
+        const own = self.ownMemberOnApparentType(obj_ty, prop_name, obj_node);
+        // `any` and `unknown` are also the two "not found" answers.
+        if (!own.eq(tymod.ID_UNKNOWN) and !tymod.isAny(&self.store, own)) return own;
+        return self.augmentedMember(obj_ty, prop_name) orelse own;
+    }
+
+    /// The member a primitive gets from this file's augmentations, or null
+    /// unless the declarations are simple enough to be certain of its type.
+    fn augmentedMember(self: *Checker, obj_ty: TypeId, prop_name: []const u8) ?TypeId {
+        // Computed and private names are not interface member names.
+        if (std.mem.startsWith(u8, prop_name, "[") or std.mem.startsWith(u8, prop_name, "#") or
+            primitive_member_names.has(prop_name)) return null;
+        const wrapper = switch (self.store.get(obj_ty).kind) {
+            .string, .string_literal => "String",
+            .number, .number_literal => "Number",
+            .boolean, .boolean_literal => "Boolean",
+            .bigint, .bigint_literal => "BigInt",
+            .symbol => "Symbol",
+            else => return null,
+        };
+        // `Object` only applies when the wrapper doesn't declare the name.
+        var iface: []const u8 = wrapper;
+        var declared = self.declaresSimply(iface, prop_name) orelse return null;
+        if (!declared) {
+            iface = "Object";
+            declared = self.declaresSimply(iface, prop_name) orelse return null;
+        }
+        if (!declared) return null;
+
+        const built = self.resolveDeclaredType(iface) orelse return null;
+        const bt = self.store.get(built);
+        if (bt.kind != .object_t) return null;
+        for (self.store.propsOf(bt.object_props)) |p| {
+            if (!std.mem.eql(u8, p.name, prop_name)) continue;
+            if (p.optional and !self.checker_opts.strict_null_checks_explicit_off and
+                !self.typeContainsUndefined(p.type_id))
+                return self.store.unionOf(&.{ p.type_id, tymod.ID_UNDEFINED }) catch null;
+            return p.type_id;
+        }
+        return null;
+    }
+
+    /// Whether interface `iface` declares `prop_name`, or null when that isn't
+    /// simple to tell: every declaration of it is a global interface without
+    /// `extends` whose members have plain names, and the member is declared
+    /// once, with no accessor, overload, generic or type reference.
+    fn declaresSimply(self: *Checker, iface: []const u8, prop_name: []const u8) ?bool {
+        const list = self.decl_index.allTypeDecls(iface) orelse return false;
+        var found = false;
+        for (list.items) |d| {
+            if (self.ast_ref.nodeTag(d) != .ts_interface_decl or !self.isGlobalDecl(d)) return null;
+            const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(d).lhs));
+            if (idata.extends_end > idata.extends_start) return null;
+            if (idata.body_end <= idata.body_start or idata.body_end > self.ast_ref.extra_data.len) continue;
+            const members = self.ast_ref.extra_data[idata.body_start..idata.body_end];
+            for (members, 0..) |raw, i| {
+                const member: NodeIndex = @fromBackingInt(@intCast(raw));
+                const data = self.ast_ref.nodeData(member);
+                const tag = self.ast_ref.nodeTag(member);
+                const key = switch (tag) {
+                    .ts_property_signature => data.lhs,
+                    .ts_method_signature => self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(data.lhs)).key,
+                    // Call, construct and index signatures have no name.
+                    else => continue,
+                };
+                if (key == .none or self.ast_ref.nodeTag(key) != .identifier) return null;
+                const first = self.ast_ref.nodeMainToken(key);
+                if (!std.mem.eql(u8, self.ast_ref.tokenText(first), prop_name)) continue;
+                // `get`, `set` or a modifier comes before the name.
+                if (self.ast_ref.nodeMainToken(member) != first) return null;
+                const end: ?u32 = if (i + 1 < members.len)
+                    self.ast_ref.nodeMainToken(@fromBackingInt(@intCast(members[i + 1])))
+                else
+                    null;
+                if (found or !self.isPlainMember(first, end)) return null;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    /// Whether the member named at token `first` uses only keyword and literal
+    /// types: nothing generic and nothing declared elsewhere.  It ends before
+    /// token `end`, or at the interface's closing brace.
+    fn isPlainMember(self: *Checker, first: u32, end: ?u32) bool {
+        const punctuation = std.StaticStringMap(void).initComptime(.{
+            .{"("}, .{")"}, .{"["},  .{"]"},   .{":"}, .{";"}, .{","},
+            .{"?"}, .{"|"}, .{"=>"}, .{"..."}, .{"-"},
+        });
+        const keywords = std.StaticStringMap(void).initComptime(.{
+            .{"string"}, .{"number"},    .{"boolean"}, .{"bigint"}, .{"symbol"},
+            .{"void"},   .{"undefined"}, .{"null"},    .{"never"},  .{"any"},
+            .{"object"}, .{"unknown"},   .{"true"},    .{"false"},
+        });
+        var tok = first + 1;
+        var is_union = false;
+        var is_arrow = false;
+        while (tok < self.ast_ref.tokens.len and tok != end) : (tok += 1) {
+            const text = self.ast_ref.tokenText(tok);
+            // The interface's closing brace; object types are not allowed.
+            if (text.len == 0 or std.mem.eql(u8, text, "}")) break;
+            if (std.mem.eql(u8, text, "|")) is_union = true;
+            if (std.mem.eql(u8, text, "=>")) is_arrow = true;
+            if (punctuation.has(text) or keywords.has(text)) continue;
+            if (text[0] == '"' or text[0] == '\'' or std.ascii.isDigit(text[0])) continue;
+            if (std.mem.eql(u8, text, "this") or !self.isParameterName(tok)) return false;
+        }
+        // A union of function types is called like a set of overloads.
+        return !(is_union and is_arrow);
+    }
+
+    /// Whether the word at `tok` names a parameter or property: `x:` or `x?:`.
+    fn isParameterName(self: *Checker, tok: u32) bool {
+        var next = tok + 1;
+        if (next < self.ast_ref.tokens.len and std.mem.eql(u8, self.ast_ref.tokenText(next), "?")) next += 1;
+        return next < self.ast_ref.tokens.len and std.mem.eql(u8, self.ast_ref.tokenText(next), ":");
+    }
+
+    /// Directly inside `declare global`, or at the top level of a script.
+    fn isGlobalDecl(self: *Checker, decl: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        const NONE: u32 = @backingInt(NodeIndex.none);
+        var i: u32 = decl.toInt();
+        var top_level = true;
+        while (i < parents.len) {
+            const p = parents[i];
+            if (p == NONE or p == 0 or p >= self.ast_ref.nodes.len) break;
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
+            switch (self.ast_ref.nodeTag(pn)) {
+                // The parser gives the body of `declare global` as a block
+                // with no module declaration around it.
+                .block_stmt => {
+                    const brace = self.ast_ref.nodeMainToken(pn);
+                    // Only a module can augment the global scope this way.
+                    if (brace > 1 and std.mem.eql(u8, self.ast_ref.tokenText(brace - 1), "global") and
+                        std.mem.eql(u8, self.ast_ref.tokenText(brace - 2), "declare"))
+                        return top_level and parents[p] == 0 and self.isModuleFile();
+                    top_level = false;
+                },
+                .export_named => {},
+                else => top_level = false,
+            }
+            i = p;
+        }
+        return top_level and !self.isModuleFile();
+    }
+
+    fn isModuleFile(self: *Checker) bool {
+        if (self.is_module_file) |known| return known;
+        const found = self.hasModuleSyntax();
+        self.is_module_file = found;
+        return found;
+    }
+
+    fn hasModuleSyntax(self: *Checker) bool {
+        for ([_][]const u8{ ".mts", ".cts" }) |ext| {
+            if (std.mem.endsWith(u8, self.file_path, ext)) return true;
+        }
+        const parents = self.semantic.parent_indices;
+        var i: u32 = 1;
+        while (i < self.ast_ref.nodes.len and i < parents.len) : (i += 1) {
+            if (parents[i] != 0) continue;
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
+            switch (self.ast_ref.nodeTag(ni)) {
+                // `import A = B.C` alone leaves a file a script.
+                .import_decl => {
+                    const d = self.ast_ref.nodeData(ni);
+                    if (d.lhs != .none or (d.rhs != .none and self.ast_ref.nodeTag(d.rhs) == .call_expr)) return true;
+                },
+                else => |tag| if (std.mem.startsWith(u8, @tagName(tag), "export") or
+                    std.mem.startsWith(u8, @tagName(tag), "ts_export")) return true,
+            }
+        }
+        return false;
+    }
+
+    fn ownMemberOnApparentType(self: *Checker, obj_ty: TypeId, prop_name: []const u8, obj_node: NodeIndex) TypeId {
         // Cross-file enum member access (`SymbolFlags.Type` where SymbolFlags is
         // an imported enum): tsc displays the qualified member name regardless of
         // the underlying value, so this is purely syntactic — emit the opaque
@@ -34789,8 +34971,7 @@ fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !De
         i -= 1;
         _ = checker.typeOf(@fromBackingInt(@intCast(i)));
     }
-    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps,
-        .limit_hit = checker.depth_limit_hit };
+    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps, .limit_hit = checker.depth_limit_hit };
 }
 
 /// The chain `head (link × n) mid (closer × n) tail` types the same at
@@ -36909,7 +37090,7 @@ test "implicit any: a receiver type that may be wrong keeps unknown" {
             const node: NodeIndex = @fromBackingInt(@intCast(i));
             if (file.checker.ast_ref.nodeTag(node) != .member_expr) continue;
             const shown = try file.checker.typeToString(file.checker.typeOf(node));
-    try std.testing.expect(!std.mem.eql(u8, shown, "any"));
+            try std.testing.expect(!std.mem.eql(u8, shown, "any"));
         }
     }
 }
@@ -36923,4 +37104,95 @@ test "implicit any: a written primitive still lacks the member" {
     try expectNodeDisplay("'a'.zz;", .member_expr, 0, "any");
     // A callback's parameter is typed from the call, which is not written there.
     try expectNodeDisplay("declare function f(o: { g: (s: string) => void }): void; f({ g: s => s.zz });", .member_expr, 0, "unknown");
+}
+
+const augmented_primitives = "export {};\ndeclare global {\n" ++
+    "interface Number { zz: 1; self: this }\ninterface String { zz: 2; toString(x: number): 7 }\n" ++
+    "interface Boolean { zz: 3 }\ninterface BigInt { zz: 4 }\ninterface Symbol { zz: 5 }\ninterface Object { oo: 6; self: 8 }\n" ++
+    "interface Function { fz: 9 }\n}\n" ++
+    "declare const n: number, s: string, b: boolean, bi: bigint, sy: symbol, f: () => void, o: { a: 1 };\n";
+
+fn expectAugmented(src: []const u8, tag: ast.Node.Tag, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const full = try std.mem.concat(arena.allocator(), u8, &.{ augmented_primitives, src });
+    try expectNodeDisplay(full, tag, 0, expected);
+}
+
+test "global augmentation: a primitive gets the members its wrapper lacks" {
+    try expectAugmented("n.zz;", .member_expr, "1");
+    try expectAugmented("s.zz;", .member_expr, "2");
+    try expectAugmented("b.zz;", .member_expr, "3");
+    try expectAugmented("bi.zz;", .member_expr, "4");
+    try expectAugmented("sy.zz;", .member_expr, "5");
+    try expectAugmented("s.oo;", .member_expr, "6");
+    try expectAugmented("s[\"zz\"];", .computed_member_expr, "2");
+}
+
+test "global augmentation: everything else is left alone" {
+    // A lib name, other receivers, and members that are really missing.
+    try expectAugmented("s.toString;", .member_expr, "() => string");
+    try expectAugmented("f.fz;", .member_expr, "any");
+    try expectAugmented("o.oo;", .member_expr, "any");
+    try expectAugmented("s.nope;", .member_expr, "unknown");
+    // Not certain, so neither is `Object`'s.
+    try expectAugmented("n.self;", .member_expr, "unknown");
+}
+
+test "global augmentation: anything not simple is left alone" {
+    const cases = [_][]const u8{
+        "id<T>(x: T): T",
+        "zz: <T>(x: T) => T",
+        "zz: (<T>(x: T) => T)[]",
+        "zz: [<T>(x: T) => T]",
+        "zz: { m<T>(x: T): T }",
+        "zz: string | (<T>(x: T) => T)",
+        "zz: F",
+        "zz(x: Array<string>): 1",
+        "\"zz\": 1",
+        "[\"zz\"]: 1",
+        "set zz(v: number)",
+        "get zz(): number; set zz(v: number)",
+        "readonly zz: this",
+        "zz: { (a: 1): 1; (): 2 }",
+        "zz: (() => 1) | ((a: 1) => 2)",
+        "zz: ((a: 1) => 1) & ((a: 2) => 2)",
+        "zz(a: 1): 1; zz(a: 2): 2",
+    };
+    for (cases) |member| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const name = if (std.mem.startsWith(u8, member, "id")) "id" else "zz";
+        const src = try std.mem.concat(arena.allocator(), u8, &.{
+            "type F = <T>(x: T) => T;\ninterface String { ",                      member,
+            " }\ninterface Object { zz: 6; id: 6 }\ndeclare const s: string; s.", name,
+            ";",
+        });
+        try expectNodeDisplay(src, .member_expr, 0, "unknown");
+    }
+    // Nor is `Object` consulted past an `extends`, or across two declarations.
+    try expectNodeDisplay("interface M { zz: 1 } interface String extends M {} interface Object { zz: 6 } declare const s: string; s.zz;", .member_expr, 0, "unknown");
+    try expectNodeDisplay("interface String { zz(a: 1): 1 } interface String { zz(a: 2): 2 } declare const s: string; s.zz;", .member_expr, 0, "unknown");
+}
+
+test "global augmentation: simple methods" {
+    try expectNodeDisplay("interface String { zz(a: number): 1 } declare const s: string; s.zz(1);", .call_expr, 0, "1");
+    try expectNodeDisplay("interface String { zz?: 1 } declare const s: string; s.zz;", .member_expr, 0, "1 | undefined");
+}
+
+test "global augmentation: which declarations are global" {
+    const use = "declare const s: string; s.zz;";
+    const cases = [_]struct { decls: []const u8, expected: []const u8 }{
+        .{ .decls = "interface String { zz: 1 }\n", .expected = "1" },
+        .{ .decls = "export {}; interface String { zz: 1 }\n", .expected = "unknown" },
+        .{ .decls = "export {}; declare global { namespace N { interface String { zz: 1 } } }\n", .expected = "unknown" },
+        .{ .decls = "export {}; namespace global { export interface String { zz: 1 } }\n", .expected = "unknown" },
+        .{ .decls = "declare global { interface String { zz: 1 } }\n", .expected = "unknown" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const src = try std.mem.concat(arena.allocator(), u8, &.{ case.decls, use });
+        try expectNodeDisplay(src, .member_expr, 0, case.expected);
+    }
 }
