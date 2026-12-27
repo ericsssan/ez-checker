@@ -120,6 +120,13 @@ from the working directory, the directories of the given files, and any
 or a chain more than 64 modules deep, stays unresolved (`any`). Package imports
 (`node_modules`) and `tsconfig.json` paths are not resolved; their types are `any`.
 
+**Global augmentations.** Members that any file of the program adds to a global
+interface, in `declare global` or in a script, apply to every file: to
+primitives (`Number`, `String`, …), arrays, functions, `Object`, `Window` and
+the other lib globals. The program is the given files and everything they
+import or `/// <reference path>`, within the same directories and size limits.
+Global `var` and `function` declarations from another file are not resolved.
+
 **Options.** Files are checked as `strict: true` with `target: esnext`
 (`--no-strict`, `--target es5…esnext` to change); `.js`/`.jsx` files read JSDoc
 types. Exit status is 0 on success, 1 when a file can't be read or has syntax
@@ -183,7 +190,7 @@ Every gap originally tracked here has since been implemented; the list below is
 what the checker still does not do, re-audited against the numbers in the table
 above.
 
-- `declare module` / `declare global` augmentation is only partial — a same-named `interface` in a global block merges, but general module augmentation does not
+- `declare global` adds members to global interfaces; global `var`, `let` and `function` declarations reach only their own file, and general module augmentation (`declare module`) is partial
 - Cross-file resolution (opt-in via `ModuleResolver`) does not cover import-equals aliases, `node_modules` packages, or CommonJS `exports` shapes
 - JS-file semantics: a prototype-based constructor (`C.prototype.m = ...`, no `this.x` in the body) is not recognised as class-like, and plain JS functions have no polymorphic `this` type
 - `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise` infer their type arguments from the argument, then the contextual type, without modelling the lib constructor overloads. A `Set` or `WeakSet` of an array or tuple takes its element type with a literal widened, so a declared `"a"` shows `Set<string>` where tsc shows `Set<"a">`. `new Map()` is always `Map<any, any>`, and a Promise executor infers nothing: the name stays bare when its `resolve` parameter is annotated, or when an uncontextualised Promise is returned from a callback. The name also stays bare when the argument's element type is not known (for example `Object.entries` of a `Record`, or a `.map` returning pairs), when it can't be told whether a literal widens (an imported constant, a generic call's result), or when Map entries have no common type that can be worked out. A `new Set()` inside the entries of another constructor gets no contextual type
@@ -340,6 +347,12 @@ checker.module_resolver = .{
     // `checker.exportedValueTypeOf(export_name)`. Without it, value imports
     // are `any`. `src/cli.zig` has a complete resolver.
     .resolve_value_fn  = &resolveValueImpl,
+    // Optional: members other files' global augmentations add to a global
+    // interface. Answer the `index`th such file's
+    // `checker.globalMemberOf(interface_name, member_name)`, skipping
+    // `from_path`, with `type_id` cloned into `local_store`. Without it, only
+    // the checked file's augmentations apply.
+    .global_member_fn  = &globalMemberImpl,
 };
 ```
 

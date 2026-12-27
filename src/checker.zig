@@ -167,6 +167,16 @@ pub const CheckerOpts = struct {
     }
 };
 
+/// A member a global augmentation adds to a global interface.  `type_id` lives
+/// in the store it was asked for; `type_params` are the interface's own type
+/// parameter names, which the asker binds to the receiver's type arguments.
+pub const GlobalMember = struct {
+    type_id: TypeId,
+    type_params: []const []const u8 = &.{},
+    /// Each signature's own `<…>` prefix, "" for one that is not generic.
+    generics: []const []const u8 = &.{},
+};
+
 /// Opaque interface for cross-file module resolution.
 /// The concrete implementation (ModuleCache) lives outside this library.
 pub const ModuleResolver = struct {
@@ -202,6 +212,21 @@ pub const ModuleResolver = struct {
         local_store: *TypeStore,
         gpa: std.mem.Allocator,
     ) ?TypeId = null,
+
+    /// Optional: members that OTHER files of the program add to the global
+    /// interface `interface_name`, through `declare global` or as a script.
+    /// Answer the `index`th such file's member (0, 1, …), skipping the file at
+    /// `from_path`, and null past the last.  `Checker.globalMemberOf` answers
+    /// for one file.  Null means only the checked file's augmentations apply.
+    global_member_fn: ?*const fn (
+        ctx: *anyopaque,
+        from_path: []const u8,
+        interface_name: []const u8,
+        member_name: []const u8,
+        index: u32,
+        local_store: *TypeStore,
+        gpa: std.mem.Allocator,
+    ) ?GlobalMember = null,
 
     pub fn resolveExportedType(
         self: ModuleResolver,
@@ -1373,6 +1398,14 @@ pub const Checker = struct {
     /// which runs for EVERY declaration-site identifier, not just once per
     /// symbol via `sym_types`.
     circular_init_cache: std.StringHashMapUnmanaged(bool) = .empty,
+    /// `interface\x00member` → what global augmentations declare, null for
+    /// nothing.  Keys are owned.
+    global_member_cache: std.StringHashMapUnmanaged(?GlobalMember) = .empty,
+    /// The `type_params` slices handed out in `GlobalMember`s.
+    global_param_names: std.ArrayListUnmanaged([]const []const u8) = .empty,
+    has_module_syntax: ?bool = null,
+    /// Generic members built by another file's checker.
+    foreign_generic_fns: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     /// Guard: while a require-alias is being displayed as `typeof X`, member
     /// lookups through it must NOT resolve into the target module (see
     /// `memberOnApparentType`).
@@ -1680,6 +1713,14 @@ pub const Checker = struct {
         self.evolving_in_progress.deinit(self.gpa);
         if (self.call_arg_syms) |*set| set.deinit(self.gpa);
         self.typeof_building.deinit(self.gpa);
+        {
+            var it = self.global_member_cache.keyIterator();
+            while (it.next()) |k| self.gpa.free(k.*);
+            self.global_member_cache.deinit(self.gpa);
+            for (self.global_param_names.items) |names| self.gpa.free(names);
+            self.global_param_names.deinit(self.gpa);
+            self.foreign_generic_fns.deinit(self.gpa);
+        }
         if (self.node_seg.len > 0) self.gpa.free(self.node_seg);
         self.seg_reach_set.deinit(self.gpa);
         self.seg_worklist.deinit(self.gpa);
@@ -23087,6 +23128,9 @@ pub const Checker = struct {
         // function declaration in this file, infer its type parameters
         // from the argument types and substitute them into the
         // return.
+        if (self.foreign_generic_fns.count() > 0 and self.store.get(result).kind != .function_t and
+            self.foreign_generic_fns.contains(self.typeOf(callee)) and self.typeMentionsTypeParam(result))
+            return tymod.ID_ANY;
         if (self.inferGenericReturn(callee, node, result)) |substituted| {
             result = substituted;
         }
@@ -24375,19 +24419,37 @@ pub const Checker = struct {
     /// inference can bind the method's own type parameters.  Only generic
     /// methods are returned; a non-generic one has nothing to infer.
     fn findCalleeMethodSig(self: *Checker, callee: NodeIndex) ?NodeIndex {
-        if (self.ast_ref.nodeTag(callee) != .member_expr) return null;
+        const tag = self.ast_ref.nodeTag(callee);
+        if (tag != .member_expr and tag != .computed_member_expr) return null;
         const md = self.ast_ref.nodeData(callee);
         if (md.lhs == .none or md.rhs == .none) return null;
-        const prop = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs));
+        // `o["m"](…)` names the method as `o.m(…)` does.
+        const prop = if (tag == .member_expr)
+            self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs))
+        else if (self.ast_ref.nodeTag(md.rhs) == .string_literal)
+            self.staticPropertyKey(md.rhs) orelse return null
+        else
+            return null;
         if (prop.len == 0) return null;
         const recv = self.store.get(self.typeOf(md.lhs));
+        // A primitive or array has a method of its own only through a global
+        // augmentation of its interface.
+        var augmented = true;
         const tname: []const u8 = switch (recv.kind) {
-            .type_ref, .object_t => recv.name,
+            .type_ref, .object_t => blk: {
+                augmented = false;
+                break :blk recv.name;
+            },
+            .string, .string_literal => "String",
+            .number, .number_literal => "Number",
+            .boolean, .boolean_literal => "Boolean",
+            .array_t, .tuple_t => "Array",
             else => "",
         };
         if (tname.len == 0) return null;
         const decl = self.declAt(tname, callee) orelse return null;
         if (self.ast_ref.nodeTag(decl) != .ts_interface_decl) return null;
+        if (augmented and !self.isGlobalDecl(decl)) return null;
         const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         if (idata.body_end <= idata.body_start or idata.body_end > self.ast_ref.extra_data.len) return null;
         for (self.ast_ref.extra_data[idata.body_start..idata.body_end]) |raw| {
@@ -24410,7 +24472,8 @@ pub const Checker = struct {
             self.ast_ref.nodeTag(c) == .ts_instantiation_expr)
             c = self.ast_ref.nodeData(c).lhs;
         // `obj.method(…)` on an interface: infer the METHOD's own type params.
-        if (self.ast_ref.nodeTag(c) == .member_expr) return self.findCalleeMethodSig(c);
+        if (self.ast_ref.nodeTag(c) == .member_expr or
+            self.ast_ref.nodeTag(c) == .computed_member_expr) return self.findCalleeMethodSig(c);
         if (self.ast_ref.nodeTag(c) != .identifier) return null;
         const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(c));
         if (name.len == 0) return null;
@@ -27031,13 +27094,15 @@ pub const Checker = struct {
             else => return false,
         };
         // A user augmentation may declare what the lib type lacks.
-        if (self.decl_index.hasType(wrapper) or self.decl_index.hasType("Object")) return false;
+        const augmented = self.decl_index.hasType(wrapper) or self.decl_index.hasType("Object");
         return switch (lookup) {
-            .signature => true,
+            .signature => !augmented,
             // Not every lib member is modeled, and the receiver may be one that
             // flow narrowing changes, so no lib member name of any primitive
             // counts as absent.  Computed names (`[Symbol.iterator]`) neither.
-            .member => |name| !std.mem.startsWith(u8, name, "[") and !primitive_member_names.has(name),
+            .member => |name| !std.mem.startsWith(u8, name, "[") and !primitive_member_names.has(name) and
+                !self.augmentationExtends(wrapper) and !self.augmentationExtends("Object") and
+                self.augmentedMember(ty, name) == null,
         };
     }
 
@@ -29924,6 +29989,26 @@ pub const Checker = struct {
         return null;
     }
 
+    /// Whether a method returns a named type declared inside a `declare module`
+    /// scope.  tsc names it `import("X").Name`, which a bare name would get
+    /// wrong, so such a member stays a gap.
+    fn returnsModuleDeclaredType(self: *Checker, member_ty: TypeId, use_site: NodeIndex) bool {
+        const t = self.store.get(member_ty);
+        if (t.kind != .function_t) return false;
+        const sigs = self.store.signaturesOf(t.signatures);
+        if (sigs.len == 0) return false;
+        const ret = self.store.get(sigs[0].return_type);
+        if ((ret.kind != .object_t and ret.kind != .type_ref) or ret.name.len == 0) return false;
+        const decl = self.typeDeclAt(ret.name, use_site) orelse return false;
+        const parents = self.semantic.parent_indices;
+        const NONE: u32 = @backingInt(NodeIndex.none);
+        var p = if (decl.toInt() < parents.len) parents[decl.toInt()] else NONE;
+        while (p != NONE) : (p = if (p < parents.len) parents[p] else NONE) {
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(p))) == .ts_module_decl) return true;
+        }
+        return false;
+    }
+
     /// Member lookup on a user-augmented global `Array` / `ReadonlyArray`
     /// interface. Resolves the merged user interface, finds `prop_name`, and
     /// binds the interface's first type parameter (`T`) to the array element
@@ -29945,33 +30030,7 @@ pub const Checker = struct {
         // parameters), substituting the interface's T would incorrectly capture
         // the method-level T.  Return null so the caller falls back to gap.
         if (self.fn_type_params.contains(member_ty)) return null;
-        // Guard 2: if the member's return type is a named type whose primary
-        // declaration lives inside a `declare module "X"` scope, our printer
-        // would display the bare name but tsc qualifies it as `import("X").Name`.
-        // Walk the declaration's parent chain; bail out (return null → gap) when
-        // any ancestor is a ts_module_decl.
-        if (self.store.get(member_ty).kind == .function_t) {
-            const sigs = self.store.signaturesOf(self.store.get(member_ty).signatures);
-            if (sigs.len > 0) {
-                const ret_ty = self.store.get(sigs[0].return_type);
-                const ret_name: []const u8 = switch (ret_ty.kind) {
-                    .object_t => ret_ty.name,
-                    .type_ref => ret_ty.name,
-                    else => "",
-                };
-                if (ret_name.len > 0) {
-                    if (self.typeDeclAt(ret_name, use_site)) |ret_decl| {
-                        const parents = self.semantic.parent_indices;
-                        const NONE: u32 = @backingInt(NodeIndex.none);
-                        var p = if (ret_decl.toInt() < parents.len) parents[ret_decl.toInt()] else NONE;
-                        while (p != NONE) : (p = if (p < parents.len) parents[p] else NONE) {
-                            const p_node: NodeIndex = @fromBackingInt(@intCast(p));
-                            if (self.ast_ref.nodeTag(p_node) == .ts_module_decl) return null;
-                        }
-                    }
-                }
-            }
-        }
+        if (self.returnsModuleDeclaredType(member_ty, use_site)) return null;
         // Guard 3: standard Array methods that aren't modeled in our builtin but
         // exist in lib.d.ts — tsc merges the user's declaration with the lib
         // overloads.  We can't produce the merged type, so fall back to gap.
@@ -29999,7 +30058,297 @@ pub const Checker = struct {
         return member_ty;
     }
 
+    /// The type of `prop_name` on `obj_ty`: what the type itself has, else what
+    /// a global augmentation adds to an interface it is an instance of.  Every
+    /// member lookup comes through here, so no receiver shape can miss the
+    /// augmentations.
     fn memberOnApparentType(self: *Checker, obj_ty: TypeId, prop_name: []const u8, obj_node: NodeIndex) TypeId {
+        const own = self.ownMemberOnApparentType(obj_ty, prop_name, obj_node);
+        // `any` and `unknown` are also the two "not found" answers.
+        if (!own.eq(tymod.ID_UNKNOWN) and !tymod.isAny(&self.store, own)) return own;
+        return self.augmentedMember(obj_ty, prop_name) orelse own;
+    }
+
+    /// The member global augmentations add to the interfaces behind `obj_ty`.
+    fn augmentedMember(self: *Checker, obj_ty: TypeId, prop_name: []const u8) ?TypeId {
+        const t = self.store.get(obj_ty);
+        var args_buf: [8]TypeId = undefined;
+        var args_n: usize = 0;
+        // Set when the receiver names its interface, so a local declaration of
+        // that name would be the one meant.
+        var by_name = false;
+        // A private name is only ever the class's own.
+        if (std.mem.startsWith(u8, prop_name, "#")) return null;
+        const iface: []const u8 = switch (t.kind) {
+            .string, .string_literal => "String",
+            .number, .number_literal => "Number",
+            .boolean, .boolean_literal => "Boolean",
+            .bigint, .bigint_literal => "BigInt",
+            .symbol => "Symbol",
+            .array_t, .tuple_t, .readonly_array_t => blk: {
+                const readonly = t.kind == .readonly_array_t;
+                if (self.arrayMethodElementTypeOf(obj_ty)) |elem| {
+                    args_buf[0] = elem;
+                    args_n = 1;
+                }
+                break :blk if (readonly) "ReadonlyArray" else "Array";
+            },
+            .function_t => "Function",
+            .type_ref, .object_t => blk: {
+                by_name = true;
+                const name = t.name;
+                if (t.kind == .type_ref) {
+                    if (std.mem.startsWith(u8, name, "typeof ")) {
+                        // A class's static side is a function.
+                        const decl = self.decl_index.primaryDecl(name["typeof ".len..]) orelse return null;
+                        if (self.ast_ref.nodeTag(decl) != .class_decl) return null;
+                        by_name = false;
+                        break :blk "Function";
+                    }
+                    const src = self.store.idsOf(t.list_data);
+                    args_n = @min(src.len, args_buf.len);
+                    @memcpy(args_buf[0..args_n], src[0..args_n]);
+                } else for (self.store.propsOf(t.object_props)) |p| {
+                    if (std.mem.eql(u8, p.name, prop_name)) return null;
+                }
+                // An import that didn't resolve: nothing is known of it, not
+                // even that it lacks the member.
+                if (t.kind == .type_ref and self.import_map.get(name) != null) return null;
+                // The lookup by name never sees this spelling.
+                const window = " & typeof globalThis";
+                if (!std.mem.endsWith(u8, name, window)) break :blk name;
+                by_name = false;
+                break :blk name[0 .. name.len - window.len];
+            },
+            else => return null,
+        };
+        if (iface.len > 0) {
+            if (self.globalInterfaceMember(iface, prop_name, args_buf[0..args_n], by_name)) |found| return found;
+        }
+        return self.globalInterfaceMember("Object", prop_name, &.{}, false);
+    }
+
+    /// `prop_name` as the augmentations of global interface `iface` declare it,
+    /// in this file and the rest of the program, with `args` for the
+    /// interface's type parameters.
+    fn globalInterfaceMember(self: *Checker, iface: []const u8, prop_name: []const u8, args: []const TypeId, by_name: bool) ?TypeId {
+        if (by_name and (self.import_map.get(iface) != null or self.declaresOwnType(iface))) return null;
+        // The lib's own array methods can't be merged with an added overload.
+        if ((std.mem.eql(u8, iface, "Array") or std.mem.eql(u8, iface, "ReadonlyArray")) and
+            unmergeable_array_members.has(prop_name)) return null;
+        var kb: [256]u8 = undefined;
+        const key = std.fmt.bufPrint(&kb, "{s}\x00{s}", .{ iface, prop_name }) catch return null;
+        const found: ?GlobalMember = self.global_member_cache.get(key) orelse blk: {
+            const owned = self.gpa.dupe(u8, key) catch return null;
+            // Null while computing: a member that needs itself is not found.
+            self.global_member_cache.put(self.gpa, owned, null) catch {
+                self.gpa.free(owned);
+                return null;
+            };
+            const cuts_before = query_cuts +% calls_after_cut;
+            // By name, this file's declarations were already looked through.
+            const computed = self.collectGlobalMember(iface, prop_name, !by_name);
+            if (query_cuts +% calls_after_cut != cuts_before) {
+                if (self.global_member_cache.fetchRemove(key)) |kv| self.gpa.free(kv.key);
+            } else if (self.global_member_cache.getPtr(key)) |slot| slot.* = computed;
+            break :blk computed;
+        };
+        const m = found orelse return null;
+        const n = @min(args.len, m.type_params.len);
+        if (n == 0) return m.type_id;
+        // A method's own `T` would be captured by the interface's.
+        for (m.generics) |prefix| {
+            var names: [8][]const u8 = undefined;
+            for (names[0..extractTpNames(prefix, &names)]) |mn| {
+                for (m.type_params[0..n]) |tp| if (std.mem.eql(u8, mn, tp)) return null;
+            }
+        }
+        return self.substituteTypeId(m.type_id, m.type_params[0..n], args[0..n]);
+    }
+
+    /// How many augmenting files one member is merged from.
+    const max_augmenting_files = 16;
+
+    const unmergeable_array_members = std.StaticStringMap(void).initComptime(.{
+        .{"fill"}, .{"sort"},    .{"flat"}, .{"flatMap"}, .{"copyWithin"},
+        .{"entries"}, .{"keys"}, .{"values"},
+    });
+
+    fn collectGlobalMember(self: *Checker, iface: []const u8, prop_name: []const u8, with_own: bool) ?GlobalMember {
+        var found = if (with_own) self.ownGlobalMember(iface, prop_name) else null;
+        const resolver = self.module_resolver orelse return found;
+        const next = resolver.global_member_fn orelse return found;
+        var i: u32 = 0;
+        while (i < max_augmenting_files) : (i += 1) {
+            const m = next(resolver.ctx, self.file_path, iface, prop_name, i, &self.store, self.gpa) orelse break;
+            self.adoptForeignGenerics(m);
+            if (found) |*f| {
+                // Overloads merge; a property declared twice keeps the first.
+                if (self.store.get(f.type_id).kind == .function_t and
+                    self.store.get(m.type_id).kind == .function_t)
+                    f.type_id = self.mergeFunctionTypesD(f.type_id, m.type_id, true);
+            } else found = m;
+        }
+        return found;
+    }
+
+    /// Record the generic prefixes of a member built by another checker.  Its
+    /// declaration isn't here, so a call can't infer its type arguments.
+    fn adoptForeignGenerics(self: *Checker, m: GlobalMember) void {
+        const t = self.store.get(m.type_id);
+        if (t.kind != .function_t) return;
+        const sigs = t.signatures;
+        var generic = false;
+        for (m.generics, 0..) |prefix, i| {
+            if (prefix.len == 0 or i >= sigs.len()) continue;
+            generic = true;
+            const slot = sigs.start + @as(u32, @intCast(i));
+            if (!self.sig_type_params.contains(slot)) {
+                const dup = self.gpa.dupe(u8, prefix) catch return;
+                self.sig_type_params.put(self.gpa, slot, dup) catch self.gpa.free(dup);
+            }
+            if (m.generics.len == 1 and !self.fn_type_params.contains(m.type_id)) {
+                const dup = self.gpa.dupe(u8, prefix) catch return;
+                self.fn_type_params.put(self.gpa, m.type_id, dup) catch self.gpa.free(dup);
+            }
+        }
+        if (generic) self.foreign_generic_fns.put(self.gpa, m.type_id, {}) catch {};
+    }
+
+    /// The member this file's global declarations of interface `iface` give it.
+    /// For a `ModuleResolver.global_member_fn` implementation: the type is in
+    /// this checker's `store`.
+    pub fn globalMemberOf(self: *Checker, iface: []const u8, prop_name: []const u8) ?GlobalMember {
+        const outermost = self.beginQuery(@frameAddress(), .{ .name = iface });
+        defer if (outermost) self.endQuery();
+        return self.ownGlobalMember(iface, prop_name);
+    }
+
+    fn ownGlobalMember(self: *Checker, iface: []const u8, prop_name: []const u8) ?GlobalMember {
+        const list = self.decl_index.allTypeDecls(iface) orelse return null;
+        var first: ?NodeIndex = null;
+        for (list.items) |d| {
+            if (self.ast_ref.nodeTag(d) != .ts_interface_decl) continue;
+            if (!self.isGlobalDecl(d)) return null;
+            if (first == null) first = d;
+        }
+        const decl = first orelse return null;
+        const built = self.resolveDeclaredType(iface) orelse return null;
+        const bt = self.store.get(built);
+        if (bt.kind != .object_t) return null;
+        const prop = for (self.store.propsOf(bt.object_props)) |p| {
+            if (std.mem.eql(u8, p.name, prop_name)) break p;
+        } else return null;
+        var type_id = prop.type_id;
+        if (self.returnsModuleDeclaredType(type_id, .none)) return null;
+        if (prop.optional and !self.checker_opts.strict_null_checks_explicit_off and
+            !self.typeContainsUndefined(type_id))
+            type_id = self.store.unionOf(&.{ type_id, tymod.ID_UNDEFINED }) catch type_id;
+
+        const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
+        var params: []const []const u8 = &.{};
+        if (idata.type_params_end > idata.type_params) {
+            const nodes = self.ast_ref.extra_data[idata.type_params..idata.type_params_end];
+            var buf: [8][]const u8 = undefined;
+            const n = @min(nodes.len, buf.len);
+            for (nodes[0..n], 0..) |raw, i| buf[i] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(@fromBackingInt(@intCast(raw))));
+            params = self.poolNames(buf[0..n]) orelse &.{};
+        }
+        var generics: []const []const u8 = &.{};
+        const ft = self.store.get(type_id);
+        if (ft.kind == .function_t) {
+            const sigs = ft.signatures;
+            var buf: [16][]const u8 = undefined;
+            const n = @min(sigs.len(), buf.len);
+            for (0..n) |i| buf[i] = self.sig_type_params.get(sigs.start + @as(u32, @intCast(i))) orelse "";
+            if (n == 1) buf[0] = self.fn_type_params.get(type_id) orelse buf[0];
+            generics = self.poolNames(buf[0..n]) orelse &.{};
+        }
+        return .{ .type_id = type_id, .type_params = params, .generics = generics };
+    }
+
+    /// A copy of `names` that lives as long as the checker.
+    fn poolNames(self: *Checker, names: []const []const u8) ?[]const []const u8 {
+        const owned = self.gpa.dupe([]const u8, names) catch return null;
+        self.global_param_names.append(self.gpa, owned) catch {
+            self.gpa.free(owned);
+            return null;
+        };
+        return owned;
+    }
+
+    /// Whether `name` has a type declaration here that is not a global one, so
+    /// that it shadows the global of that name.
+    fn declaresOwnType(self: *Checker, name: []const u8) bool {
+        const list = self.decl_index.allTypeDecls(name) orelse return false;
+        for (list.items) |d| switch (self.ast_ref.nodeTag(d)) {
+            .ts_namespace_decl, .ts_module_decl => {},
+            else => if (!self.isGlobalDecl(d)) return true,
+        };
+        return false;
+    }
+
+    /// Inside `declare global`, or at the top level of a script.
+    fn isGlobalDecl(self: *Checker, decl: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        const NONE: u32 = @backingInt(NodeIndex.none);
+        var i: u32 = decl.toInt();
+        var top_level = true;
+        while (i < parents.len) {
+            const p = parents[i];
+            if (p == NONE or p == 0 or p >= self.ast_ref.nodes.len) break;
+            const pn: NodeIndex = @fromBackingInt(@intCast(p));
+            switch (self.ast_ref.nodeTag(pn)) {
+                // The parser gives the body of `declare global` as a block
+                // with no module declaration around it.
+                .block_stmt => {
+                    const brace = self.ast_ref.nodeMainToken(pn);
+                    if (brace > 0 and std.mem.eql(u8, self.ast_ref.tokenText(brace - 1), "global")) return true;
+                    top_level = false;
+                },
+                .export_named => {},
+                else => top_level = false,
+            }
+            i = p;
+        }
+        return top_level and !self.hasModuleSyntax();
+    }
+
+    fn hasModuleSyntax(self: *Checker) bool {
+        if (self.has_module_syntax) |known| return known;
+        const parents = self.semantic.parent_indices;
+        var found = false;
+        var i: u32 = 1;
+        while (i < self.ast_ref.nodes.len and !found) : (i += 1) {
+            if (i >= parents.len or parents[i] != 0) continue;
+            const ni: NodeIndex = @fromBackingInt(@intCast(i));
+            found = switch (self.ast_ref.nodeTag(ni)) {
+                // `import A = B.C` alone leaves a file a script.
+                .import_decl => blk: {
+                    const d = self.ast_ref.nodeData(ni);
+                    break :blk d.lhs != .none or (d.rhs != .none and self.ast_ref.nodeTag(d.rhs) == .call_expr);
+                },
+                else => |tag| std.mem.startsWith(u8, @tagName(tag), "export") or
+                    std.mem.startsWith(u8, @tagName(tag), "ts_export"),
+            };
+        }
+        self.has_module_syntax = found;
+        return found;
+    }
+
+    /// Whether an augmentation of `iface` could give it `prop_name` although
+    /// none was found: a global declaration here extends another type.
+    fn augmentationExtends(self: *Checker, iface: []const u8) bool {
+        const list = self.decl_index.allTypeDecls(iface) orelse return false;
+        for (list.items) |d| {
+            if (self.ast_ref.nodeTag(d) != .ts_interface_decl) continue;
+            const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(d).lhs));
+            if (idata.extends_end > idata.extends_start) return true;
+        }
+        return false;
+    }
+
+    fn ownMemberOnApparentType(self: *Checker, obj_ty: TypeId, prop_name: []const u8, obj_node: NodeIndex) TypeId {
         // Cross-file enum member access (`SymbolFlags.Type` where SymbolFlags is
         // an imported enum): tsc displays the qualified member name regardless of
         // the underlying value, so this is purely syntactic — emit the opaque
@@ -36923,4 +37272,49 @@ test "implicit any: a written primitive still lacks the member" {
     try expectNodeDisplay("'a'.zz;", .member_expr, 0, "any");
     // A callback's parameter is typed from the call, which is not written there.
     try expectNodeDisplay("declare function f(o: { g: (s: string) => void }): void; f({ g: s => s.zz });", .member_expr, 0, "unknown");
+}
+
+test "global augmentation: members reach every receiver backed by the interface" {
+    const decls = "export {};\ndeclare global {\n" ++
+        "interface Number { zz: 1 }\ninterface String { zz: 2 }\ninterface Boolean { zz: 3 }\n" ++
+        "interface BigInt { zz: 4 }\ninterface Symbol { zz: 5 }\ninterface Function { fz: 6 }\n" ++
+        "interface Object { oo: 7 }\ninterface Window { wz: 8 }\n}\n" ++
+        "declare const n: number, s: string, b: boolean, bi: bigint, sy: symbol, f: () => void, o: { a: 1 };\n" ++
+        "class K { k = 1 }\n";
+    const cases = [_]struct { src: []const u8, expected: []const u8 }{
+        .{ .src = "n.zz;", .expected = "1" },
+        .{ .src = "s.zz;", .expected = "2" },
+        .{ .src = "b.zz;", .expected = "3" },
+        .{ .src = "bi.zz;", .expected = "4" },
+        .{ .src = "sy.zz;", .expected = "5" },
+        .{ .src = "f.fz;", .expected = "6" },
+        .{ .src = "K.fz;", .expected = "6" },
+        .{ .src = "o.oo;", .expected = "7" },
+        .{ .src = "n.oo;", .expected = "7" },
+        .{ .src = "window.wz;", .expected = "8" },
+        // Missing all the same.
+        .{ .src = "n.nope;", .expected = "any" },
+        .{ .src = "s.fz;", .expected = "any" },
+        .{ .src = "o.nope;", .expected = "any" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const src = try std.mem.concat(arena.allocator(), u8, &.{ decls, case.src });
+        try expectNodeDisplay(src, .member_expr, 0, case.expected);
+    }
+}
+
+test "global augmentation: a module's own interface is not one" {
+    try expectNodeDisplay("export {}; interface Number { zz: 1 } declare const n: number; n.zz;", .member_expr, 0, "any");
+    // With no import or export the file is a script, whose interfaces are global.
+    try expectNodeDisplay("interface Number { zz: 1 } declare const n: number; n.zz;", .member_expr, 0, "1");
+}
+
+test "global augmentation: a generic method on a primitive or array infers from the call" {
+    const decls = "interface String { g<T>(x: T): T }\ninterface Array<T> { h<U>(x: U): U }\n" ++
+        "declare const s: string, a: number[];\n";
+    try expectNodeDisplay(decls ++ "s.g(\"hm\");", .call_expr, 0, "\"hm\"");
+    try expectNodeDisplay(decls ++ "s[\"g\"](\"hm\");", .call_expr, 0, "\"hm\"");
+    try expectNodeDisplay(decls ++ "a.h(\"hm\");", .call_expr, 0, "\"hm\"");
 }
