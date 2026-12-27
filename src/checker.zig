@@ -976,8 +976,34 @@ const DeclIndex = struct {
 
 pub const Checker = struct {
     const NarrowSpineKey = struct { node: u32, sym: u32, ty: u32 };
-    const MemberSpineKey = struct { node: u32, ty: u32, path: u64 };
-    const MemberSpineEntry = struct { target: NodeIndex, pair: [2]TypeId };
+    const MemberSpineKey = struct { node: u32, ty: u32, path: u32 };
+
+    /// An access path (`o.a?.b`) as two interned ids, so that paths compare in
+    /// O(1) however long they are.  Ids are 1-based; 0 means the node is not
+    /// a path (`f().a`).
+    const AccessPath = struct {
+        /// Same id ⇔ same root symbol (or `this`) and property names.
+        eq: u32 = 0,
+        /// Like `eq`, but `.` and `?.` links differ too.
+        exact: u32 = 0,
+    };
+    /// One link of an interned path: `parent.name`, or a root (`parent == 0`).
+    const PathLink = struct { parent: u32, tag: u32, name: u32 };
+    /// The trie behind `AccessPath.eq`.  `jump` is a skip pointer, making
+    /// `pathAncestor` logarithmic.
+    const PathNode = struct { parent: u32, jump: u32, depth: u32 };
+    /// The bases of the optional chain ending at a node: the objects a truthy
+    /// result proves non-nullish.
+    const ChainBases = struct {
+        /// Whether this link or one below it is `?.`.
+        optional: bool = false,
+        /// `eq` of the longest base that is a path, 0 if none is.
+        top: u32 = 0,
+        /// Depth of the shortest base.
+        min_depth: u32 = 0,
+        /// The node the chain's spine ends at: `a` in `a?.b().c`.
+        root: NodeIndex = .none,
+    };
     gpa: std.mem.Allocator,
     ast_ref: *const Ast,
     semantic: *const SemanticResult,
@@ -1049,10 +1075,20 @@ pub const Checker = struct {
     narrow_spine_memo: std.AutoHashMapUnmanaged(NarrowSpineKey, [2]TypeId) = .empty,
     /// `memberLogicalSpine` results: the (truthy, falsy) narrowing of an
     /// access path from type `ty` by a link of a long `&&`/`||` guard.  The
-    /// path is kept as a representative node and matched structurally
-    /// (`accessPathsEqual`) on lookup.  Same O(n²) → O(n) role as
+    /// path is keyed by its `AccessPath.exact` id.  Same O(n²) → O(n) role as
     /// `narrow_spine_memo`, for `o.a && o.a && …` (#53).
-    member_spine_memo: std.AutoHashMapUnmanaged(MemberSpineKey, MemberSpineEntry) = .empty,
+    member_spine_memo: std.AutoHashMapUnmanaged(MemberSpineKey, [2]TypeId) = .empty,
+    /// `accessPath` results by node, and the tables that intern them.
+    access_paths: std.AutoHashMapUnmanaged(u32, AccessPath) = .empty,
+    path_names: std.StringHashMapUnmanaged(u32) = .empty,
+    path_eq_ids: std.AutoHashMapUnmanaged(PathLink, u32) = .empty,
+    path_exact_ids: std.AutoHashMapUnmanaged(PathLink, u32) = .empty,
+    path_nodes: std.ArrayListUnmanaged(PathNode) = .empty,
+    /// `chainBases` results by node.
+    chain_bases: std.AutoHashMapUnmanaged(u32, ChainBases) = .empty,
+    /// Links visited to compare access paths and optional chains; tests
+    /// bound it.
+    path_steps: u64 = 0,
     /// `calleeIsInOptionalChain` answers for the links of long chains.
     optional_chain_memo: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// sym → declared TypeId (lazy).
@@ -1591,6 +1627,12 @@ pub const Checker = struct {
         self.chain_run_top.deinit(self.gpa);
         self.narrow_spine_memo.deinit(self.gpa);
         self.member_spine_memo.deinit(self.gpa);
+        self.access_paths.deinit(self.gpa);
+        self.path_names.deinit(self.gpa);
+        self.path_eq_ids.deinit(self.gpa);
+        self.path_exact_ids.deinit(self.gpa);
+        self.path_nodes.deinit(self.gpa);
+        self.chain_bases.deinit(self.gpa);
         self.optional_chain_memo.deinit(self.gpa);
         self.gpa.free(self.node_types);
         self.gpa.free(self.sym_types);
@@ -7008,80 +7050,91 @@ pub const Checker = struct {
         return self.store.unionOf(buf[0..n]) catch ty;
     }
 
-    /// Structural equality of two access paths (`foo.a.b` ≡ `foo.a.b`).
+    /// The interned path of `node`.  Each node is visited once: a path can be
+    /// an arbitrarily long `a.b.c…` chain, and every link of it is compared.
+    fn accessPath(self: *Checker, node: NodeIndex) AccessPath {
+        var pending: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer pending.deinit(self.gpa);
+        var n = node;
+        var path: AccessPath = while (true) {
+            while (self.ast_ref.nodeTag(n) == .grouping_expr) n = self.ast_ref.nodeData(n).lhs;
+            if (self.access_paths.get(n.toInt())) |known| break known;
+            self.path_steps += 1;
+            const tag = self.ast_ref.nodeTag(n);
+            if (tag == .identifier) {
+                const sym = self.symbolForIdentRef(n) orelse break .{};
+                break self.internPath(.{}, tag, sym.toInt()) catch return .{};
+            }
+            if (tag == .this_expr) break self.internPath(.{}, tag, 0) catch return .{};
+            if (tag != .member_expr and tag != .optional_member_expr) break .{};
+            const d = self.ast_ref.nodeData(n);
+            if (d.rhs == .none) break .{};
+            pending.append(self.gpa, n) catch return .{};
+            n = d.lhs;
+        };
+        var i = pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            const link = pending.items[i];
+            if (path.eq != 0) path = self.extendPath(path, link) catch return .{};
+            self.access_paths.put(self.gpa, link.toInt(), path) catch {};
+        }
+        return path;
+    }
+
+    fn extendPath(self: *Checker, object: AccessPath, link: NodeIndex) !AccessPath {
+        const d = self.ast_ref.nodeData(link);
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.rhs));
+        if (name.len == 0) return .{};
+        const gop = try self.path_names.getOrPut(self.gpa, name);
+        if (!gop.found_existing) gop.value_ptr.* = self.path_names.count() - 1;
+        return self.internPath(object, self.ast_ref.nodeTag(link), gop.value_ptr.*);
+    }
+
+    fn internPath(self: *Checker, object: AccessPath, tag: ast.Node.Tag, name: u32) !AccessPath {
+        // `.` and `?.` links share an `eq` id; the two kinds of root don't.
+        const eq_tag: ast.Node.Tag = if (tag == .optional_member_expr) .member_expr else tag;
+        try self.path_nodes.ensureUnusedCapacity(self.gpa, 1);
+        const eq = try self.path_eq_ids.getOrPut(self.gpa, .{ .parent = object.eq, .tag = @backingInt(eq_tag), .name = name });
+        if (!eq.found_existing) {
+            var added: PathNode = .{ .parent = object.eq, .jump = 0, .depth = 0 };
+            const id: u32 = @intCast(self.path_nodes.items.len + 1);
+            if (object.eq != 0) {
+                const up = self.path_nodes.items[object.eq - 1];
+                added.depth = up.depth + 1;
+                const jump = self.path_nodes.items[up.jump - 1];
+                added.jump = if (up.depth - jump.depth == jump.depth - self.path_nodes.items[jump.jump - 1].depth)
+                    jump.jump
+                else
+                    object.eq;
+            } else {
+                added.jump = id;
+            }
+            self.path_nodes.appendAssumeCapacity(added);
+            eq.value_ptr.* = id;
+        }
+        const exact = try self.path_exact_ids.getOrPut(self.gpa, .{ .parent = object.exact, .tag = @backingInt(tag), .name = name });
+        if (!exact.found_existing) exact.value_ptr.* = self.path_exact_ids.count();
+        return .{ .eq = eq.value_ptr.*, .exact = exact.value_ptr.* };
+    }
+
+    /// The prefix of path `id` that is `depth` links long.
+    fn pathAncestor(self: *Checker, id: u32, depth: u32) u32 {
+        var cur = id;
+        while (self.path_nodes.items[cur - 1].depth > depth) {
+            self.path_steps += 1;
+            const n = self.path_nodes.items[cur - 1];
+            cur = if (self.path_nodes.items[n.jump - 1].depth >= depth) n.jump else n.parent;
+        }
+        return cur;
+    }
+
+    /// Structural equality of two access paths (`foo.a.b` ≡ `foo.a?.b`).
     /// Leaf identifiers compare by resolved symbol; intermediate property
     /// names compare by string.  Used for member-access flow narrowing.
     fn accessPathsEqual(self: *Checker, a: NodeIndex, b: NodeIndex) bool {
-        var na = a;
-        var nb = b;
-        // Walk both paths link by link (a loop, not recursion: a path can be
-        // an arbitrarily long `a.b.c…` chain).
-        while (true) {
-            while (self.ast_ref.nodeTag(na) == .grouping_expr) na = self.ast_ref.nodeData(na).lhs;
-            while (self.ast_ref.nodeTag(nb) == .grouping_expr) nb = self.ast_ref.nodeData(nb).lhs;
-            const ta = self.ast_ref.nodeTag(na);
-            const tb = self.ast_ref.nodeTag(nb);
-            if (ta == .identifier and tb == .identifier) {
-                const sa = self.symbolForIdentRef(na) orelse return false;
-                const sb = self.symbolForIdentRef(nb) orelse return false;
-                return sa.toInt() == sb.toInt();
-            }
-            if (ta == .this_expr and tb == .this_expr) return true;
-            const a_mem = ta == .member_expr or ta == .optional_member_expr;
-            const b_mem = tb == .member_expr or tb == .optional_member_expr;
-            if (!a_mem or !b_mem) return false;
-            const da = self.ast_ref.nodeData(na);
-            const db = self.ast_ref.nodeData(nb);
-            if (da.rhs == .none or db.rhs == .none) return false;
-            const pa = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(da.rhs));
-            const pb = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(db.rhs));
-            if (pa.len == 0 or !std.mem.eql(u8, pa, pb)) return false;
-            na = da.lhs;
-            nb = db.lhs;
-        }
-    }
-
-    /// Like `accessPathsEqual`, but also requires every link to have the same
-    /// node tag (`o.x?.y` ≢ `o.x.y`).  applyMemberNarrowing branches on the
-    /// target's tag, so memoized results are only reusable for an exact match.
-    fn accessPathsIdentical(self: *Checker, a: NodeIndex, b: NodeIndex) bool {
-        if (!self.accessPathsEqual(a, b)) return false;
-        var na = a;
-        var nb = b;
-        while (true) {
-            while (self.ast_ref.nodeTag(na) == .grouping_expr) na = self.ast_ref.nodeData(na).lhs;
-            while (self.ast_ref.nodeTag(nb) == .grouping_expr) nb = self.ast_ref.nodeData(nb).lhs;
-            const ta = self.ast_ref.nodeTag(na);
-            if (ta != self.ast_ref.nodeTag(nb)) return false;
-            if (ta != .member_expr and ta != .optional_member_expr) return true;
-            na = self.ast_ref.nodeData(na).lhs;
-            nb = self.ast_ref.nodeData(nb).lhs;
-        }
-    }
-
-    /// Hash of an access path consistent with `accessPathsIdentical`: link
-    /// tags, property names and the root symbol.  Keys `member_spine_memo`
-    /// so different paths at the same guard node get separate slots.
-    fn accessPathHash(self: *Checker, path: NodeIndex) u64 {
-        var h = std.hash.Wyhash.init(0);
-        var n = path;
-        while (true) {
-            while (self.ast_ref.nodeTag(n) == .grouping_expr) n = self.ast_ref.nodeData(n).lhs;
-            const t = self.ast_ref.nodeTag(n);
-            h.update(std.mem.asBytes(&@backingInt(t)));
-            if (t == .identifier) {
-                if (self.symbolForIdentRef(n)) |sym| h.update(std.mem.asBytes(&sym.toInt()));
-                break;
-            }
-            if (t != .member_expr and t != .optional_member_expr) break;
-            const d = self.ast_ref.nodeData(n);
-            if (d.rhs == .none) break;
-            const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.rhs));
-            h.update(name);
-            h.update(".");
-            n = d.lhs;
-        }
-        return h.final();
+        const pa = self.accessPath(a).eq;
+        return pa != 0 and pa == self.accessPath(b).eq;
     }
 
     /// Flow-narrow a member-access use (`foo.a`) by walking enclosing
@@ -7099,6 +7152,8 @@ pub const Checker = struct {
         const NONE: u32 = @backingInt(NodeIndex.none);
         var prev = node.toInt();
         if (prev >= self.semantic.parent_indices.len) return base;
+        // No guard can match what is not a path.
+        if (self.accessPath(node).eq == 0) return base;
         // A plain-`=` write target (`this.x = true` inside `if (this.x)`)
         // reports the declared type, not the guard-narrowed one. Compound
         // targets (`this.z += dz`) READ first and do narrow, so only `=`.
@@ -7277,15 +7332,13 @@ pub const Checker = struct {
         defer spine.deinit(self.gpa);
         var cur = top;
         var below: ?[2]TypeId = null;
-        const path_hash = self.accessPathHash(target);
+        const path = self.accessPath(target).exact;
         while (true) {
             const tag = self.ast_ref.nodeTag(cur);
             if (tag != .logical_and and tag != .logical_or) break;
-            if (self.member_spine_memo.get(.{ .node = cur.toInt(), .ty = ty.toInt(), .path = path_hash })) |e| {
-                if (self.accessPathsIdentical(e.target, target)) {
-                    below = e.pair;
-                    break;
-                }
+            if (self.member_spine_memo.get(.{ .node = cur.toInt(), .ty = ty.toInt(), .path = path })) |pair| {
+                below = pair;
+                break;
             }
             spine.append(self.gpa, cur) catch return ty;
             cur = self.ast_ref.nodeData(cur).lhs;
@@ -7311,7 +7364,7 @@ pub const Checker = struct {
                 pair[1] = self.applyMemberNarrowing(rhs, target, pair[1], true);
             }
             if (memoizable and !self.queryTripped()) {
-                self.member_spine_memo.put(self.gpa, .{ .node = link.toInt(), .ty = ty.toInt(), .path = path_hash }, .{ .target = target, .pair = pair }) catch {};
+                self.member_spine_memo.put(self.gpa, .{ .node = link.toInt(), .ty = ty.toInt(), .path = path }, pair) catch {};
             }
         }
         return if (neg) pair[1] else pair[0];
@@ -8163,21 +8216,12 @@ pub const Checker = struct {
     /// mix, at least one of them optional) whose ultimate base is `sym`. Mirrors
     /// `directChildInOptionalChain`'s walk but also checks chain identity.
     fn isOptionalChainOnSym(self: *Checker, node: NodeIndex, sym: symbol_mod.SymbolId) bool {
-        var cur = node;
-        var saw_optional = false;
-        while (true) {
-            switch (self.ast_ref.nodeTag(cur)) {
-                .optional_member_expr, .optional_computed_member_expr, .optional_call_expr => {
-                    saw_optional = true;
-                    cur = self.ast_ref.nodeData(cur).lhs;
-                },
-                .member_expr, .computed_member_expr, .call_expr, .grouping_expr => {
-                    cur = self.ast_ref.nodeData(cur).lhs;
-                },
-                .identifier => return saw_optional and self.identifierBindsToSym(cur, sym),
-                else => return false,
-            }
-        }
+        // Asked by every use of `sym` under the guard: `chainBases` walks
+        // the chain only once.
+        const chain = self.chainBases(node);
+        return chain.optional and chain.root != .none and
+            self.ast_ref.nodeTag(chain.root) == .identifier and
+            self.identifierBindsToSym(chain.root, sym);
     }
 
     /// `sym?.<chain> <op> other_side`: does the taken branch imply `sym` itself
@@ -8202,18 +8246,65 @@ pub const Checker = struct {
 
     /// tsc's `optionalChainContainsReference`: truthiness (or a non-nullish
     /// comparison) of an optional chain `a?.b.c?.d` proves every link the
-    /// evaluation passed through — `a`, `a?.b.c` — is non-nullish. Walks the
-    /// chain's spine from the top: while the current node is still part of
-    /// the chain (an optional link, or a plain link with an optional link
-    /// somewhere below it), step to its object and compare against `target`.
+    /// evaluation passed through — `a`, `a?.b.c` — is non-nullish.  A path
+    /// matches a base when it is a prefix of the longest one and no shorter
+    /// than the shortest.
     fn optionalChainBaseMatches(self: *Checker, chain: NodeIndex, target: NodeIndex) bool {
+        const bases = self.chainBases(chain);
+        if (bases.top == 0) return false;
+        const t = self.accessPath(target).eq;
+        if (t == 0) return false;
+        const depth = self.path_nodes.items[t - 1].depth;
+        if (depth < bases.min_depth or depth > self.path_nodes.items[bases.top - 1].depth) return false;
+        return self.pathAncestor(bases.top, depth) == t;
+    }
+
+    /// Walk a chain's spine down to its root once, then answer for every link
+    /// of it from the bottom up.  A link's bases are its object and that
+    /// object's bases, while the link is part of the chain (`?.` itself, or
+    /// above one).
+    fn chainBases(self: *Checker, chain: NodeIndex) ChainBases {
+        var pending: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer pending.deinit(self.gpa);
         var cur = chain;
-        while (self.directChildInOptionalChain(cur)) {
+        var below: ChainBases = while (cur != .none) {
+            if (self.chain_bases.get(cur.toInt())) |known| break known;
+            self.path_steps += 1;
+            switch (self.ast_ref.nodeTag(cur)) {
+                .optional_member_expr,
+                .optional_computed_member_expr,
+                .optional_call_expr,
+                .member_expr,
+                .computed_member_expr,
+                .call_expr,
+                .grouping_expr,
+                => {},
+                else => break .{ .root = cur },
+            }
+            pending.append(self.gpa, cur) catch return .{};
             cur = self.ast_ref.nodeData(cur).lhs;
-            if (cur == .none) return false;
-            if (self.accessPathsEqual(cur, target)) return true;
+        } else .{};
+        var i = pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            const link = pending.items[i];
+            const object = self.ast_ref.nodeData(link).lhs;
+            const optional = below.optional or switch (self.ast_ref.nodeTag(link)) {
+                .optional_member_expr, .optional_computed_member_expr, .optional_call_expr => true,
+                else => false,
+            };
+            var bases: ChainBases = .{ .optional = optional, .root = below.root };
+            if (optional and object != .none) {
+                const eq = self.accessPath(object).eq;
+                // Below a non-path nothing is shorter than the shortest path
+                // base: every object of a path is a path.
+                bases.top = if (eq != 0) eq else below.top;
+                bases.min_depth = if (below.optional) below.min_depth else if (eq != 0) self.path_nodes.items[eq - 1].depth else 0;
+            }
+            self.chain_bases.put(self.gpa, link.toInt(), bases) catch {};
+            below = bases;
         }
-        return false;
+        return below;
     }
 
     /// Loose-equality nullish narrowing: `== null` / `== undefined` treats null
@@ -22302,18 +22393,7 @@ pub const Checker = struct {
     /// Used by inferNonNull: a `!` inside the chain seals it, so the outer `!`
     /// should not see through it.
     fn directChildInOptionalChain(self: *Checker, node: NodeIndex) bool {
-        var cur = node;
-        while (cur != .none) {
-            const tag = self.ast_ref.nodeTag(cur);
-            switch (tag) {
-                .optional_member_expr, .optional_computed_member_expr, .optional_call_expr => return true,
-                .member_expr, .computed_member_expr, .call_expr, .grouping_expr => {
-                    cur = self.ast_ref.nodeData(cur).lhs;
-                },
-                else => return false,
-            }
-        }
-        return false;
+        return self.chainBases(node).optional;
     }
 
     fn inferSequence(self: *Checker, node: NodeIndex) TypeId {
@@ -34551,6 +34631,7 @@ test "Checker: composites differing only in a module object's display tag merge 
 const DeepCheck = struct {
     display: []u8,
     limit_hit: bool,
+    path_steps: u64,
 };
 
 /// `head ++ link × n ++ mid ++ closer × n ++ tail`.
@@ -34602,7 +34683,8 @@ fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !De
         i -= 1;
         _ = checker.typeOf(@fromBackingInt(@intCast(i)));
     }
-    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .limit_hit = checker.depth_limit_hit };
+    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps,
+        .limit_hit = checker.depth_limit_hit };
 }
 
 /// The chain `head (link × n) mid (closer × n) tail` types the same at
@@ -35107,6 +35189,59 @@ test "deep chains: an alternating member-path guard chain checks in linear time 
     try expectDeepChainTypesLikeShortN(10_000, "declare var o: { a?: string; b?: number }; if (o.a", " && o.b && o.a", ") { var r = o.a; var s = o.b; s; r; }", "", "");
     const elapsed = start.untilNow(io, .awake);
     if (@import("builtin").mode != .debug) try std.testing.expect(elapsed.nanoseconds < 30 * std.time.ns_per_s);
+}
+
+test "deep chains: narrowing an optional chain takes linear work (#107)" {
+    // Every link of a use is itself narrowed, against every base of the
+    // guard.  Comparing paths link by link costs O(n³) steps here.
+    const gpa = std.testing.allocator;
+    const head = "interface A { a?: A; b: A; m?(): A } declare var a: A; ";
+    const n = 300;
+    const Shape = struct { open: []const u8, link: []const u8, between: []const u8, use: ?[]const u8 = null, close: []const u8 };
+    const shapes = [_]Shape{
+        .{ .open = "if (a", .link = "?.a", .between = ") { var r = a", .close = "; r; }" },
+        .{ .open = "var x = a", .link = "?.a", .between = " && a", .close = "; x;" },
+        .{ .open = "if (!a", .link = "?.a", .between = ") {} else { var r = a", .close = "; r; }" },
+        .{ .open = "var x = !a", .link = "?.a", .between = " || a", .close = "; x;" },
+        .{ .open = "var x = a", .link = "?.a", .between = " ? a", .close = " : a; x;" },
+        .{ .open = "if (a", .link = ".b", .between = ") { var r = a", .close = "; r; }" },
+        .{ .open = "if (a", .link = "?.m?.()", .between = ") { var r = a", .close = "; r; }" },
+        // Many uses of the root under one long guard.
+        .{ .open = "if (a", .link = "?.a", .between = ") { ", .use = "a; ", .close = "}" },
+        .{ .open = "if (a", .link = "?.a", .between = " !== undefined) { ", .use = "a; ", .close = "}" },
+    };
+    for (shapes) |shape| {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, head);
+        try buf.appendSlice(gpa, shape.open);
+        for (0..n) |_| try buf.appendSlice(gpa, shape.link);
+        try buf.appendSlice(gpa, shape.between);
+        for (0..n) |_| try buf.appendSlice(gpa, shape.use orelse shape.link);
+        try buf.appendSlice(gpa, shape.close);
+        const deep = try deepCheck(gpa, buf.items, .{});
+        defer gpa.free(deep.display);
+        try std.testing.expect(!deep.limit_hit);
+        try std.testing.expect(deep.path_steps < 40 * n);
+    }
+}
+
+test "deep chains: a truthy optional chain narrows exactly its bases (#107)" {
+    const gpa = std.testing.allocator;
+    const head = "declare var o: { a?: { b: { c?: { d: string | undefined } | undefined } | undefined } | undefined }; ";
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "if (o.a?.b) { var r = o.a; r; }", .want = "{ b: { c?: { d: string | undefined; } | undefined; } | undefined; }" },
+        // A base in the middle of the chain, and one below its lowest `?.`.
+        .{ .src = "if (o.a?.b.c?.d) { var r = o.a.b.c; r; }", .want = "{ d: string | undefined; }" },
+        .{ .src = "if (o.a?.b.c?.d) { var r = o.a.b; r; }", .want = "{ c?: { d: string | undefined; } | undefined; }" },
+    };
+    for (cases) |case| {
+        const src = try std.mem.concat(gpa, u8, &.{ head, case.src });
+        defer gpa.free(src);
+        const got = try deepCheck(gpa, src, .{});
+        defer gpa.free(got.display);
+        try std.testing.expectEqualStrings(case.want, got.display);
+    }
 }
 
 test "class chain: a 40-class extends chain builds linear-size instance types (#56)" {
