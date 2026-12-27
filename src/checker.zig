@@ -1373,8 +1373,6 @@ pub const Checker = struct {
     /// which runs for EVERY declaration-site identifier, not just once per
     /// symbol via `sym_types`.
     circular_init_cache: std.StringHashMapUnmanaged(bool) = .empty,
-    /// Types of the generic methods primitives get from augmentations.
-    augmented_identity_fns: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     /// `isModuleFile`, once computed.
     is_module_file: ?bool = null,
     /// Guard: while a require-alias is being displayed as `typeof X`, member
@@ -1684,7 +1682,6 @@ pub const Checker = struct {
         self.evolving_in_progress.deinit(self.gpa);
         if (self.call_arg_syms) |*set| set.deinit(self.gpa);
         self.typeof_building.deinit(self.gpa);
-        self.augmented_identity_fns.deinit(self.gpa);
         if (self.node_seg.len > 0) self.gpa.free(self.node_seg);
         self.seg_reach_set.deinit(self.gpa);
         self.seg_worklist.deinit(self.gpa);
@@ -22934,18 +22931,6 @@ pub const Checker = struct {
     }
 
     fn inferCallReturn(self: *Checker, node: NodeIndex) TypeId {
-        const result = self.inferCallReturnUnchecked(node);
-        if (self.augmented_identity_fns.count() == 0 or !self.typeMentionsTypeParam(result)) return result;
-        const data = self.ast_ref.nodeData(node);
-        if (data.lhs == .none or !self.augmented_identity_fns.contains(self.stripNullishUnion(self.typeOf(data.lhs)))) return result;
-        // `s?.m(x)` and calls through a variable aren't inferred, which would
-        // leave the method's own type parameter.  An argument's is real.
-        const args = self.callArguments(node);
-        if (args.len == 1 and result.eq(self.typeOf(@fromBackingInt(@intCast(args[0]))))) return result;
-        return tymod.ID_ANY;
-    }
-
-    fn inferCallReturnUnchecked(self: *Checker, node: NodeIndex) TypeId {
         const data = self.ast_ref.nodeData(node);
         const callee = data.lhs;
         if (callee == .none) return tymod.ID_UNKNOWN;
@@ -24392,7 +24377,6 @@ pub const Checker = struct {
     /// inference can bind the method's own type parameters.  Only generic
     /// methods are returned; a non-generic one has nothing to infer.
     fn findCalleeMethodSig(self: *Checker, callee: NodeIndex) ?NodeIndex {
-        if (self.ast_ref.nodeTag(callee) == .computed_member_expr) return self.findAugmentedMethodSig(callee);
         if (self.ast_ref.nodeTag(callee) != .member_expr) return null;
         const md = self.ast_ref.nodeData(callee);
         if (md.lhs == .none or md.rhs == .none) return null;
@@ -24401,15 +24385,11 @@ pub const Checker = struct {
         const recv = self.store.get(self.typeOf(md.lhs));
         const tname: []const u8 = switch (recv.kind) {
             .type_ref, .object_t => recv.name,
-            else => return self.findAugmentedMethodSig(callee),
+            else => "",
         };
         if (tname.len == 0) return null;
         const decl = self.declAt(tname, callee) orelse return null;
         if (self.ast_ref.nodeTag(decl) != .ts_interface_decl) return null;
-        return self.genericMethodNamed(decl, prop);
-    }
-
-    fn genericMethodNamed(self: *Checker, decl: NodeIndex, prop: []const u8) ?NodeIndex {
         const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
         if (idata.body_end <= idata.body_start or idata.body_end > self.ast_ref.extra_data.len) return null;
         for (self.ast_ref.extra_data[idata.body_start..idata.body_end]) |raw| {
@@ -24426,29 +24406,13 @@ pub const Checker = struct {
         return null;
     }
 
-    /// The generic method a call on a primitive resolves to, `s.m(…)` or
-    /// `s["m"](…)`, when `m` comes from an augmentation.
-    fn findAugmentedMethodSig(self: *Checker, callee: NodeIndex) ?NodeIndex {
-        const md = self.ast_ref.nodeData(callee);
-        if (md.lhs == .none or md.rhs == .none) return null;
-        const prop = if (self.ast_ref.nodeTag(callee) == .member_expr)
-            self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.rhs))
-        else if (self.ast_ref.nodeTag(md.rhs) == .string_literal)
-            self.staticPropertyKey(md.rhs) orelse return null
-        else
-            return null;
-        const found = self.augmentedMemberOf(self.typeOf(md.lhs), prop) orelse return null;
-        return if (found.identity == .none) null else found.identity;
-    }
-
     fn findCalleeFnDecl(self: *Checker, callee: NodeIndex) ?NodeIndex {
         var c = callee;
         while (self.ast_ref.nodeTag(c) == .grouping_expr or
             self.ast_ref.nodeTag(c) == .ts_instantiation_expr)
             c = self.ast_ref.nodeData(c).lhs;
         // `obj.method(…)` on an interface: infer the METHOD's own type params.
-        if (self.ast_ref.nodeTag(c) == .member_expr or
-            self.ast_ref.nodeTag(c) == .computed_member_expr) return self.findCalleeMethodSig(c);
+        if (self.ast_ref.nodeTag(c) == .member_expr) return self.findCalleeMethodSig(c);
         if (self.ast_ref.nodeTag(c) != .identifier) return null;
         const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(c));
         if (name.len == 0) return null;
@@ -25343,8 +25307,8 @@ pub const Checker = struct {
                     return true;
                 }
                 if (ids.len == 0 or !eqAny(t.name, &.{
-                    "Set",       "ReadonlySet", "Iterable",       "IterableIterator", "Iterator",
-                    "Generator", "MapIterator", "SetIterator",    "ArrayIterator",    "Array",
+                    "Set",           "ReadonlySet", "Iterable",    "IterableIterator", "Iterator",
+                    "Generator",     "MapIterator", "SetIterator", "ArrayIterator",    "Array",
                     "ReadonlyArray",
                 })) return false;
                 if (!is_map) {
@@ -26994,8 +26958,8 @@ pub const Checker = struct {
     }
 
     const written_primitive_names = std.StaticStringMap(void).initComptime(.{
-        .{"string"}, .{"number"}, .{"boolean"}, .{"bigint"}, .{"symbol"},
-        .{"null"},   .{"undefined"}, .{"true"}, .{"false"},
+        .{"string"}, .{"number"},    .{"boolean"}, .{"bigint"}, .{"symbol"},
+        .{"null"},   .{"undefined"}, .{"true"},    .{"false"},
     });
 
     /// Whether any use of `sym` is part of a call argument, where an assertion
@@ -27082,22 +27046,22 @@ pub const Checker = struct {
     /// Member names of the lib's `Object`, `String`, `Number`, `Boolean`,
     /// `BigInt` and `Symbol` interfaces, through annex B.
     const primitive_member_names = std.StaticStringMap(void).initComptime(.{
-        .{"constructor"},    .{"toString"},          .{"toLocaleString"},   .{"valueOf"},
-        .{"hasOwnProperty"}, .{"isPrototypeOf"},     .{"propertyIsEnumerable"}, .{"__proto__"},
-        .{"__defineGetter__"}, .{"__defineSetter__"}, .{"__lookupGetter__"}, .{"__lookupSetter__"},
-        .{"length"},         .{"at"},                .{"charAt"},           .{"charCodeAt"},
-        .{"codePointAt"},    .{"concat"},            .{"endsWith"},         .{"includes"},
-        .{"indexOf"},        .{"isWellFormed"},      .{"lastIndexOf"},      .{"localeCompare"},
-        .{"match"},          .{"matchAll"},          .{"normalize"},        .{"padEnd"},
-        .{"padStart"},       .{"repeat"},            .{"replace"},          .{"replaceAll"},
-        .{"search"},         .{"slice"},             .{"split"},            .{"startsWith"},
-        .{"substr"},         .{"substring"},         .{"toLocaleLowerCase"}, .{"toLocaleUpperCase"},
-        .{"toLowerCase"},    .{"toUpperCase"},       .{"toWellFormed"},     .{"trim"},
-        .{"trimEnd"},        .{"trimStart"},         .{"trimLeft"},         .{"trimRight"},
-        .{"anchor"},         .{"big"},               .{"blink"},            .{"bold"},
-        .{"fixed"},          .{"fontcolor"},         .{"fontsize"},         .{"italics"},
-        .{"link"},           .{"small"},             .{"strike"},           .{"sub"},
-        .{"sup"},            .{"toExponential"},     .{"toFixed"},          .{"toPrecision"},
+        .{"constructor"},      .{"toString"},         .{"toLocaleString"},       .{"valueOf"},
+        .{"hasOwnProperty"},   .{"isPrototypeOf"},    .{"propertyIsEnumerable"}, .{"__proto__"},
+        .{"__defineGetter__"}, .{"__defineSetter__"}, .{"__lookupGetter__"},     .{"__lookupSetter__"},
+        .{"length"},           .{"at"},               .{"charAt"},               .{"charCodeAt"},
+        .{"codePointAt"},      .{"concat"},           .{"endsWith"},             .{"includes"},
+        .{"indexOf"},          .{"isWellFormed"},     .{"lastIndexOf"},          .{"localeCompare"},
+        .{"match"},            .{"matchAll"},         .{"normalize"},            .{"padEnd"},
+        .{"padStart"},         .{"repeat"},           .{"replace"},              .{"replaceAll"},
+        .{"search"},           .{"slice"},            .{"split"},                .{"startsWith"},
+        .{"substr"},           .{"substring"},        .{"toLocaleLowerCase"},    .{"toLocaleUpperCase"},
+        .{"toLowerCase"},      .{"toUpperCase"},      .{"toWellFormed"},         .{"trim"},
+        .{"trimEnd"},          .{"trimStart"},        .{"trimLeft"},             .{"trimRight"},
+        .{"anchor"},           .{"big"},              .{"blink"},                .{"bold"},
+        .{"fixed"},            .{"fontcolor"},        .{"fontsize"},             .{"italics"},
+        .{"link"},             .{"small"},            .{"strike"},               .{"sub"},
+        .{"sup"},              .{"toExponential"},    .{"toFixed"},              .{"toPrecision"},
         .{"description"},
     });
 
@@ -30044,180 +30008,119 @@ pub const Checker = struct {
         const own = self.ownMemberOnApparentType(obj_ty, prop_name, obj_node);
         // `any` and `unknown` are also the two "not found" answers.
         if (!own.eq(tymod.ID_UNKNOWN) and !tymod.isAny(&self.store, own)) return own;
-        const found = self.augmentedMemberOf(obj_ty, prop_name) orelse return own;
-        return found.type_id;
+        return self.augmentedMember(obj_ty, prop_name) orelse own;
     }
-
-    const AugmentedMember = struct {
-        type_id: TypeId,
-        /// Set for a generic method, the one shape a call can be inferred for.
-        identity: NodeIndex = .none,
-    };
 
     /// The member a primitive gets from this file's augmentations, or null
-    /// when there is none or its type isn't certain.
-    fn augmentedMemberOf(self: *Checker, obj_ty: TypeId, prop_name: []const u8) ?AugmentedMember {
-        const wrapper = self.augmentableWrapper(obj_ty, prop_name) orelse return null;
-        // `Object` only applies when the wrapper doesn't declare the name.
-        const iface = if (self.augmentationDeclares(wrapper, prop_name)) wrapper else "Object";
-        return self.augmentedMember(iface, prop_name);
-    }
-
-    /// The wrapper interface through which `obj_ty` can get an added member
-    /// `prop_name`: only a primitive, and only a name the lib doesn't declare.
-    fn augmentableWrapper(self: *Checker, obj_ty: TypeId, prop_name: []const u8) ?[]const u8 {
+    /// unless the declarations are simple enough to be certain of its type.
+    fn augmentedMember(self: *Checker, obj_ty: TypeId, prop_name: []const u8) ?TypeId {
         // Computed and private names are not interface member names.
         if (std.mem.startsWith(u8, prop_name, "[") or std.mem.startsWith(u8, prop_name, "#") or
             primitive_member_names.has(prop_name)) return null;
-        return switch (self.store.get(obj_ty).kind) {
+        const wrapper = switch (self.store.get(obj_ty).kind) {
             .string, .string_literal => "String",
             .number, .number_literal => "Number",
             .boolean, .boolean_literal => "Boolean",
             .bigint, .bigint_literal => "BigInt",
             .symbol => "Symbol",
-            else => null,
-        };
-    }
-
-    /// The body of interface declaration `decl`, as member nodes.
-    fn interfaceMembers(self: *Checker, decl: NodeIndex) []const u32 {
-        const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(decl).lhs));
-        if (idata.body_end <= idata.body_start or idata.body_end > self.ast_ref.extra_data.len) return &.{};
-        return self.ast_ref.extra_data[idata.body_start..idata.body_end];
-    }
-
-    /// The name of an interface property or method, as written.
-    fn interfaceMemberName(self: *Checker, member: NodeIndex) ?[]const u8 {
-        const data = self.ast_ref.nodeData(member);
-        if (data.lhs == .none) return null;
-        const key = switch (self.ast_ref.nodeTag(member)) {
-            .ts_property_signature => data.lhs,
-            .ts_method_signature => self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(data.lhs)).key,
             else => return null,
         };
-        if (key == .none) return null;
-        return self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key));
-    }
-
-    fn augmentationDeclares(self: *Checker, iface: []const u8, prop_name: []const u8) bool {
-        const list = self.decl_index.allTypeDecls(iface) orelse return false;
-        for (list.items) |d| {
-            if (self.ast_ref.nodeTag(d) != .ts_interface_decl) continue;
-            for (self.interfaceMembers(d)) |raw| {
-                const name = self.interfaceMemberName(@fromBackingInt(@intCast(raw))) orelse continue;
-                if (std.mem.eql(u8, name, prop_name)) return true;
-            }
+        // `Object` only applies when the wrapper doesn't declare the name.
+        var iface: []const u8 = wrapper;
+        var declared = self.declaresSimply(iface, prop_name) orelse return null;
+        if (!declared) {
+            iface = "Object";
+            declared = self.declaresSimply(iface, prop_name) orelse return null;
         }
-        return false;
-    }
-
-    /// `prop_name` as this file's global declarations of interface `iface`
-    /// give it.  A declaration that isn't a plain global interface would be
-    /// merged into what the lookup by name builds, so it rules the name out,
-    /// as does `extends`.  So does a member written with `this` or `typeof`,
-    /// or generic in any shape but `m<T>(x: T): T`.
-    fn augmentedMember(self: *Checker, iface: []const u8, prop_name: []const u8) ?AugmentedMember {
-        const list = self.decl_index.allTypeDecls(iface) orelse return null;
-        var declared: u32 = 0;
-        var identity: NodeIndex = .none;
-        for (list.items) |d| {
-            if (self.ast_ref.nodeTag(d) != .ts_interface_decl or !self.isGlobalDecl(d)) return null;
-            const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(d).lhs));
-            if (idata.extends_end > idata.extends_start) return null;
-            const members = self.interfaceMembers(d);
-            for (members, 0..) |raw, i| {
-                const member: NodeIndex = @fromBackingInt(@intCast(raw));
-                const name = self.interfaceMemberName(member) orelse continue;
-                if (!std.mem.eql(u8, name, prop_name)) continue;
-                declared += 1;
-                const end: ?u32 = if (i + 1 < members.len)
-                    self.ast_ref.nodeMainToken(@fromBackingInt(@intCast(members[i + 1])))
-                else
-                    null;
-                if (self.memberUsesThisOrTypeof(member, end)) return null;
-                if (self.ast_ref.nodeTag(member) != .ts_method_signature) continue;
-                const sd = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(self.ast_ref.nodeData(member).lhs));
-                if (sd.type_params_end <= sd.type_params) continue;
-                if (!self.isIdentityMethod(member, end)) return null;
-                identity = member;
-            }
-        }
-        // A generic overload can't be told apart at a call.
-        if (declared == 0 or (identity != .none and declared > 1)) return null;
+        if (!declared) return null;
 
         const built = self.resolveDeclaredType(iface) orelse return null;
         const bt = self.store.get(built);
         if (bt.kind != .object_t) return null;
         for (self.store.propsOf(bt.object_props)) |p| {
             if (!std.mem.eql(u8, p.name, prop_name)) continue;
-            var type_id = p.type_id;
-            if (identity == .none) {
-                if (self.reachesTypeParam(type_id, 0)) return null;
-            } else self.augmented_identity_fns.put(self.gpa, type_id, {}) catch return null;
             if (p.optional and !self.checker_opts.strict_null_checks_explicit_off and
-                !self.typeContainsUndefined(type_id))
-                type_id = self.store.unionOf(&.{ type_id, tymod.ID_UNDEFINED }) catch return null;
-            return .{ .type_id = type_id, .identity = identity };
+                !self.typeContainsUndefined(p.type_id))
+                return self.store.unionOf(&.{ p.type_id, tymod.ID_UNDEFINED }) catch null;
+            return p.type_id;
         }
         return null;
     }
 
-    /// Whether a call or access through `ty` could reach a type parameter: a
-    /// bare one, or a generic signature at any depth.
-    fn reachesTypeParam(self: *Checker, ty: TypeId, depth: u8) bool {
-        if (depth > 4) return true;
-        if (self.typeMentionsTypeParam(ty) or self.fn_type_params.contains(ty)) return true;
-        const t = self.store.get(ty);
-        switch (t.kind) {
-            .function_t => for (self.store.signaturesOf(t.signatures), 0..) |sig, i| {
-                if (self.sig_type_params.contains(t.signatures.start + @as(u32, @intCast(i)))) return true;
-                if (self.reachesTypeParam(sig.return_type, depth + 1)) return true;
-                for (self.store.signatureParamsOf(sig)) |param| {
-                    if (self.reachesTypeParam(param, depth + 1)) return true;
-                }
-            },
-            .object_t => for (self.store.propsOf(t.object_props)) |prop| {
-                if (self.reachesTypeParam(prop.type_id, depth + 1)) return true;
-            },
-            .union_t, .intersection_t => for (self.store.idsOf(t.list_data)) |part| {
-                if (self.reachesTypeParam(part, depth + 1)) return true;
-            },
-            else => {},
-        }
-        return false;
-    }
-
-    /// Whether the member starting at `member` says `this` or `typeof`.  It
-    /// ends before token `end`, or at the interface's closing brace.
-    fn memberUsesThisOrTypeof(self: *Checker, member: NodeIndex, end: ?u32) bool {
-        var tok = self.ast_ref.nodeMainToken(member);
-        var depth: u32 = 0;
-        while (tok < self.ast_ref.tokens.len and tok != end) : (tok += 1) {
-            const text = self.ast_ref.tokenText(tok);
-            if (std.mem.eql(u8, text, "this") or std.mem.eql(u8, text, "typeof")) return true;
-            if (std.mem.eql(u8, text, "{")) depth += 1;
-            if (std.mem.eql(u8, text, "}")) {
-                if (depth == 0) break;
-                depth -= 1;
+    /// Whether interface `iface` declares `prop_name`, or null when that isn't
+    /// simple to tell: every declaration of it is a global interface without
+    /// `extends` whose members have plain names, and the member is declared
+    /// once, with no accessor, overload, generic or type reference.
+    fn declaresSimply(self: *Checker, iface: []const u8, prop_name: []const u8) ?bool {
+        const list = self.decl_index.allTypeDecls(iface) orelse return false;
+        var found = false;
+        for (list.items) |d| {
+            if (self.ast_ref.nodeTag(d) != .ts_interface_decl or !self.isGlobalDecl(d)) return null;
+            const idata = self.ast_ref.extraData(ast.InterfaceData, @backingInt(self.ast_ref.nodeData(d).lhs));
+            if (idata.extends_end > idata.extends_start) return null;
+            if (idata.body_end <= idata.body_start or idata.body_end > self.ast_ref.extra_data.len) continue;
+            const members = self.ast_ref.extra_data[idata.body_start..idata.body_end];
+            for (members, 0..) |raw, i| {
+                const member: NodeIndex = @fromBackingInt(@intCast(raw));
+                const data = self.ast_ref.nodeData(member);
+                const tag = self.ast_ref.nodeTag(member);
+                const key = switch (tag) {
+                    .ts_property_signature => data.lhs,
+                    .ts_method_signature => self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(data.lhs)).key,
+                    // Call, construct and index signatures have no name.
+                    else => continue,
+                };
+                if (key == .none or self.ast_ref.nodeTag(key) != .identifier) return null;
+                const first = self.ast_ref.nodeMainToken(key);
+                if (!std.mem.eql(u8, self.ast_ref.tokenText(first), prop_name)) continue;
+                // `get`, `set` or a modifier comes before the name.
+                if (self.ast_ref.nodeMainToken(member) != first) return null;
+                const end: ?u32 = if (i + 1 < members.len)
+                    self.ast_ref.nodeMainToken(@fromBackingInt(@intCast(members[i + 1])))
+                else
+                    null;
+                if (found or !self.isPlainMember(first, end)) return null;
+                found = true;
             }
         }
-        return false;
+        return found;
     }
 
-    /// Whether the method is written `m<T>(x: T): T`.
-    fn isIdentityMethod(self: *Checker, member: NodeIndex, end: ?u32) bool {
-        const first = self.ast_ref.nodeMainToken(member);
-        if (first + 11 >= self.ast_ref.tokens.len) return false;
-        const tp = self.ast_ref.tokenText(first + 2);
-        const param = self.ast_ref.tokenText(first + 5);
-        const shape = [_][]const u8{ "<", tp, ">", "(", param, ":", tp, ")", ":", tp };
-        for (shape, 1..) |want, i| {
-            if (!std.mem.eql(u8, self.ast_ref.tokenText(first + @as(u32, @intCast(i))), want)) return false;
+    /// Whether the member named at token `first` uses only keyword and literal
+    /// types: nothing generic and nothing declared elsewhere.  It ends before
+    /// token `end`, or at the interface's closing brace.
+    fn isPlainMember(self: *Checker, first: u32, end: ?u32) bool {
+        const punctuation = std.StaticStringMap(void).initComptime(.{
+            .{"("}, .{")"}, .{"["},  .{"]"},   .{":"}, .{";"}, .{","},
+            .{"?"}, .{"|"}, .{"=>"}, .{"..."}, .{"-"},
+        });
+        const keywords = std.StaticStringMap(void).initComptime(.{
+            .{"string"}, .{"number"},    .{"boolean"}, .{"bigint"}, .{"symbol"},
+            .{"void"},   .{"undefined"}, .{"null"},    .{"never"},  .{"any"},
+            .{"object"}, .{"unknown"},   .{"true"},    .{"false"},
+        });
+        var tok = first + 1;
+        var is_union = false;
+        var is_arrow = false;
+        while (tok < self.ast_ref.tokens.len and tok != end) : (tok += 1) {
+            const text = self.ast_ref.tokenText(tok);
+            // The interface's closing brace; object types are not allowed.
+            if (text.len == 0 or std.mem.eql(u8, text, "}")) break;
+            if (std.mem.eql(u8, text, "|")) is_union = true;
+            if (std.mem.eql(u8, text, "=>")) is_arrow = true;
+            if (punctuation.has(text) or keywords.has(text)) continue;
+            if (text[0] == '"' or text[0] == '\'' or std.ascii.isDigit(text[0])) continue;
+            if (std.mem.eql(u8, text, "this") or !self.isParameterName(tok)) return false;
         }
-        const after = first + 11;
-        if (after == end) return true;
-        const text = self.ast_ref.tokenText(after);
-        return std.mem.eql(u8, text, ";") or std.mem.eql(u8, text, ",") or std.mem.eql(u8, text, "}");
+        // A union of function types is called like a set of overloads.
+        return !(is_union and is_arrow);
+    }
+
+    /// Whether the word at `tok` names a parameter or property: `x:` or `x?:`.
+    fn isParameterName(self: *Checker, tok: u32) bool {
+        var next = tok + 1;
+        if (next < self.ast_ref.tokens.len and std.mem.eql(u8, self.ast_ref.tokenText(next), "?")) next += 1;
+        return next < self.ast_ref.tokens.len and std.mem.eql(u8, self.ast_ref.tokenText(next), ":");
     }
 
     /// Directly inside `declare global`, or at the top level of a script.
@@ -35068,8 +34971,7 @@ fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !De
         i -= 1;
         _ = checker.typeOf(@fromBackingInt(@intCast(i)));
     }
-    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps,
-        .limit_hit = checker.depth_limit_hit };
+    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps, .limit_hit = checker.depth_limit_hit };
 }
 
 /// The chain `head (link × n) mid (closer × n) tail` types the same at
@@ -37188,7 +37090,7 @@ test "implicit any: a receiver type that may be wrong keeps unknown" {
             const node: NodeIndex = @fromBackingInt(@intCast(i));
             if (file.checker.ast_ref.nodeTag(node) != .member_expr) continue;
             const shown = try file.checker.typeToString(file.checker.typeOf(node));
-    try std.testing.expect(!std.mem.eql(u8, shown, "any"));
+            try std.testing.expect(!std.mem.eql(u8, shown, "any"));
         }
     }
 }
@@ -37205,7 +37107,7 @@ test "implicit any: a written primitive still lacks the member" {
 }
 
 const augmented_primitives = "export {};\ndeclare global {\n" ++
-    "interface Number { zz: 1; self: this }\ninterface String { zz: 2; id<T>(x: T): T; box<T>(x: T): { v: T }; toString(x: number): 7 }\n" ++
+    "interface Number { zz: 1; self: this }\ninterface String { zz: 2; toString(x: number): 7 }\n" ++
     "interface Boolean { zz: 3 }\ninterface BigInt { zz: 4 }\ninterface Symbol { zz: 5 }\ninterface Object { oo: 6; self: 8 }\n" ++
     "interface Function { fz: 9 }\n}\n" ++
     "declare const n: number, s: string, b: boolean, bi: bigint, sy: symbol, f: () => void, o: { a: 1 };\n";
@@ -37237,14 +37139,45 @@ test "global augmentation: everything else is left alone" {
     try expectAugmented("n.self;", .member_expr, "unknown");
 }
 
-test "global augmentation: only an identity generic method is inferred" {
-    try expectAugmented("s.id;", .member_expr, "<T>(x: T) => T");
-    try expectAugmented("s.id(\"hm\");", .call_expr, "\"hm\"");
-    try expectAugmented("s[\"id\"](\"hm\");", .call_expr, "\"hm\"");
-    try expectAugmented("s?.id(\"hm\");", .call_expr, "any");
-    try expectAugmented("const g = s.id; g(\"hm\");", .call_expr, "any");
-    try expectAugmented("s.box;", .member_expr, "unknown");
-    try expectAugmented("s.box(\"hm\");", .call_expr, "any");
+test "global augmentation: anything not simple is left alone" {
+    const cases = [_][]const u8{
+        "id<T>(x: T): T",
+        "zz: <T>(x: T) => T",
+        "zz: (<T>(x: T) => T)[]",
+        "zz: [<T>(x: T) => T]",
+        "zz: { m<T>(x: T): T }",
+        "zz: string | (<T>(x: T) => T)",
+        "zz: F",
+        "zz(x: Array<string>): 1",
+        "\"zz\": 1",
+        "[\"zz\"]: 1",
+        "set zz(v: number)",
+        "get zz(): number; set zz(v: number)",
+        "readonly zz: this",
+        "zz: { (a: 1): 1; (): 2 }",
+        "zz: (() => 1) | ((a: 1) => 2)",
+        "zz: ((a: 1) => 1) & ((a: 2) => 2)",
+        "zz(a: 1): 1; zz(a: 2): 2",
+    };
+    for (cases) |member| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const name = if (std.mem.startsWith(u8, member, "id")) "id" else "zz";
+        const src = try std.mem.concat(arena.allocator(), u8, &.{
+            "type F = <T>(x: T) => T;\ninterface String { ",                      member,
+            " }\ninterface Object { zz: 6; id: 6 }\ndeclare const s: string; s.", name,
+            ";",
+        });
+        try expectNodeDisplay(src, .member_expr, 0, "unknown");
+    }
+    // Nor is `Object` consulted past an `extends`, or across two declarations.
+    try expectNodeDisplay("interface M { zz: 1 } interface String extends M {} interface Object { zz: 6 } declare const s: string; s.zz;", .member_expr, 0, "unknown");
+    try expectNodeDisplay("interface String { zz(a: 1): 1 } interface String { zz(a: 2): 2 } declare const s: string; s.zz;", .member_expr, 0, "unknown");
+}
+
+test "global augmentation: simple methods" {
+    try expectNodeDisplay("interface String { zz(a: number): 1 } declare const s: string; s.zz(1);", .call_expr, 0, "1");
+    try expectNodeDisplay("interface String { zz?: 1 } declare const s: string; s.zz;", .member_expr, 0, "1 | undefined");
 }
 
 test "global augmentation: which declarations are global" {

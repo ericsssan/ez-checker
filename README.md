@@ -166,8 +166,8 @@ The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744
 
 | Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
-| All expression types | **tsgo v7.0.2** | 508,699 | 593,681 | **85.7%** |
-| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,495 | 334,917 | **91.5%** |
+| All expression types | **tsgo v7.0.2** | 508,686 | 593,681 | **85.7%** |
+| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,490 | 334,917 | **91.5%** |
 | All expression types | tsc 6 (`7539c04d`) | 562,926 | 657,474 | 85.6% |
 | Primitive types (sub-metric) | tsc 6 (`7539c04d`) | 340,051 | 372,262 | 91.3% |
 
@@ -183,7 +183,7 @@ Every gap originally tracked here has since been implemented; the list below is
 what the checker still does not do, re-audited against the numbers in the table
 above.
 
-- `declare module` / `declare global` augmentation is only partial. A primitive gets the members the checked file adds to `String`, `Number`, `Boolean`, `BigInt`, `Symbol` or `Object` under names the lib lacks (generic methods only as `m<T>(x: T): T`; not ones written with `this` or `typeof`, or from an `extends`). Augmentations in other files, lib member overloads, and other receivers such as arrays, functions and `window` are not covered, and general module augmentation does not merge
+- `declare module` / `declare global` augmentation is only partial. A primitive gets a member the checked file adds to `String`, `Number`, `Boolean`, `BigInt`, `Symbol` or `Object` under a name the lib lacks, only when it is declared once with keyword and literal types (no generics, type references, object types, overloads or accessors) in an interface with no `extends` and no quoted or computed member. Augmentations in other files and other receivers such as arrays, functions and `window` are not covered, and general module augmentation does not merge
 - Cross-file resolution (opt-in via `ModuleResolver`) does not cover import-equals aliases, `node_modules` packages, or CommonJS `exports` shapes
 - JS-file semantics: a prototype-based constructor (`C.prototype.m = ...`, no `this.x` in the body) is not recognised as class-like, and plain JS functions have no polymorphic `this` type
 - `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise` infer their type arguments from the argument, then the contextual type, without modelling the lib constructor overloads. A `Set` or `WeakSet` of an array or tuple takes its element type with a literal widened, so a declared `"a"` shows `Set<string>` where tsc shows `Set<"a">`. `new Map()` is always `Map<any, any>`, and a Promise executor infers nothing: the name stays bare when its `resolve` parameter is annotated, or when an uncontextualised Promise is returned from a callback. The name also stays bare when the argument's element type is not known (for example `Object.entries` of a `Record`, or a `.map` returning pairs), when it can't be told whether a literal widens (an imported constant, a generic call's result), or when Map entries have no common type that can be worked out. A `new Set()` inside the entries of another constructor gets no contextual type
