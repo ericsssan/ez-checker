@@ -24507,25 +24507,8 @@ pub const Checker = struct {
                 const inferred = self.inferClassTypeArgs(decl, call_node, &args_buf);
                 if (inferred > 0) return self.classOrLibInstance(c, args_buf[0..inferred]);
             }
-            // Infer type params for Set/WeakSet from the first arg's element type.
-            // new Set([a, b, c]) → Set<T>  where T = elem_type_of([a, b, c])
-            const nm = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(c));
-            if (std.mem.eql(u8, nm, "Set") or std.mem.eql(u8, nm, "WeakSet")) {
-                const arg_nodes = self.callArguments(call_node);
-                if (arg_nodes.len > 0) {
-                    const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_nodes[0])));
-                    if (self.elementTypeOf(arg_ty)) |elem_ty| {
-                        args_buf[0] = switch (self.store.get(elem_ty).kind) {
-                            .string_literal => tymod.ID_STRING,
-                            .number_literal => tymod.ID_NUMBER,
-                            .boolean_literal => tymod.ID_BOOLEAN,
-                            .bigint_literal => tymod.ID_BIGINT,
-                            else => elem_ty,
-                        };
-                        return self.classOrLibInstance(c, args_buf[0..1]);
-                    }
-                }
-            }
+            const n = self.inferLibCtorTypeArgs(c, call_node, &args_buf);
+            if (n > 0) return self.classOrLibInstance(c, args_buf[0..n]);
         }
         return self.classOrLibInstance(c, args_buf[0..args_count]);
     }
@@ -24649,6 +24632,388 @@ pub const Checker = struct {
             }
         }
         return tp_count;
+    }
+
+    const LibCtor = enum { Map, WeakMap, Set, WeakSet, Promise };
+
+    /// Type arguments of `new Map/WeakMap/Set/WeakSet/Promise(...)` written
+    /// without them, as tsc infers them: from the constructor argument, else
+    /// from the contextual type, else the parameter's default.  Returns 0 for
+    /// any other callee, or an argument whose element type isn't known.
+    fn inferLibCtorTypeArgs(self: *Checker, callee: NodeIndex, call_node: NodeIndex, out: *[8]TypeId) usize {
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(callee));
+        const kind = std.meta.stringToEnum(LibCtor, name) orelse return 0;
+        if (self.symbolForIdentRef(callee) != null or self.decl_index.hasType(name)) return 0;
+        const is_map = kind == .Map or kind == .WeakMap;
+        const count: usize = if (is_map) 2 else 1;
+        const fallback = if (self.checker_opts.is_js_file) tymod.ID_ANY else tymod.ID_UNKNOWN;
+        const args = self.callArguments(call_node);
+        // `new Map()` picks the non-generic overload, whatever the context.
+        if (kind == .Map and args.len == 0) {
+            out[0] = tymod.ID_ANY;
+            out[1] = tymod.ID_ANY;
+            return count;
+        }
+        var ctx: [2]TypeId = .{ TypeId.none, TypeId.none };
+        var has_ctx = false;
+        if (self.libCtorExpectedType(call_node, 0)) |exp| {
+            has_ctx = self.libTypeArgsOfExpected(exp, kind, &ctx, 0);
+            // `await` expects `T | PromiseLike<T>` where its result expects `T`.
+            if (!has_ctx and kind == .Promise and self.isAwaitOperand(call_node)) {
+                ctx[0] = exp;
+                has_ctx = true;
+            }
+        }
+        // An executor's `resolve` calls don't infer anything.
+        if (kind == .Promise) {
+            out[0] = if (has_ctx) self.resolveAwaited(ctx[0]) else fallback;
+            return count;
+        }
+        var cands: [2]TypeCandidates = .{ .{}, .{} };
+        var no_input = args.len == 0;
+        if (args.len > 0) {
+            var arg: NodeIndex = @fromBackingInt(@intCast(args[0]));
+            while (self.ast_ref.nodeTag(arg) == .grouping_expr) arg = self.ast_ref.nodeData(arg).lhs;
+            if (self.ast_ref.nodeTag(arg) == .array_literal) {
+                if (!self.libCtorArrayCandidates(arg, is_map, ctx, &cands)) return 0;
+            } else {
+                const arg_ty = self.typeOf(arg);
+                const k = self.store.get(arg_ty).kind;
+                if (tymod.isAny(&self.store, arg_ty) or k == .null_t or k == .undefined_t) {
+                    no_input = true;
+                } else if (!self.iteratedCandidates(arg_ty, is_map, &cands, 0)) {
+                    return 0;
+                }
+            }
+        }
+        for (0..count) |i| {
+            const c = &cands[i];
+            if (c.isEmpty()) {
+                // Nothing to infer from: the contextual type, else `never` for
+                // the elements of an empty Set and the default otherwise.
+                out[i] = if (has_ctx)
+                    ctx[i]
+                else if (!no_input and !is_map)
+                    tymod.ID_NEVER
+                else if (no_input and kind == .WeakSet and args.len == 0)
+                    self.store.typeRef("WeakKey", &.{}) catch return 0
+                else if (no_input and kind == .WeakMap and args.len == 0)
+                    (if (i == 0) self.store.typeRef("WeakKey", &.{}) catch return 0 else tymod.ID_ANY)
+                else
+                    fallback;
+                continue;
+            }
+            out[i] = self.candidateType(c, is_map) orelse return 0;
+        }
+        return count;
+    }
+
+    /// Inference candidates for one type parameter, bounded in number.
+    const TypeCandidates = struct {
+        buf: [32]TypeId = undefined,
+        len: usize = 0,
+        has_null: bool = false,
+        has_undefined: bool = false,
+        has_any: bool = false,
+        /// More distinct candidates than `buf` holds.
+        overflow: bool = false,
+
+        fn isEmpty(c: *const TypeCandidates) bool {
+            return c.len == 0 and !c.has_null and !c.has_undefined and !c.has_any;
+        }
+    };
+
+    fn addCandidate(self: *Checker, c: *TypeCandidates, ty: TypeId) void {
+        if (tymod.isAny(&self.store, ty)) {
+            c.has_any = true;
+            return;
+        }
+        switch (self.store.get(ty).kind) {
+            .null_t => c.has_null = true,
+            .undefined_t => c.has_undefined = true,
+            else => {
+                for (c.buf[0..c.len]) |have| if (have.eq(ty)) return;
+                if (c.len < c.buf.len) {
+                    c.buf[c.len] = ty;
+                    c.len += 1;
+                } else c.overflow = true;
+            },
+        }
+    }
+
+    /// One type from the candidates. A Set's elements form a union. Map entries
+    /// are separate inferences: literals of one primitive (or object types)
+    /// union, and otherwise the first candidate wins.
+    fn candidateType(self: *Checker, c: *TypeCandidates, is_map: bool) ?TypeId {
+        if (c.has_any) return tymod.ID_ANY;
+        // A union missing members would be a wrong type.
+        if (c.overflow and !is_map) return null;
+        if (c.len == 0 and self.checker_opts.strict_null_checks_explicit_off) return tymod.ID_ANY;
+        var n = c.len;
+        if (is_map and n > 1) {
+            const first = self.store.get(c.buf[0]).kind;
+            const unionable = switch (first) {
+                .string_literal, .number_literal, .bigint_literal, .boolean_literal, .object_t => true,
+                else => false,
+            };
+            for (c.buf[1..n]) |m| {
+                if (!unionable or self.store.get(m).kind != first) {
+                    n = 1;
+                    break;
+                }
+            }
+        }
+        var buf: [34]TypeId = undefined;
+        @memcpy(buf[0..n], c.buf[0..n]);
+        if (!self.checker_opts.strict_null_checks_explicit_off) {
+            if (c.has_null) {
+                buf[n] = tymod.ID_NULL;
+                n += 1;
+            }
+            if (c.has_undefined) {
+                buf[n] = tymod.ID_UNDEFINED;
+                n += 1;
+            }
+        }
+        if (n == 1) return buf[0];
+        return self.store.unionOf(buf[0..n]) catch null;
+    }
+
+    /// The type a literal written in an entry list contributes: widened, unless
+    /// the contextual type asks for that literal.
+    fn freshLiteralType(self: *Checker, node: NodeIndex, expected: TypeId) TypeId {
+        const ty = self.typeOf(node);
+        var n = node;
+        while (self.ast_ref.nodeTag(n) == .grouping_expr) n = self.ast_ref.nodeData(n).lhs;
+        const enum_name = self.store.get(ty).enum_name;
+        switch (self.ast_ref.nodeTag(n)) {
+            .string_literal, .number_literal, .bigint_literal, .boolean_literal, .template_literal, .unary_minus, .unary_plus => {},
+            else => if (enum_name.len == 0) return ty,
+        }
+        if (!expected.eq(TypeId.none)) {
+            if (expected.eq(ty)) return ty;
+            const e = self.store.get(expected);
+            if (e.kind == .union_t) {
+                for (self.store.idsOf(e.list_data)) |m| if (m.eq(ty)) return ty;
+            }
+        }
+        if (enum_name.len > 0) return self.store.typeRef(enum_name, &.{}) catch ty;
+        return self.widenLiteralKind(ty);
+    }
+
+    /// Candidates from an array literal argument, element by element so that
+    /// `[[k, v], …]` keeps each entry a pair.
+    fn libCtorArrayCandidates(self: *Checker, arr: NodeIndex, is_map: bool, ctx: [2]TypeId, cands: *[2]TypeCandidates) bool {
+        const data = self.ast_ref.nodeData(arr);
+        const elems = self.directRange(data.lhs, data.rhs) orelse return true;
+        // Object literals are normalised together by the array literal itself.
+        if (!is_map and elems.len > 1) {
+            for (elems) |raw| {
+                const el: NodeIndex = @fromBackingInt(@intCast(raw));
+                if (el == .none or self.ast_ref.nodeTag(el) != .object_literal) break;
+            } else return self.iteratedCandidates(self.typeOf(arr), false, cands, 0);
+        }
+        for (elems[0..@min(elems.len, 256)]) |raw| {
+            const el: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (el == .none) {
+                if (!is_map) cands[0].has_undefined = true;
+                continue;
+            }
+            if (self.ast_ref.nodeTag(el) == .spread_element) {
+                if (!self.iteratedCandidates(self.typeOf(self.ast_ref.nodeData(el).lhs), is_map, cands, 0)) return false;
+            } else if (!is_map) {
+                self.addCandidate(&cands[0], self.freshLiteralType(el, ctx[0]));
+            } else if (self.ast_ref.nodeTag(el) == .array_literal) {
+                const ed = self.ast_ref.nodeData(el);
+                const pair = self.directRange(ed.lhs, ed.rhs) orelse return false;
+                if (pair.len != 2) return false;
+                for (pair, 0..) |part_raw, i| {
+                    const part: NodeIndex = @fromBackingInt(@intCast(part_raw));
+                    if (part == .none or self.ast_ref.nodeTag(part) == .spread_element) return false;
+                    self.addCandidate(&cands[i], self.freshLiteralType(part, ctx[i]));
+                }
+            } else if (!self.pairCandidates(self.typeOf(el), cands)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Candidates from the type of an iterable argument. False when its element
+    /// type isn't known.
+    fn iteratedCandidates(self: *Checker, ty: TypeId, is_map: bool, cands: *[2]TypeCandidates, depth: u8) bool {
+        if (depth > 3) return false;
+        if (tymod.isAny(&self.store, ty)) {
+            cands[0].has_any = true;
+            if (is_map) cands[1].has_any = true;
+            return true;
+        }
+        const t = self.store.get(ty);
+        switch (t.kind) {
+            .array_t, .readonly_array_t, .tuple_t => {
+                for (self.store.idsOf(t.list_data)) |raw_elem| {
+                    const elem = self.peelRestElem(raw_elem);
+                    if (!is_map) {
+                        self.addCandidate(&cands[0], elem);
+                    } else if (self.store.get(elem).kind != .never and !self.pairCandidates(elem, cands)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            .union_t => {
+                for (self.store.idsOf(t.list_data)) |m| {
+                    const k = self.store.get(m).kind;
+                    if (k == .null_t or k == .undefined_t) continue;
+                    if (!self.iteratedCandidates(m, is_map, cands, depth + 1)) return false;
+                }
+                return true;
+            },
+            .string, .string_literal => {
+                if (is_map) return false;
+                self.addCandidate(&cands[0], tymod.ID_STRING);
+                return true;
+            },
+            .type_ref => {
+                const ids = self.store.idsOf(t.list_data);
+                if (ids.len >= 2 and eqAny(t.name, &.{ "Map", "ReadonlyMap" })) {
+                    if (is_map) {
+                        self.addCandidate(&cands[0], ids[0]);
+                        self.addCandidate(&cands[1], ids[1]);
+                    } else {
+                        const list = self.store.appendTypeIds(&.{ ids[0], ids[1] }) catch return false;
+                        self.addCandidate(&cands[0], self.store.add(.{ .kind = .tuple_t, .list_data = list }) catch return false);
+                    }
+                    return true;
+                }
+                if (ids.len == 0 or !eqAny(t.name, &.{
+                    "Set",       "ReadonlySet", "Iterable",       "IterableIterator", "Iterator",
+                    "Generator", "MapIterator", "SetIterator",    "ArrayIterator",    "Array",
+                    "ReadonlyArray",
+                })) return false;
+                if (!is_map) {
+                    self.addCandidate(&cands[0], ids[0]);
+                    return true;
+                }
+                return self.pairCandidates(ids[0], cands);
+            },
+            else => return false,
+        }
+    }
+
+    /// Candidates for K and V from the type of one map entry.
+    fn pairCandidates(self: *Checker, ty: TypeId, cands: *[2]TypeCandidates) bool {
+        if (tymod.isAny(&self.store, ty)) {
+            cands[0].has_any = true;
+            cands[1].has_any = true;
+            return true;
+        }
+        const t = self.store.get(ty);
+        if (t.kind == .tuple_t) {
+            const ids = self.store.idsOf(t.list_data);
+            if (ids.len < 2) return false;
+            const k = ids[0];
+            const v = ids[1];
+            self.addCandidate(&cands[0], k);
+            self.addCandidate(&cands[1], v);
+            return true;
+        }
+        if (t.kind != .union_t) return false;
+        for (self.store.idsOf(t.list_data)) |m| {
+            if (self.store.get(m).kind != .tuple_t or !self.pairCandidates(m, cands)) return false;
+        }
+        return true;
+    }
+
+    fn isAwaitOperand(self: *Checker, node: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        var n = node;
+        for (0..8) |_| {
+            if (n.toInt() >= parents.len or parents[n.toInt()] == @backingInt(NodeIndex.none)) return false;
+            n = @fromBackingInt(@intCast(parents[n.toInt()]));
+            const tag = self.ast_ref.nodeTag(n);
+            if (tag != .grouping_expr) return tag == .await_expr;
+        }
+        return false;
+    }
+
+    /// The contextual type of a `new` expression, including the positions where
+    /// only a construct call's type arguments read one.
+    fn libCtorExpectedType(self: *Checker, node: NodeIndex, depth: u8) ?TypeId {
+        if (depth > 8) return null;
+        const parents = self.semantic.parent_indices;
+        if (node.toInt() >= parents.len) return null;
+        const pidx = parents[node.toInt()];
+        if (pidx == @backingInt(NodeIndex.none)) return null;
+        const pn: NodeIndex = @fromBackingInt(@intCast(pidx));
+        const d = self.ast_ref.nodeData(pn);
+        switch (self.ast_ref.nodeTag(pn)) {
+            .grouping_expr, .conditional, .await_expr => return self.libCtorExpectedType(pn, depth + 1),
+            .logical_or, .nullish_coalesce => return if (d.rhs == node) self.nonNullExpected(self.stripNullAndUndefined(self.typeOf(d.lhs))) else null,
+            .assign, .logical_or_assign, .nullish_assign => {
+                if (d.rhs != node or d.lhs == .none) return null;
+                if (self.ast_ref.nodeTag(d.lhs) == .identifier) {
+                    // The declared type only: an unannotated variable takes its
+                    // type from this very expression.
+                    const sym = self.symbolForIdentRef(d.lhs) orelse return null;
+                    const decl = self.semantic.symbols.getDeclNode(sym);
+                    if (decl == .none) return null;
+                    const ann = self.paramAnnotationNode(decl) orelse return null;
+                    return self.nonNullExpected(self.resolveTypeNode(ann));
+                }
+                if (self.checker_opts.is_js_file) return null;
+                return self.nonNullExpected(self.typeOf(d.lhs));
+            },
+            .assignment_pattern => {
+                if (d.rhs != node) return null;
+                const ann = self.paramAnnotationNode(pn) orelse return null;
+                return self.nonNullExpected(self.resolveTypeNode(ann));
+            },
+            .arrow_fn, .async_arrow_fn => {
+                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
+                if (ad.body == node and ad.return_type != .none and self.ast_ref.nodeTag(ad.return_type) == .ts_type_annotation)
+                    return self.nonNullExpected(self.resolveTypeNode(self.ast_ref.nodeData(ad.return_type).lhs));
+                return self.expectedTypeOf(node);
+            },
+            .call_expr, .optional_call_expr, .new_expr => {
+                // A generic callee's parameter isn't a type yet.
+                const e = self.expectedTypeOf(node) orelse return null;
+                return if (self.typeMentionsTypeParam(e)) null else e;
+            },
+            else => return self.expectedTypeOf(node),
+        }
+    }
+
+    /// Reads `kind`'s type arguments off a contextual type that names it, a
+    /// supertype of it, or a union or `Promise` of one.
+    fn libTypeArgsOfExpected(self: *Checker, exp: TypeId, kind: LibCtor, out: *[2]TypeId, depth: u8) bool {
+        if (depth > 3) return false;
+        const t = self.store.get(exp);
+        if (t.kind == .union_t) {
+            for (self.store.idsOf(t.list_data)) |m| {
+                if (self.libTypeArgsOfExpected(m, kind, out, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (t.kind != .type_ref) return false;
+        const ids = self.store.idsOf(t.list_data);
+        const names: []const []const u8 = switch (kind) {
+            .Map => &.{ "Map", "ReadonlyMap" },
+            .WeakMap => &.{"WeakMap"},
+            .Set => &.{ "Set", "ReadonlySet", "Iterable" },
+            .WeakSet => &.{"WeakSet"},
+            .Promise => &.{ "Promise", "PromiseLike" },
+        };
+        const count: usize = if (kind == .Map or kind == .WeakMap) 2 else 1;
+        for (names) |n| {
+            if (ids.len >= count and std.mem.eql(u8, t.name, n)) {
+                @memcpy(out[0..count], ids[0..count]);
+                return true;
+            }
+        }
+        if (ids.len == 1 and eqAny(t.name, &.{ "Promise", "PromiseLike" }))
+            return self.libTypeArgsOfExpected(ids[0], kind, out, depth + 1);
+        return false;
     }
 
     /// True when the callee looks constructible — a ts_instantiation_expr
@@ -35738,4 +36103,65 @@ test "default parameters: arguments keep their contextual type" {
 test "default parameters: nested binding pattern with a default" {
     try expectNodeDisplay("function g({ a: { b = 1 } = {} }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b?: number; }; }) => void)[]");
     try expectNodeDisplay("function g({ a: { b } = { b: 1 } }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b: number; }; }) => void)[]");
+}
+
+test "collection constructors: type arguments come from the argument" {
+    try expectNodeDisplay("new Set([1, 2]);", .new_expr, 0, "Set<number>");
+    try expectNodeDisplay("new Set([true, false]);", .new_expr, 0, "Set<boolean>");
+    try expectNodeDisplay("new Set(\"ab\");", .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("declare const k: \"a\"; new Set([k]);", .new_expr, 0, "Set<\"a\">");
+    try expectNodeDisplay("new Set([]);", .new_expr, 0, "Set<never>");
+    // More distinct members than are collected leave the type without arguments.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(std.testing.allocator);
+    try many.appendSlice(std.testing.allocator, "new Set([");
+    for (0..40) |i| try many.print(std.testing.allocator, "\"s{d}\" as const,", .{i});
+    try many.appendSlice(std.testing.allocator, "]);");
+    try expectNodeDisplay(many.items, .new_expr, 0, "Set");
+    try expectNodeDisplay("new Map([[\"\", 0], [\"hello\", 1]]);", .new_expr, 0, "Map<string, number>");
+    try expectNodeDisplay("new Map([[\"\", true], [\"\", 0]]);", .new_expr, 0, "Map<string, boolean>");
+    try expectNodeDisplay("declare const m: Map<string, number>; new Map(m);", .new_expr, 0, "Map<string, number>");
+    try expectNodeDisplay("declare const m: Map<string, number>; new Set(m);", .new_expr, 0, "Set<[string, number]>");
+    try expectNodeDisplay("declare const e: [string, number][] | undefined; new WeakMap(e);", .new_expr, 0, "WeakMap<string, number>");
+}
+
+test "collection constructors: contextual type, then the default" {
+    try expectNodeDisplay("new Set();", .new_expr, 0, "Set<unknown>");
+    try expectNodeDisplay("new Map();", .new_expr, 0, "Map<any, any>");
+    try expectNodeDisplay("new WeakMap();", .new_expr, 0, "WeakMap<WeakKey, any>");
+    try expectNodeDisplay("new Promise(() => {});", .new_expr, 0, "Promise<unknown>");
+    try expectNodeDisplay("const s: Set<string> = new Set();", .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("const s: ReadonlySet<string> | undefined = new Set();", .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("const s: Set<\"a\" | \"b\"> = new Set([\"a\"]);", .new_expr, 0, "Set<\"a\">");
+    try expectNodeDisplay("const s: Set<number> = new Set([\"a\"]);", .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("class K { a: Set<number> = new Set(); m() { this.a = new Set(); } }", .new_expr, 1, "Set<number>");
+    try expectNodeDisplay("let s: Set<number> | undefined; s ??= new Set();", .new_expr, 0, "Set<number>");
+    try expectNodeDisplay("function f(s: Set<number> = new Set()) {}", .new_expr, 0, "Set<number>");
+    try expectNodeDisplay("declare function take(s: Set<number>): void; take(new Set());", .new_expr, 0, "Set<number>");
+    try expectNodeDisplay("declare function gen<T>(s: Set<T>): T; gen(new Set());", .new_expr, 0, "Set<unknown>");
+    try expectNodeDisplay("async function f(): Promise<number> { return new Promise(r => r(1)); }", .new_expr, 0, "Promise<number>");
+    try expectNodeDisplay("async function f() { const n: number = await new Promise(r => r(1)); }", .new_expr, 0, "Promise<number>");
+}
+
+test "collection constructors: a user declaration is not the lib constructor" {
+    try expectNodeDisplay("class Set {} new Set();", .new_expr, 0, "Set");
+}
+
+test "collection constructors: an argument that depends on the result terminates" {
+    try expectNodeDisplay("let s; s = new Set([s]); [1];", .array_literal, 1, "number[]");
+    try expectNodeDisplay("const s = new Set([...s]); [1];", .array_literal, 1, "number[]");
+    try expectNodeDisplay("class K { a; constructor() { this.a = new Set(this.a); } } [1];", .array_literal, 0, "number[]");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const depth = 50;
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..depth) |_| try buf.appendSlice(arena.allocator(), "new Set([");
+    try buf.append(arena.allocator(), '1');
+    for (0..depth) |_| try buf.appendSlice(arena.allocator(), "])");
+    const src = buf.items;
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    _ = try c.typeToString(c.typeOf(file.nth(.new_expr, 0)));
 }

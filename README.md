@@ -166,7 +166,7 @@ The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744
 
 | Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
-| All expression types | **tsgo v7.0.2** | 508,628 | 593,681 | **85.7%** |
+| All expression types | **tsgo v7.0.2** | 508,719 | 593,681 | **85.7%** |
 | Primitive types (sub-metric) | **tsgo v7.0.2** | 306,527 | 334,917 | **91.5%** |
 | All expression types | tsc 6 (`7539c04d`) | 562,926 | 657,474 | 85.6% |
 | Primitive types (sub-metric) | tsc 6 (`7539c04d`) | 340,051 | 372,262 | 91.3% |
@@ -186,6 +186,7 @@ above.
 - `declare module` / `declare global` augmentation is only partial — a same-named `interface` in a global block merges, but general module augmentation does not
 - Cross-file resolution (opt-in via `ModuleResolver`) does not cover import-equals aliases, `node_modules` packages, or CommonJS `exports` shapes
 - JS-file semantics: a prototype-based constructor (`C.prototype.m = ...`, no `this.x` in the body) is not recognised as class-like, and plain JS functions have no polymorphic `this` type
+- `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise` infer their type arguments from the argument, then the contextual type, without modelling the lib constructor overloads: the instance stays bare when the argument's element type is not known (for example `Object.entries` of a `Record`, or a `.map` returning pairs), or a Set would have more than 32 distinct members; a `new Set()` inside the entries of another constructor gets no contextual type
 - Global built-in types are hand-curated (globals, DOM, `Intl`, `Temporal`, typed arrays). Anything unmodelled resolves to an opaque named type rather than a structural one — there is no full `lib.dom` / `lib.es*` ingest
 - Corpus-wide, ~8% of expressions still yield no type at all and ~5% yield one that differs from the reference; `zig build run-oracle` prints the breakdown by category
 
