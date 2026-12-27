@@ -167,6 +167,12 @@ pub const Signature = struct {
     /// keeps generic and non-generic (and differently-parameterized) signatures
     /// distinct.  Set by the checker before interning.
     type_param_fp: u64 = 0,
+    /// The signature's own type parameters, as pairs: a `type_param` (name and
+    /// constraint) and its default, or `.none`.
+    type_params: TypeIdList = .empty,
+    /// Copied in from another store, so no declaration here can be read to
+    /// infer `type_params`.
+    cloned: bool = false,
 };
 
 pub const Type = struct {
@@ -402,6 +408,7 @@ pub const InternContext = struct {
             const pt = s.predicate_target.toInt();
             h.update(std.mem.asBytes(&pt));
             h.update(std.mem.asBytes(&s.type_param_fp));
+            h.update(std.mem.asBytes(&s.cloned));
         }
         return h.final();
     }
@@ -456,6 +463,7 @@ pub const InternContext = struct {
             if (x.predicate_param_index != y.predicate_param_index) return false;
             if (!x.predicate_target.eq(y.predicate_target)) return false;
             if (x.type_param_fp != y.type_param_fp) return false;
+            if (x.cloned != y.cloned) return false;
             const xpa = self.store.signatureParamsOf(x);
             const ypa = self.store.signatureParamsOf(y);
             if (xpa.len != ypa.len) return false;
@@ -818,6 +826,16 @@ pub const TypeStore = struct {
                 }
                 const pr = try self.appendSignatureParamsFull(pbuf, nbuf, sopts);
                 sbuf[i] = s;
+                if (s.type_params.len() > 0) {
+                    var tbuf: std.ArrayList(TypeId) = .empty;
+                    defer tbuf.deinit(self.gpa);
+                    try tbuf.appendSlice(self.gpa, src.idsOf(s.type_params));
+                    for (tbuf.items) |*id| {
+                        if (id.* != .none) id.* = try self.cloneTypeInto(src, id.*, depth + 1);
+                    }
+                    sbuf[i].type_params = try self.appendTypeIds(tbuf.items);
+                    sbuf[i].cloned = true;
+                }
                 sbuf[i].params_start = pr.start;
                 sbuf[i].params_end = pr.end;
                 sbuf[i].return_type = try self.cloneTypeInto(src, s.return_type, depth + 1);

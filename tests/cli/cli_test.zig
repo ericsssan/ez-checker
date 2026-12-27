@@ -144,6 +144,92 @@ test "types: exported var widens, exported const keeps its literal" {
     , r.out);
 }
 
+/// Each `=name` constant in `uses` must be listed with the type after it.
+fn expectImportedTypes(lib: []const u8, uses: []const u8, expected: []const []const u8) !void {
+    const files = [_]File{
+        .{ .name = "/p/main.ts", .source = uses },
+        .{ .name = "/p/lib.ts", .source = lib },
+    };
+    var r = try render(&files, &.{0}, .list);
+    defer r.deinit();
+    for (expected) |line| {
+        errdefer std.debug.print("missing `{s}` in:\n{s}", .{ line, r.out });
+        const found = try std.mem.concat(testing.allocator, u8, &.{ "  ", line, "\n" });
+        defer testing.allocator.free(found);
+        try testing.expect(std.mem.indexOf(u8, r.out, found) != null);
+    }
+}
+
+test "types: imported generic signatures are instantiated at the call (#114)" {
+    try expectImportedTypes(
+        \\export interface I {
+        \\    box<T>(x: T): { v: T };
+        \\    id<T>(x: T): T;
+        \\    prop: <T>(x: T) => T;
+        \\    pair<T, U = T>(x: T): [T, U];
+        \\    map<T, U>(x: T, f: (t: T) => U): U;
+        \\    first<T>(x: T[]): T;
+        \\    rest<T>(...xs: T[]): T[];
+        \\    orNull<T>(x: T | null): T;
+        \\    short<T extends string>(x?: T): T;
+        \\    make<T = number>(): { v: T };
+        \\}
+        \\export interface J extends I {}
+        \\export class C { box<T>(x: T): { v: T } { return { v: x }; } }
+        \\export function fn<T>(x: T): { v: T } { return { v: x }; }
+        \\export const arrow = <T>(x: T): T => x;
+        \\export const obj = { m<T>(x: T): T { return x; } };
+        \\
+    ,
+        \\import { I, J, C, fn, arrow, obj } from "./lib";
+        \\declare const i: I, j: J, c: C, ns: number[], sn: string | null, ss: string[];
+        \\const a = i.box("s").v;
+        \\const b = i.id(1);
+        \\const d = i.prop("p");
+        \\const e = i.pair(1);
+        \\const f = i.map(1, x => "a");
+        \\const g = i.first(ns);
+        \\const h = i.rest(...ss);
+        \\const k = i.orNull(sn);
+        \\const l = i.short();
+        \\const m = i.make().v;
+        \\const n = j.id(2);
+        \\const o = c.box("s").v;
+        \\const p = fn("z").v;
+        \\const q = arrow(4);
+        \\const r = obj.m(5);
+        \\
+    , &.{
+        "a : string",        "b : 1",       "d : \"p\"",  "e : [number, number]",
+        "f : string",        "x : number",  "g : number", "h : string[]",
+        "k : string",        "l : string",  "m : number", "n : 2",
+        "o : string",        "p : string",  "q : 4",      "r : 5",
+    });
+}
+
+test "types: what an imported generic call cannot infer is any or unknown, never a parameter (#114)" {
+    try expectImportedTypes(
+        \\export interface I {
+        \\    same<T>(a: T, b: T): T;
+        \\    self<T>(f: (x: T) => T): T;
+        \\    none<T>(x?: T): T;
+        \\    plain(x: number): string;
+        \\}
+        \\
+    ,
+        \\import { I } from "./lib";
+        \\declare const i: I;
+        \\interface Local { same<T>(a: T, b: T): T }
+        \\declare const l: Local;
+        \\const a = i.same(1, "a");
+        \\const b = i.self(x => x);
+        \\const c = i.none();
+        \\const d = i.plain(1);
+        \\const e = l.same(2, 2);
+        \\
+    , &.{ "a : any", "b : any", "i.none() : unknown", "d : string", "e : 2" });
+}
+
 test "types: import cycle terminates" {
     const files = [_]File{
         .{ .name = "/p/a.ts", .source = "import { b } from \"./b\";\nexport const a = 1;\nconst x = b;\n" },
