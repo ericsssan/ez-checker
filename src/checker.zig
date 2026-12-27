@@ -1284,6 +1284,8 @@ pub const Checker = struct {
     /// Symbols whose evolving type is mid-computation — guards self-reference
     /// (`a = a + 1`).
     evolving_in_progress: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Symbols used inside a call argument, built on first need.
+    call_arg_syms: ?std.DynamicBitSetUnmanaged = null,
     /// node → CFG segment id (NONE_SEG = none), built once with the index.
     node_seg: []u32 = &.{},
     /// Reusable scratch for the per-use backward reachability walk.
@@ -1676,6 +1678,7 @@ pub const Checker = struct {
             self.evolving_assign_index.deinit(self.gpa);
         }
         self.evolving_in_progress.deinit(self.gpa);
+        if (self.call_arg_syms) |*set| set.deinit(self.gpa);
         self.typeof_building.deinit(self.gpa);
         if (self.node_seg.len > 0) self.gpa.free(self.node_seg);
         self.seg_reach_set.deinit(self.gpa);
@@ -5554,7 +5557,7 @@ pub const Checker = struct {
                         return self.maybeAddOptionalUndefined(wt, nullcheck_ty, in_chain);
                 }
                 const inner = self.memberOnApparentType(lookup_ty, prop_name, pdata.lhs);
-                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0))
+                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0) and self.receiverTypeIsCertain(pdata.lhs, 0))
                     tymod.ID_ANY
                 else
                     inner;
@@ -23103,7 +23106,7 @@ pub const Checker = struct {
             }
         }
         // A callee proven to have no call signature is an invalid call: `any`.
-        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or self.provenAbsent(lookup_ty, .signature, 0))) return tymod.ID_ANY;
+        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or (self.provenAbsent(lookup_ty, .signature, 0) and self.receiverTypeIsCertain(data.lhs, 0)))) return tymod.ID_ANY;
         // Self-recursive return type expansion: `function f(): typeof f { return f; }`
         // stores an opaque `typeof f` as the return type.  Expand it once when the
         // `typeof X` name matches the callee so `f()` shows `() => typeof f`, not
@@ -26885,12 +26888,128 @@ pub const Checker = struct {
             }
             break :blk inner;
         };
-        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0))
+        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0) and self.receiverTypeIsCertain(data.lhs, 0))
             tymod.ID_ANY
         else
             expanded_inner;
         const result = self.maybeAddOptionalUndefined(found, nullcheck_ty, in_chain);
         return self.narrowMemberAtUse(node, result);
+    }
+
+    /// Whether the type read for `node` can be trusted enough to report a
+    /// member missing from it.  It can't when a call may have narrowed the
+    /// variable, or the type came from a choice between signatures that may
+    /// have picked the wrong one.
+    fn receiverTypeIsCertain(self: *Checker, node: NodeIndex, depth: u8) bool {
+        if (node == .none or depth > 8) return false;
+        const data = self.ast_ref.nodeData(node);
+        switch (self.ast_ref.nodeTag(node)) {
+            .grouping_expr, .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr, .await_expr, .ts_non_null_expr => return self.receiverTypeIsCertain(data.lhs, depth + 1),
+            .call_expr, .optional_call_expr, .new_expr => return !self.signatureChoiceIsOpen(node, .result) and self.receiverTypeIsCertain(data.lhs, depth + 1),
+            .identifier => {},
+            else => return true,
+        }
+        const sym = self.symbolForIdentRef(node) orelse return true;
+        if (self.passedToCall(sym)) return false;
+        const binding = self.semantic.symbols.getDeclNode(sym);
+        if (binding == .none or self.ast_ref.nodeTag(binding) != .identifier) return true;
+        if (self.ast_ref.nodeData(binding).rhs != .none) return true;
+        const parents = self.semantic.parent_indices;
+        var child = binding;
+        var in_function = false;
+        // Out to the initializer, or through the enclosing function to the
+        // call that types its parameters.
+        for (0..8) |_| {
+            if (child.toInt() >= parents.len) return true;
+            const pidx = parents[child.toInt()];
+            if (pidx == @backingInt(NodeIndex.none)) return true;
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
+            switch (self.ast_ref.nodeTag(parent)) {
+                .declarator => if (!in_function) {
+                    const d = self.ast_ref.nodeData(parent);
+                    return d.lhs != child or d.rhs == .none or self.receiverTypeIsCertain(d.rhs, depth + 1);
+                },
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr => in_function = true,
+                .call_expr, .optional_call_expr, .new_expr => return !in_function or !self.signatureChoiceIsOpen(parent, .params),
+                .block_stmt, .root => return true,
+                else => {},
+            }
+            child = parent;
+        }
+        return true;
+    }
+
+    /// Whether more than one signature of `call`'s callee takes this many
+    /// arguments, and they differ in what is read from them: the result type,
+    /// or for a callback's parameters the signature itself.
+    fn signatureChoiceIsOpen(self: *Checker, call: NodeIndex, reads: enum { result, params }) bool {
+        const data = self.ast_ref.nodeData(call);
+        if (data.lhs == .none) return false;
+        // Written type arguments rule signatures out; that isn't modelled.
+        if (self.ast_ref.nodeTag(data.lhs) == .ts_instantiation_expr) return true;
+        const args = self.safeSubRange(data.rhs);
+        const argc: usize = if (args) |r| r.end -| r.start else 0;
+        const callee = self.store.get(self.typeOf(data.lhs));
+        const is_new = self.ast_ref.nodeTag(call) == .new_expr;
+        var first: ?TypeId = null;
+        for (self.store.signaturesOf(callee.signatures)) |sig| {
+            if (sig.is_construct and !is_new) continue;
+            const params = self.store.signatureParamsOf(sig);
+            const takes = sig.rest_param_index != 0xFFFF or params.len == argc or
+                (params.len > argc and self.admitsUndefined(params[argc]));
+            if (!takes) continue;
+            if (first) |r| {
+                if (reads == .params or !r.eq(sig.return_type)) return true;
+            } else first = sig.return_type;
+        }
+        return false;
+    }
+
+    fn admitsUndefined(self: *Checker, ty: TypeId) bool {
+        const t = self.store.get(ty);
+        if (t.kind != .union_t) return t.kind == .undefined_t;
+        return for (self.store.idsOf(t.list_data)) |m| {
+            if (self.store.get(m).kind == .undefined_t) break true;
+        } else false;
+    }
+
+    /// Whether any use of `sym` is part of a call argument, where an assertion
+    /// or type predicate may give it members its declared type lacks.
+    fn passedToCall(self: *Checker, sym: symbol_mod.SymbolId) bool {
+        if (self.call_arg_syms == null) self.call_arg_syms = self.collectCallArgSymbols();
+        const set = self.call_arg_syms orelse return true;
+        return sym.toInt() >= set.bit_length or set.isSet(sym.toInt());
+    }
+
+    fn collectCallArgSymbols(self: *Checker) ?std.DynamicBitSetUnmanaged {
+        var set = std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.sym_types.len) catch return null;
+        const refs = &self.semantic.references;
+        const node_col = refs.list.items(.node_id);
+        const sym_col = refs.list.items(.symbol_id);
+        for (node_col, sym_col) |node, sym| {
+            if (@backingInt(sym) == @backingInt(symbol_mod.SymbolId.none)) continue;
+            if (sym.toInt() < set.bit_length and self.inCallArgument(node)) set.set(sym.toInt());
+        }
+        return set;
+    }
+
+    fn inCallArgument(self: *Checker, node: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        var child = node;
+        // Bounded so the pass stays linear; deeper than this counts as passed.
+        for (0..16) |_| {
+            if (child.toInt() >= parents.len) return false;
+            const pidx = parents[child.toInt()];
+            if (pidx == @backingInt(NodeIndex.none)) return false;
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
+            switch (self.ast_ref.nodeTag(parent)) {
+                .call_expr, .optional_call_expr => if (self.ast_ref.nodeData(parent).lhs != child) return true,
+                .block_stmt, .root, .arrow_fn, .async_arrow_fn => return false,
+                else => {},
+            }
+            child = parent;
+        }
+        return true;
     }
 
     /// What a lookup that came back `unknown` was looking for.
@@ -26971,7 +27090,7 @@ pub const Checker = struct {
         const name = self.staticPropertyKey(key) orelse self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key));
         // Strings have a numeric index signature.
         if (self.mayBeString(obj_ty) and (name.len == 0 or std.ascii.isDigit(name[0]))) return tymod.ID_UNKNOWN;
-        return if (self.provenAbsent(obj_ty, .{ .member = name }, 0)) tymod.ID_ANY else tymod.ID_UNKNOWN;
+        return if (self.provenAbsent(obj_ty, .{ .member = name }, 0) and self.receiverTypeIsCertain(obj_node, 0)) tymod.ID_ANY else tymod.ID_UNKNOWN;
     }
 
     fn mayBeString(self: *Checker, ty: TypeId) bool {
@@ -36758,4 +36877,40 @@ test "collection constructors: an argument that depends on the result terminates
     defer file.deinit();
     const c = &file.checker;
     _ = try c.typeToString(c.typeOf(file.nth(.new_expr, 0)));
+}
+
+test "implicit any: a receiver type that may be wrong keeps unknown" {
+    const sources = [_][]const u8{
+        "[1, 2].reduce((acc, v) => { acc.push(v); return acc; }, [] as number[]);",
+        "declare function a(x: unknown): asserts x is string[]; function f(v: number) { a(v); v.push(''); }",
+        "declare function a(c: unknown): asserts c; function f(v: number | string[]) { a(typeof v !== 'number'); v.push(''); }",
+        "declare const o: { a(x: unknown): asserts x is string[] }; function f(v: number) { o.a(v); v.push(''); }",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const r = ov([1]); r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; ov([1]).push(1);",
+        "declare function cb(t: 'a', f: (x: number) => void): void; declare function cb(t: 'b', f: (x: string[]) => void): void; cb('b', x => x.push(''));",
+        "[1, 2].reduce<number[]>((acc, v) => { acc.push(v); return acc; }, []);",
+        "[1, 2].reduce((acc, v) => { acc.add(v); return acc; }, { add(n: number) {} });",
+        "[1, 2].reduce((acc, v) => { acc.set(v, v); return acc; }, new Map<number, number>());",
+    };
+    for (sources) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        var i: u32 = 0;
+        while (i < file.checker.node_types.len) : (i += 1) {
+            const node: NodeIndex = @fromBackingInt(@intCast(i));
+            if (file.checker.ast_ref.nodeTag(node) != .member_expr) continue;
+            const shown = try file.checker.typeToString(file.checker.typeOf(node));
+try std.testing.expect(!std.mem.eql(u8, shown, "any"));
+        }
+    }
+}
+
+test "implicit any: a declared primitive parameter still lacks the member" {
+    try expectNodeDisplay("function f(v: number) { v.zz; }", .member_expr, 0, "any");
+    try expectNodeDisplay("function f(v: string | number) { v.zz(); }", .member_expr, 0, "any");
+    // A callback of an unambiguous call is typed from that call.
+    try expectNodeDisplay("declare function f(o: { g: (s: string) => void }): void; f({ g: s => s.zz });", .member_expr, 0, "any");
 }
