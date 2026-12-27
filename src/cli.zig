@@ -137,12 +137,6 @@ pub const Program = struct {
     /// oracle does, so an importer's queries never run inside a half-built
     /// report pass.
     deps: std.StringHashMapUnmanaged(?*Unit) = .empty,
-    /// Every file, each after the files it references and imports, as tsc
-    /// orders a program.  Empty until a global member is first looked for.
-    order: std.ArrayList(*SourceFile) = .empty,
-    /// The files of `order` that may declare global members: scripts, and
-    /// modules with `declare global`, that have an interface.
-    augmenting: std.AutoHashMapUnmanaged(*const SourceFile, void) = .empty,
     in_progress: std.StringHashMapUnmanaged(void) = .empty,
     /// Nesting of cross-file type queries in progress (a → b → c …): each
     /// level recurses through the checker, so a long import chain would
@@ -154,9 +148,6 @@ pub const Program = struct {
     roots: std.ArrayList([]const u8) = .empty,
     /// Bytes of source read so far, against `opts.max_total_size`.
     bytes_read: usize = 0,
-    /// Imported files that were not read, by real path, so that each is read
-    /// once however many specifiers name it.
-    refused: std.StringHashMapUnmanaged(ReadError) = .empty,
     /// Set when a read was refused because it would exceed the total budget.
     budget_exceeded: bool = false,
     /// Problems found while resolving imports (letter-case mismatches), one
@@ -230,7 +221,6 @@ pub const Program = struct {
             .resolve_fn = resolveExportType,
             .module_source_fn = resolveModuleSource,
             .resolve_value_fn = resolveExportValueType,
-            .global_member_fn = resolveGlobalMember,
         };
         return u;
     }
@@ -270,7 +260,7 @@ pub const Program = struct {
             // Open by the checked real path without following any symlink,
             // so a component swapped for a symlink after the check fails the
             // open instead of escaping the root.
-            const src = self.readImported(io, name) catch |e| {
+            const src = self.readSourceNoFollow(io, name) catch |e| {
                 // Report a file we found but refuse to read, rather than
                 // letting the import silently become `any`.
                 const why: []const u8 = switch (e) {
@@ -286,14 +276,6 @@ pub const Program = struct {
             return self.addFile(path, name, src) catch null;
         }
         return null;
-    }
-
-    fn readImported(self: *Program, io: std.Io, real: []const u8) ReadError![]const u8 {
-        if (self.refused.get(real)) |e| return e;
-        return self.readSourceNoFollow(io, real) catch |e| {
-            self.refused.put(self.arena, real, e) catch {};
-            return e;
-        };
     }
 
     pub const ReadError = error{ TotalSizeExceeded, BinaryFile, NotRegularFile } ||
@@ -385,85 +367,6 @@ pub const Program = struct {
         self.diags.append(self.arena, msg) catch {};
     }
 
-    /// Load every file the program's files name, so that an augmentation in
-    /// one reached only through imports counts.  Reading stays within the
-    /// same roots and size limits as any import.
-    fn loadProgram(self: *Program) void {
-        if (self.order.items.len > 0) return;
-        const Visit = struct { file: *SourceFile, named: []const *SourceFile, next: usize = 0 };
-        var seen: std.AutoHashMapUnmanaged(*SourceFile, void) = .empty;
-        var stack: std.ArrayList(Visit) = .empty;
-        // `files` grows while it is walked; a loop, not recursion, so a long
-        // import chain costs no stack.
-        var i: usize = 0;
-        while (i < self.files.items.len) : (i += 1) {
-            var file = self.files.items[i];
-            while (true) {
-                if ((seen.getOrPut(self.arena, file) catch return).found_existing == false)
-                    stack.append(self.arena, .{ .file = file, .named = self.namedBy(file) }) catch return;
-                if (stack.items.len == 0) break;
-                const top = &stack.items[stack.items.len - 1];
-                if (top.next < top.named.len) {
-                    file = top.named[top.next];
-                    top.next += 1;
-                    continue;
-                }
-                self.order.append(self.arena, top.file) catch return;
-                _ = stack.pop();
-                if (stack.items.len == 0) break;
-                file = stack.items[stack.items.len - 1].file;
-            }
-        }
-    }
-
-    /// The files `file` names: its `/// <reference path>`s, then its imports.
-    fn namedBy(self: *Program, file: *const SourceFile) []const *SourceFile {
-        var out: std.ArrayList(*SourceFile) = .empty;
-        const dir = std.fs.path.dirname(file.name) orelse ".";
-        var lines = std.mem.splitScalar(u8, file.source, '\n');
-        const directive = "/// <reference path=";
-        while (lines.next()) |line| {
-            const rest = std.mem.trimStart(u8, line, " \t");
-            if (!std.mem.startsWith(u8, rest, directive)) continue;
-            const quoted = rest[directive.len..];
-            if (quoted.len < 2 or (quoted[0] != '"' and quoted[0] != '\'')) continue;
-            const end = std.mem.indexOfScalarPos(u8, quoted, 1, quoted[0]) orelse continue;
-            const path = quoted[1..end];
-            // Relative to this file even without a leading `./`.
-            const spec = if (std.mem.startsWith(u8, path, "."))
-                path
-            else
-                std.mem.concat(self.arena, u8, &.{ "./", path }) catch continue;
-            if (self.resolveSpec(dir, spec)) |f| out.append(self.arena, f) catch break;
-        }
-        var lex = parser.Lexer.tokenizeWithLanguage(self.arena, file.source, file.lang) catch return out.toOwnedSlice(self.arena) catch &.{};
-        const tokens = lex.tokens.slice();
-        const starts = tokens.items(.start);
-        const lens = tokens.items(.len);
-        var interface = false;
-        var global = false;
-        var module = false;
-        var specs: std.StringHashMapUnmanaged(void) = .empty;
-        for (starts, lens, 0..) |start, len, i| {
-            const text = file.source[start..][0..len];
-            if (std.mem.eql(u8, text, "interface")) interface = true;
-            if (std.mem.eql(u8, text, "global")) global = true;
-            if (std.mem.eql(u8, text, "export")) module = true;
-            // `import(…)` alone leaves a file a script.
-            if (std.mem.eql(u8, text, "import") and i + 1 < starts.len and
-                !std.mem.eql(u8, file.source[starts[i + 1]..][0..lens[i + 1]], "(")) module = true;
-            if (i == 0 or text.len < 2 or (text[0] != '"' and text[0] != '\'')) continue;
-            var before = file.source[starts[i - 1]..][0..lens[i - 1]];
-            if (std.mem.eql(u8, before, "(") and i >= 2) before = file.source[starts[i - 2]..][0..lens[i - 2]];
-            if (!std.mem.eql(u8, before, "from") and !std.mem.eql(u8, before, "import") and !std.mem.eql(u8, before, "require")) continue;
-            const spec = text[1 .. text.len - 1];
-            if ((specs.getOrPut(self.arena, spec) catch break).found_existing) continue;
-            if (self.resolveSpec(dir, spec)) |f| out.append(self.arena, f) catch break;
-        }
-        if (interface and (global or !module)) self.augmenting.put(self.arena, file, {}) catch {};
-        return out.toOwnedSlice(self.arena) catch &.{};
-    }
-
     fn dependency(self: *Program, file: *const SourceFile) ?*Unit {
         if (self.deps.get(file.name)) |u| return u;
         if (self.in_progress.contains(file.name)) return null; // import cycle
@@ -519,38 +422,6 @@ fn resolveExportValueType(
     const u = self.dependency(f) orelse return null;
     const ty = u.checker.exportedValueTypeOf(export_name) orelse return null;
     return local_store.cloneTypeInto(&u.checker.store, ty, 0) catch null;
-}
-
-fn resolveGlobalMember(
-    ctx: *anyopaque,
-    from_path: []const u8,
-    interface_name: []const u8,
-    member_name: []const u8,
-    index: u32,
-    local_store: *ez.types.TypeStore,
-    gpa: Allocator,
-) ?ez.GlobalMember {
-    _ = gpa;
-    const self: *Program = @ptrCast(@alignCast(ctx));
-    if (self.query_depth >= max_import_depth) return null;
-    self.query_depth += 1;
-    defer self.query_depth -= 1;
-    self.loadProgram();
-    var seen: u32 = 0;
-    for (self.order.items) |f| {
-        if (std.mem.eql(u8, f.name, from_path)) continue;
-        // Spare the check of a file that cannot declare one.
-        if (!self.augmenting.contains(f)) continue;
-        const u = self.dependency(f) orelse continue;
-        var m = u.checker.globalMemberOf(interface_name, member_name) orelse continue;
-        if (seen < index) {
-            seen += 1;
-            continue;
-        }
-        m.type_id = local_store.cloneTypeInto(&u.checker.store, m.type_id, 0) catch return null;
-        return m;
-    }
-    return null;
 }
 
 /// How many cross-file type queries may nest (see `Program.query_depth`).

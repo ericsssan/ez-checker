@@ -12,7 +12,6 @@ pub const types = @import("types.zig");
 pub const Checker = @import("checker.zig").Checker;
 pub const CheckerOpts = @import("checker.zig").CheckerOpts;
 pub const ModuleResolver = @import("checker.zig").ModuleResolver;
-pub const GlobalMember = @import("checker.zig").GlobalMember;
 pub const ModuleFile = @import("checker.zig").ModuleFile;
 pub const PackageJsonFile = @import("checker.zig").PackageJsonFile;
 pub const EnumKind = @import("checker.zig").EnumKind;
