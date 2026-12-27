@@ -24643,7 +24643,9 @@ pub const Checker = struct {
     fn inferLibCtorTypeArgs(self: *Checker, callee: NodeIndex, call_node: NodeIndex, out: *[8]TypeId) usize {
         const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(callee));
         const kind = std.meta.stringToEnum(LibCtor, name) orelse return 0;
-        if (self.symbolForIdentRef(callee) != null or self.decl_index.hasType(name)) return 0;
+        // A user's value of this name; an interface alone only augments the
+        // lib's instance type.
+        if (self.symbolForIdentRef(callee) != null) return 0;
         const is_map = kind == .Map or kind == .WeakMap;
         const count: usize = if (is_map) 2 else 1;
         const fallback = if (self.checker_opts.is_js_file) tymod.ID_ANY else tymod.ID_UNKNOWN;
@@ -24664,8 +24666,12 @@ pub const Checker = struct {
                 has_ctx = true;
             }
         }
-        // An executor's `resolve` calls don't infer anything.
         if (kind == .Promise) {
+            // An annotated executor infers from its `resolve` parameter, which
+            // isn't modelled; an unannotated one infers nothing.
+            if (!has_ctx and args.len > 0 and !self.isUnannotatedExecutor(@fromBackingInt(@intCast(args[0])))) return 0;
+            // A callback's contextual return type isn't always resolved.
+            if (!has_ctx and self.isReturnedFromArgument(call_node)) return 0;
             out[0] = if (has_ctx) self.resolveAwaited(ctx[0]) else fallback;
             return count;
         }
@@ -24675,6 +24681,9 @@ pub const Checker = struct {
             var arg: NodeIndex = @fromBackingInt(@intCast(args[0]));
             while (self.ast_ref.nodeTag(arg) == .grouping_expr) arg = self.ast_ref.nodeData(arg).lhs;
             if (self.ast_ref.nodeTag(arg) == .array_literal) {
+                const data = self.ast_ref.nodeData(arg);
+                const elems = self.directRange(data.lhs, data.rhs) orelse &.{};
+                if (kind == .WeakMap and elems.len == 0) no_input = true;
                 if (!self.libCtorArrayCandidates(arg, is_map, ctx, &cands)) return 0;
             } else {
                 const arg_ty = self.typeOf(arg);
@@ -24697,13 +24706,18 @@ pub const Checker = struct {
                     tymod.ID_NEVER
                 else if (no_input and kind == .WeakSet and args.len == 0)
                     self.store.typeRef("WeakKey", &.{}) catch return 0
-                else if (no_input and kind == .WeakMap and args.len == 0)
+                else if (no_input and kind == .WeakMap)
                     (if (i == 0) self.store.typeRef("WeakKey", &.{}) catch return 0 else tymod.ID_ANY)
                 else
                     fallback;
                 continue;
             }
+            if (c.too_many and !is_map) return self.setArgumentFromElements(@fromBackingInt(@intCast(args[0])), out);
             out[i] = self.candidateType(c, is_map) orelse return 0;
+            // Before ES2023 a symbol is not a `WeakKey`.
+            if (i == 0 and (kind == .WeakMap or kind == .WeakSet) and
+                self.store.get(out[0]).kind == .symbol and
+                @backingInt(self.checker_opts.target) < @backingInt(CheckerOpts.Target.es2023)) return 0;
         }
         return count;
     }
@@ -24716,7 +24730,7 @@ pub const Checker = struct {
         has_undefined: bool = false,
         has_any: bool = false,
         /// More distinct candidates than `buf` holds.
-        overflow: bool = false,
+        too_many: bool = false,
 
         fn isEmpty(c: *const TypeCandidates) bool {
             return c.len == 0 and !c.has_null and !c.has_undefined and !c.has_any;
@@ -24736,35 +24750,35 @@ pub const Checker = struct {
                 if (c.len < c.buf.len) {
                     c.buf[c.len] = ty;
                     c.len += 1;
-                } else c.overflow = true;
+                } else c.too_many = true;
             },
         }
     }
 
-    /// One type from the candidates. A Set's elements form a union. Map entries
-    /// are separate inferences: literals of one primitive (or object types)
-    /// union, and otherwise the first candidate wins.
+    /// A Set with more distinct members than are collected: the element type
+    /// of the argument as a whole.
+    fn setArgumentFromElements(self: *Checker, arg: NodeIndex, out: *[8]TypeId) usize {
+        const elem = self.elementTypeOf(self.typeOf(arg)) orelse return 0;
+        out[0] = self.widenLiteralKind(elem);
+        return 1;
+    }
+
+    /// One type from the candidates. A Set's elements form a union; Map entries
+    /// take the common type, or null when it can't be told.
     fn candidateType(self: *Checker, c: *TypeCandidates, is_map: bool) ?TypeId {
         if (c.has_any) return tymod.ID_ANY;
-        // A union missing members would be a wrong type.
-        if (c.overflow and !is_map) return null;
+        // Missing candidates would give a wrong type.
+        if (c.too_many) return null;
         if (c.len == 0 and self.checker_opts.strict_null_checks_explicit_off) return tymod.ID_ANY;
-        var n = c.len;
-        if (is_map and n > 1) {
-            const first = self.store.get(c.buf[0]).kind;
-            const unionable = switch (first) {
-                .string_literal, .number_literal, .bigint_literal, .boolean_literal, .object_t => true,
-                else => false,
-            };
-            for (c.buf[1..n]) |m| {
-                if (!unionable or self.store.get(m).kind != first) {
-                    n = 1;
-                    break;
-                }
-            }
-        }
         var buf: [34]TypeId = undefined;
+        var n = c.len;
         @memcpy(buf[0..n], c.buf[0..n]);
+        if (is_map and n > 1 and !self.sameBaseCandidates(c.buf[0..c.len])) {
+            var common = c.buf[0];
+            for (c.buf[1..c.len]) |m| common = self.commonOfTwo(common, m) orelse return null;
+            buf[0] = common;
+            n = 1;
+        }
         if (!self.checker_opts.strict_null_checks_explicit_off) {
             if (c.has_null) {
                 buf[n] = tymod.ID_NULL;
@@ -24779,17 +24793,72 @@ pub const Checker = struct {
         return self.store.unionOf(buf[0..n]) catch null;
     }
 
-    /// The type a literal written in an entry list contributes: widened, unless
-    /// the contextual type asks for that literal.
-    fn freshLiteralType(self: *Checker, node: NodeIndex, expected: TypeId) TypeId {
-        const ty = self.typeOf(node);
-        var n = node;
-        while (self.ast_ref.nodeTag(n) == .grouping_expr) n = self.ast_ref.nodeData(n).lhs;
-        const enum_name = self.store.get(ty).enum_name;
-        switch (self.ast_ref.nodeTag(n)) {
-            .string_literal, .number_literal, .bigint_literal, .boolean_literal, .template_literal, .unary_minus, .unary_plus => {},
-            else => if (enum_name.len == 0) return ty,
+    /// Candidates tsc unions: literals of one primitive, or object types with
+    /// the same property names.
+    fn sameBaseCandidates(self: *Checker, cands: []const TypeId) bool {
+        const first = self.store.get(cands[0]);
+        switch (first.kind) {
+            .string_literal, .number_literal, .bigint_literal, .boolean_literal, .object_t => {},
+            else => return false,
         }
+        for (cands[1..]) |m| {
+            const t = self.store.get(m);
+            if (t.kind != first.kind) return false;
+            if (first.kind != .object_t) continue;
+            // Differing names need tsc's normalisation of object literals.
+            const a = self.store.propsOf(first.object_props);
+            const b = self.store.propsOf(t.object_props);
+            if (a.len != b.len) return false;
+            for (a) |prop| if (tymod.findProp(b, prop.name) == null) return false;
+        }
+        return true;
+    }
+
+    /// The common supertype of `s` and a later candidate `t`: `t` if `s` is its
+    /// subtype, else `s`. Null when the relation isn't known.
+    fn commonOfTwo(self: *Checker, s: TypeId, t: TypeId) ?TypeId {
+        if (self.classInherits(s, t)) return t;
+        if (self.classInherits(t, s)) return s;
+        // Two object literal types are unioned after normalisation, which isn't
+        // modelled here.
+        if (self.store.get(s).kind == .object_t and self.store.get(t).kind == .object_t) return null;
+        const up = self.structuralAssignable(s, t, 0);
+        const down = self.structuralAssignable(t, s, 0);
+        if (up == .yes and down != .yes) return t;
+        if (down == .yes and up == .no) return s;
+        if (up != .no or down != .no) return null;
+        // Neither is a subtype: tsc keeps the first in its union order, which
+        // is only known here for primitives.
+        const a = self.primitiveOrder(s) orelse return null;
+        const b = self.primitiveOrder(t) orelse return null;
+        return if (a <= b) s else t;
+    }
+
+    fn primitiveOrder(self: *Checker, ty: TypeId) ?u8 {
+        return switch (self.store.get(self.widenLiteralKind(ty)).kind) {
+            .string => 0,
+            .number => 1,
+            .bigint => 2,
+            .boolean => 3,
+            else => null,
+        };
+    }
+
+    /// Whether the in-file class named by `sub` extends the one named by `base`.
+    fn classInherits(self: *Checker, sub: TypeId, base: TypeId) bool {
+        const a = self.store.get(sub);
+        const b = self.store.get(base);
+        if (a.kind != .type_ref or b.kind != .type_ref) return false;
+        const decl = self.decl_index.primaryDecl(a.name) orelse return false;
+        return self.ast_ref.nodeTag(decl) == .class_decl and self.declInheritsFromName(decl, b.name, 0);
+    }
+
+    /// The type a value written in an entry list contributes: a widening
+    /// literal widens, a declared one stays, unless the contextual type asks for
+    /// the literal. Null when which of the two it is can't be told.
+    fn freshLiteralType(self: *Checker, node: NodeIndex, expected: TypeId) ?TypeId {
+        const ty = self.typeOf(node);
+        if (!self.hasLiteralMember(ty)) return ty;
         if (!expected.eq(TypeId.none)) {
             if (expected.eq(ty)) return ty;
             const e = self.store.get(expected);
@@ -24797,8 +24866,266 @@ pub const Checker = struct {
                 for (self.store.idsOf(e.list_data)) |m| if (m.eq(ty)) return ty;
             }
         }
+        return switch (self.literalOrigin(node, 0)) {
+            .declared => ty,
+            .widening => self.widenLiteralMembers(ty),
+            .unknown => null,
+        };
+    }
+
+    fn hasLiteralMember(self: *Checker, ty: TypeId) bool {
+        const t = self.store.get(ty);
+        if (t.enum_name.len > 0) return true;
+        switch (t.kind) {
+            .string_literal, .number_literal, .bigint_literal, .boolean_literal => return true,
+            .union_t => {
+                for (self.store.idsOf(t.list_data)) |m| {
+                    const member = self.store.get(m);
+                    if (member.kind != .union_t and self.hasLiteralMember(m)) return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn widenLiteralMember(self: *Checker, ty: TypeId) TypeId {
+        const enum_name = self.store.get(ty).enum_name;
         if (enum_name.len > 0) return self.store.typeRef(enum_name, &.{}) catch ty;
         return self.widenLiteralKind(ty);
+    }
+
+    fn widenLiteralMembers(self: *Checker, ty: TypeId) ?TypeId {
+        const t = self.store.get(ty);
+        if (t.kind != .union_t or t.enum_name.len > 0) return self.widenLiteralMember(ty);
+        var buf: [32]TypeId = undefined;
+        const members = self.store.idsOf(t.list_data);
+        if (members.len > buf.len) return null;
+        const n = members.len;
+        @memcpy(buf[0..n], members);
+        for (buf[0..n]) |*m| m.* = self.widenLiteralMember(m.*);
+        return self.store.unionOf(buf[0..n]) catch null;
+    }
+
+    /// Where a literal type comes from: a literal expression, which tsc widens
+    /// in a mutable position, or a declaration, which it keeps.
+    const LiteralOrigin = enum { widening, declared, unknown };
+
+    fn literalOrigin(self: *Checker, node: NodeIndex, depth: u8) LiteralOrigin {
+        if (depth > 16 or node == .none) return .unknown;
+        const d = self.ast_ref.nodeData(node);
+        switch (self.ast_ref.nodeTag(node)) {
+            .string_literal, .number_literal, .bigint_literal, .boolean_literal, .template_literal, .unary_minus, .unary_plus, .logical_not => return .widening,
+            .grouping_expr => {
+                // A JSDoc cast declares the type.
+                if (!self.typeOf(node).eq(self.typeOf(d.lhs))) return .declared;
+                return self.literalOrigin(d.lhs, depth + 1);
+            },
+            .ts_as_expr, .ts_type_assertion => return .declared,
+            .ts_satisfies_expr, .ts_non_null_expr, .await_expr => return self.literalOrigin(d.lhs, depth + 1),
+            .assign => return self.literalOrigin(d.rhs, depth + 1),
+            .sequence_expr => {
+                const items = self.directRange(d.lhs, d.rhs) orelse return .unknown;
+                if (items.len == 0) return .unknown;
+                return self.literalOrigin(@fromBackingInt(@intCast(items[items.len - 1])), depth + 1); // zbc-disable-line: index-minus-one-without-zero-guard
+            },
+            .conditional => {
+                const cd = self.ast_ref.extraData(ast.Conditional, @backingInt(d.rhs));
+                return self.sharedOrigin(cd.consequent, cd.alternate, depth);
+            },
+            .logical_and, .logical_or, .nullish_coalesce => return self.sharedOrigin(d.lhs, d.rhs, depth),
+            .identifier => return self.bindingLiteralOrigin(node, depth),
+            .member_expr, .optional_member_expr, .computed_member_expr => return self.memberLiteralOrigin(node, depth),
+            // A call's literal result is written in the signature, unless inferred.
+            .call_expr, .optional_call_expr => return if (self.returnsTypeParam(self.typeOf(d.lhs))) .unknown else .declared,
+            else => return .unknown,
+        }
+    }
+
+    /// Whether a call of `callee` may return a literal inferred from its
+    /// arguments.
+    fn returnsTypeParam(self: *Checker, callee: TypeId) bool {
+        const t = self.store.get(callee);
+        if (t.kind != .function_t) return false;
+        for (self.store.signaturesOf(t.signatures)) |sig| {
+            if (self.typeMentionsTypeParam(sig.return_type)) return true;
+        }
+        return false;
+    }
+
+    fn sharedOrigin(self: *Checker, a: NodeIndex, b: NodeIndex, depth: u8) LiteralOrigin {
+        const first = self.literalOrigin(a, depth + 1);
+        if (first == .unknown) return .unknown;
+        return if (self.literalOrigin(b, depth + 1) == first) first else .unknown;
+    }
+
+    /// The declarator binding the identifier `node` refers to, if it binds a
+    /// single name.
+    fn simpleDeclaratorOf(self: *Checker, node: NodeIndex) ?NodeIndex {
+        const sym = self.symbolForIdentRef(node) orelse return null;
+        const decl = self.semantic.symbols.getDeclNode(sym);
+        if (decl == .none) return null;
+        if (self.ast_ref.nodeTag(decl) == .declarator) return decl;
+        const parents = self.semantic.parent_indices;
+        if (decl.toInt() >= parents.len or parents[decl.toInt()] == @backingInt(NodeIndex.none)) return null;
+        const parent: NodeIndex = @fromBackingInt(@intCast(parents[decl.toInt()]));
+        if (self.ast_ref.nodeTag(parent) != .declarator or self.ast_ref.nodeData(parent).lhs != decl) return null;
+        return parent;
+    }
+
+    /// The written type of the identifier `node` refers to.
+    fn bindingAnnotation(self: *Checker, node: NodeIndex) ?NodeIndex {
+        const sym = self.symbolForIdentRef(node) orelse return null;
+        const decl = self.semantic.symbols.getDeclNode(sym);
+        if (decl == .none) return null;
+        if (self.ast_ref.nodeTag(decl) == .declarator)
+            return self.paramAnnotationNode(self.ast_ref.nodeData(decl).lhs);
+        return self.paramAnnotationNode(decl);
+    }
+
+    fn isParameterOrForBinding(self: *Checker, node: NodeIndex) bool {
+        const sym = self.symbolForIdentRef(node) orelse return false;
+        var cur = self.semantic.symbols.getDeclNode(sym);
+        if (cur == .none) return false;
+        const parents = self.semantic.parent_indices;
+        for (0..4) |_| {
+            if (cur.toInt() >= parents.len or parents[cur.toInt()] == @backingInt(NodeIndex.none)) return false;
+            cur = @fromBackingInt(@intCast(parents[cur.toInt()]));
+            switch (self.ast_ref.nodeTag(cur)) {
+                .assignment_pattern, .rest_element, .ts_parameter_property, .declarator, .var_decl, .let_decl, .const_decl => {},
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr, .fn_decl, .async_fn_decl, .method_def, .for_of_stmt => return true,
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn hasJsdocType(self: *Checker, declarator: NodeIndex) bool {
+        if (!self.checker_opts.is_js_file) return false;
+        if (!self.jsdoc_built) self.buildJsdoc();
+        const i = declarator.toInt();
+        if (i >= self.semantic.parent_indices.len) return false;
+        return self.jsdoc_vars.contains(self.semantic.parent_indices[i]);
+    }
+
+    fn bindingLiteralOrigin(self: *Checker, node: NodeIndex, depth: u8) LiteralOrigin {
+        // A literal narrowed out of a wider written type (`x === "a"` on a
+        // `string`) may be either.
+        if (self.bindingAnnotation(node)) |ann|
+            return if (self.hasLiteralMember(self.resolveTypeNode(ann))) .declared else .unknown;
+        // An unannotated parameter or `for` binding takes its literal type from
+        // a type written elsewhere; its own initializer would have widened.
+        if (self.isParameterOrForBinding(node)) return .declared;
+        const declarator = self.simpleDeclaratorOf(node) orelse return .unknown;
+        if (self.hasJsdocType(declarator)) return .declared;
+        return self.literalOrigin(self.ast_ref.nodeData(declarator).rhs, depth + 1);
+    }
+
+    /// The in-file class whose members `object.x` reads.
+    fn classOfObject(self: *Checker, object: NodeIndex) ?NodeIndex {
+        switch (self.ast_ref.nodeTag(object)) {
+            .this_expr => {
+                const parents = self.semantic.parent_indices;
+                var i = object.toInt();
+                while (i < parents.len and parents[i] != @backingInt(NodeIndex.none)) {
+                    i = parents[i];
+                    const n: NodeIndex = @fromBackingInt(@intCast(i));
+                    if (self.ast_ref.nodeTag(n) == .class_decl) return n;
+                }
+                return null;
+            },
+            .new_expr => return self.classDeclForCalleeIdent(self.ast_ref.nodeData(object).lhs),
+            .identifier => {
+                if (self.classDeclForCalleeIdent(object)) |class| return class;
+                if (self.bindingAnnotation(object)) |ann| {
+                    if (self.ast_ref.nodeTag(ann) != .ts_type_reference) return null;
+                    const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ann));
+                    const decl = self.typeDeclAt(name, object) orelse return null;
+                    return if (self.ast_ref.nodeTag(decl) == .class_decl) decl else null;
+                }
+                const declarator = self.simpleDeclaratorOf(object) orelse return null;
+                const init_node = self.ast_ref.nodeData(declarator).rhs;
+                if (init_node == .none or self.ast_ref.nodeTag(init_node) != .new_expr) return null;
+                return self.classDeclForCalleeIdent(self.ast_ref.nodeData(init_node).lhs);
+            },
+            else => return null,
+        }
+    }
+
+    fn memberLiteralOrigin(self: *Checker, node: NodeIndex, depth: u8) LiteralOrigin {
+        const d = self.ast_ref.nodeData(node);
+        const object = d.lhs;
+        if (self.ast_ref.nodeTag(object) == .identifier and self.store.get(self.typeOf(node)).enum_name.len > 0) {
+            if (self.symbolForIdentRef(object)) |sym| {
+                const decl = self.semantic.symbols.getDeclNode(sym);
+                if (decl != .none and self.bindingAnnotation(object) == null and self.simpleDeclaratorOf(object) == null) return .widening;
+            }
+        }
+        if (self.classOfObject(object)) |class| {
+            if (self.ast_ref.nodeTag(node) == .computed_member_expr) return .unknown;
+            return self.classPropertyOrigin(class, d.rhs, depth);
+        }
+        if (self.ast_ref.nodeTag(node) == .computed_member_expr) return .declared;
+        return if (self.objectIsDeclared(object, 0)) .declared else .unknown;
+    }
+
+    /// Whether the property types of `object` are written or already widened.
+    fn objectIsDeclared(self: *Checker, object: NodeIndex, depth: u8) bool {
+        if (depth > 8) return false;
+        switch (self.ast_ref.nodeTag(object)) {
+            .member_expr, .optional_member_expr => return self.objectIsDeclared(self.ast_ref.nodeData(object).lhs, depth + 1),
+            .identifier => {
+                if (self.bindingAnnotation(object) != null) return true;
+                const declarator = self.simpleDeclaratorOf(object) orelse return false;
+                const init_node = self.ast_ref.nodeData(declarator).rhs;
+                if (init_node == .none) return false;
+                return switch (self.ast_ref.nodeTag(init_node)) {
+                    .object_literal, .ts_as_expr, .ts_type_assertion => true,
+                    else => false,
+                };
+            },
+            else => return false,
+        }
+    }
+
+    fn classPropertyOrigin(self: *Checker, class: NodeIndex, key: NodeIndex, depth: u8) LiteralOrigin {
+        if (key == .none) return .unknown;
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key));
+        const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(self.ast_ref.nodeData(class).lhs));
+        if (cd.body == .none) return .unknown;
+        const body = self.ast_ref.nodeData(cd.body);
+        for (self.directRange(body.lhs, body.rhs) orelse return .unknown) |raw| {
+            const member: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (member == .none or self.ast_ref.nodeTag(member) != .property_def) continue;
+            const md = self.ast_ref.nodeData(member);
+            if (md.lhs == .none or !std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(md.lhs)), name)) continue;
+            const pd = self.ast_ref.extraData(ast.PropertyData, @backingInt(md.rhs));
+            if (pd.type_annotation != .none) return .declared;
+            return self.literalOrigin(pd.value, depth + 1);
+        }
+        return .unknown;
+    }
+
+    /// Whether a Promise executor is a function with no written `resolve` type.
+    fn isUnannotatedExecutor(self: *Checker, node: NodeIndex) bool {
+        const d = self.ast_ref.nodeData(node);
+        const start, const end = switch (self.ast_ref.nodeTag(node)) {
+            .arrow_fn, .async_arrow_fn => blk: {
+                const fd = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
+                break :blk .{ fd.params_start, fd.params_end };
+            },
+            .fn_expr, .async_fn_expr => blk: {
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                break :blk .{ fd.params, fd.params_end };
+            },
+            else => return false,
+        };
+        if (self.checker_opts.is_js_file) {
+            if (!self.jsdoc_built) self.buildJsdoc();
+            if (self.jsdoc_params.contains(node.toInt())) return false;
+        }
+        if (end <= start or end > self.ast_ref.extra_data.len) return true;
+        return self.paramAnnotationNode(@fromBackingInt(@intCast(self.ast_ref.extra_data[start]))) == null;
     }
 
     /// Candidates from an array literal argument, element by element so that
@@ -24813,7 +25140,7 @@ pub const Checker = struct {
                 if (el == .none or self.ast_ref.nodeTag(el) != .object_literal) break;
             } else return self.iteratedCandidates(self.typeOf(arr), false, cands, 0);
         }
-        for (elems[0..@min(elems.len, 256)]) |raw| {
+        for (elems) |raw| {
             const el: NodeIndex = @fromBackingInt(@intCast(raw));
             if (el == .none) {
                 if (!is_map) cands[0].has_undefined = true;
@@ -24822,7 +25149,7 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(el) == .spread_element) {
                 if (!self.iteratedCandidates(self.typeOf(self.ast_ref.nodeData(el).lhs), is_map, cands, 0)) return false;
             } else if (!is_map) {
-                self.addCandidate(&cands[0], self.freshLiteralType(el, ctx[0]));
+                self.addCandidate(&cands[0], self.freshLiteralType(el, ctx[0]) orelse return false);
             } else if (self.ast_ref.nodeTag(el) == .array_literal) {
                 const ed = self.ast_ref.nodeData(el);
                 const pair = self.directRange(ed.lhs, ed.rhs) orelse return false;
@@ -24830,7 +25157,7 @@ pub const Checker = struct {
                 for (pair, 0..) |part_raw, i| {
                     const part: NodeIndex = @fromBackingInt(@intCast(part_raw));
                     if (part == .none or self.ast_ref.nodeTag(part) == .spread_element) return false;
-                    self.addCandidate(&cands[i], self.freshLiteralType(part, ctx[i]));
+                    self.addCandidate(&cands[i], self.freshLiteralType(part, ctx[i]) orelse return false);
                 }
             } else if (!self.pairCandidates(self.typeOf(el), cands)) {
                 return false;
@@ -24923,6 +25250,41 @@ pub const Checker = struct {
             if (self.store.get(m).kind != .tuple_t or !self.pairCandidates(m, cands)) return false;
         }
         return true;
+    }
+
+    /// Whether `node` is what an unannotated function passed to a call returns.
+    fn isReturnedFromArgument(self: *Checker, node: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        var cur = node;
+        var returned = false;
+        for (0..16) |_| {
+            if (cur.toInt() >= parents.len or parents[cur.toInt()] == @backingInt(NodeIndex.none)) return false;
+            const parent: NodeIndex = @fromBackingInt(@intCast(parents[cur.toInt()]));
+            switch (self.ast_ref.nodeTag(parent)) {
+                .return_stmt => returned = true,
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr => {
+                    const d = self.ast_ref.nodeData(parent);
+                    const is_arrow = self.ast_ref.nodeTag(parent) == .arrow_fn or self.ast_ref.nodeTag(parent) == .async_arrow_fn;
+                    const body, const return_type = if (is_arrow) blk: {
+                        const fd = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
+                        break :blk .{ fd.body, fd.return_type };
+                    } else blk: {
+                        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                        break :blk .{ fd.body, fd.return_type };
+                    };
+                    if (return_type != .none or (!returned and body != cur)) return false;
+                    if (parent.toInt() >= parents.len or parents[parent.toInt()] == @backingInt(NodeIndex.none)) return false;
+                    const call: NodeIndex = @fromBackingInt(@intCast(parents[parent.toInt()]));
+                    return switch (self.ast_ref.nodeTag(call)) {
+                        .call_expr, .optional_call_expr, .new_expr => true,
+                        else => false,
+                    };
+                },
+                else => {},
+            }
+            cur = parent;
+        }
+        return false;
     }
 
     fn isAwaitOperand(self: *Checker, node: NodeIndex) bool {
@@ -36111,15 +36473,21 @@ test "collection constructors: type arguments come from the argument" {
     try expectNodeDisplay("new Set(\"ab\");", .new_expr, 0, "Set<string>");
     try expectNodeDisplay("declare const k: \"a\"; new Set([k]);", .new_expr, 0, "Set<\"a\">");
     try expectNodeDisplay("new Set([]);", .new_expr, 0, "Set<never>");
-    // More distinct members than are collected leave the type without arguments.
+    // More distinct members than are collected come from the array's type.
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(std.testing.allocator);
     try many.appendSlice(std.testing.allocator, "new Set([");
     for (0..40) |i| try many.print(std.testing.allocator, "\"s{d}\" as const,", .{i});
     try many.appendSlice(std.testing.allocator, "]);");
-    try expectNodeDisplay(many.items, .new_expr, 0, "Set");
+    var file: StackTestFile = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try file.init(arena.allocator(), many.items, null);
+    defer file.deinit();
+    const shown = try file.checker.typeToString(file.checker.typeOf(file.nth(.new_expr, 0)));
+    try std.testing.expect(std.mem.startsWith(u8, shown, "Set<\"s0\" | "));
     try expectNodeDisplay("new Map([[\"\", 0], [\"hello\", 1]]);", .new_expr, 0, "Map<string, number>");
-    try expectNodeDisplay("new Map([[\"\", true], [\"\", 0]]);", .new_expr, 0, "Map<string, boolean>");
+    try expectNodeDisplay("new Map([[\"\", true], [\"\", 0]]);", .new_expr, 0, "Map<string, number>");
     try expectNodeDisplay("declare const m: Map<string, number>; new Map(m);", .new_expr, 0, "Map<string, number>");
     try expectNodeDisplay("declare const m: Map<string, number>; new Set(m);", .new_expr, 0, "Set<[string, number]>");
     try expectNodeDisplay("declare const e: [string, number][] | undefined; new WeakMap(e);", .new_expr, 0, "WeakMap<string, number>");
@@ -36141,6 +36509,62 @@ test "collection constructors: contextual type, then the default" {
     try expectNodeDisplay("declare function gen<T>(s: Set<T>): T; gen(new Set());", .new_expr, 0, "Set<unknown>");
     try expectNodeDisplay("async function f(): Promise<number> { return new Promise(r => r(1)); }", .new_expr, 0, "Promise<number>");
     try expectNodeDisplay("async function f() { const n: number = await new Promise(r => r(1)); }", .new_expr, 0, "Promise<number>");
+}
+
+test "collection constructors: a widening literal widens, a declared one stays" {
+    const widening = [_][]const u8{
+        "const a = \"x\", b = \"y\"; new Set([a, b]);",
+        "const a = \"x\"; new Set([a!]);",
+        "const a = \"x\"; new Set([a satisfies string]);",
+        "const a = \"x\"; new Set([(0, a)]);",
+        "new Set([await \"x\"]);",
+        "class C { static readonly x = \"x\"; } new Set([C.x]);",
+        "class C { readonly x = \"x\"; m() { return new Set([this.x]); } }",
+    };
+    for (widening) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("const t = true; new Set([t]);", .new_expr, 0, "Set<boolean>");
+    try expectNodeDisplay("new Set([!0]);", .new_expr, 0, "Set<boolean>");
+    try expectNodeDisplay("const n = 1; new Set([n]);", .new_expr, 0, "Set<number>");
+    try expectNodeDisplay("const a = \"x\", n = 1; new Map([[a, n]]);", .new_expr, 0, "Map<string, number>");
+    const declared = [_][]const u8{
+        "const a = \"a\" as const; new Set([a]);",
+        "declare const o: { p: \"a\" }; new Set([o.p]);",
+        "const o = { p: \"a\" } as const; new Set([o.p]);",
+        "declare function f(): \"a\"; new Set([f()]);",
+        "class C { static readonly x: \"a\" = \"a\"; } new Set([C.x]);",
+    };
+    for (declared) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<\"a\">");
+    try expectNodeDisplay("declare const l: \"a\"[]; l.map(x => new Set([x]));", .new_expr, 0, "Set<\"a\">");
+    // A generic call's literal result and a literal narrowed out of `string`
+    // can't be told apart.
+    try expectNodeDisplay("function id<T>(x: T) { return x; } new Set([id(\"a\")]);", .new_expr, 0, "Set");
+    try expectNodeDisplay("function f(x: string) { if (x === \"a\") new Set([x]); }", .new_expr, 0, "Set");
+}
+
+test "collection constructors: map entries take the common type" {
+    try expectNodeDisplay("declare const s: string; new Map([[\"q\" as const, 1], [s, 2]]);", .new_expr, 0, "Map<string, number>");
+    try expectNodeDisplay("class A { a = 1 } class B extends A { b = 2 } new Map([[1, new B()], [2, new A()]]);", .new_expr, 2, "Map<number, A>");
+    try expectNodeDisplay("new Map([[1, []], [2, [1]]]);", .new_expr, 0, "Map<number, number[]>");
+    try expectNodeDisplay("new Map([[1, { a: 1 }], [2, { b: 2 }]]);", .new_expr, 0, "Map");
+}
+
+test "collection constructors: every array entry is read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(arena.allocator(), "new Set([");
+    for (0..300) |_| try src.appendSlice(arena.allocator(), "1,");
+    try src.appendSlice(arena.allocator(), "\"a\"]);");
+    try expectNodeDisplay(src.items, .new_expr, 0, "Set<number | string>");
+}
+
+test "collection constructors: an annotated executor, an empty WeakMap" {
+    try expectNodeDisplay("new Promise((r: (v: number) => void) => r(1));", .new_expr, 0, "Promise");
+    try expectNodeDisplay("new WeakMap([]);", .new_expr, 0, "WeakMap<WeakKey, any>");
+}
+
+test "collection constructors: a global augmentation keeps inference" {
+    try expectNodeDisplay("export {}; declare global { interface Set<T> { extra(): T } } new Set([1]);", .new_expr, 0, "Set<number>");
 }
 
 test "collection constructors: a user declaration is not the lib constructor" {

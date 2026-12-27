@@ -1468,7 +1468,7 @@ pub fn isAssignableTo(store: *const TypeStore, source: TypeId, target: TypeId) b
     return false;
 }
 
-fn findProp(props: []const ObjectProp, name: []const u8) ?ObjectProp {
+pub fn findProp(props: []const ObjectProp, name: []const u8) ?ObjectProp {
     for (props) |p| if (std.mem.eql(u8, p.name, name)) return p;
     return null;
 }
