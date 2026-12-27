@@ -1284,6 +1284,8 @@ pub const Checker = struct {
     /// Symbols whose evolving type is mid-computation — guards self-reference
     /// (`a = a + 1`).
     evolving_in_progress: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Symbols used inside a call argument, built on first need.
+    call_arg_syms: ?std.DynamicBitSetUnmanaged = null,
     /// node → CFG segment id (NONE_SEG = none), built once with the index.
     node_seg: []u32 = &.{},
     /// Reusable scratch for the per-use backward reachability walk.
@@ -1676,6 +1678,7 @@ pub const Checker = struct {
             self.evolving_assign_index.deinit(self.gpa);
         }
         self.evolving_in_progress.deinit(self.gpa);
+        if (self.call_arg_syms) |*set| set.deinit(self.gpa);
         self.typeof_building.deinit(self.gpa);
         if (self.node_seg.len > 0) self.gpa.free(self.node_seg);
         self.seg_reach_set.deinit(self.gpa);
@@ -5554,7 +5557,7 @@ pub const Checker = struct {
                         return self.maybeAddOptionalUndefined(wt, nullcheck_ty, in_chain);
                 }
                 const inner = self.memberOnApparentType(lookup_ty, prop_name, pdata.lhs);
-                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0))
+                const found = if (inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0) and self.receiverTypeIsCertain(pdata.lhs, 0))
                     tymod.ID_ANY
                 else
                     inner;
@@ -23103,7 +23106,7 @@ pub const Checker = struct {
             }
         }
         // A callee proven to have no call signature is an invalid call: `any`.
-        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or self.provenAbsent(lookup_ty, .signature, 0))) return tymod.ID_ANY;
+        if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or (self.provenAbsent(lookup_ty, .signature, 0) and self.receiverTypeIsCertain(data.lhs, 0)))) return tymod.ID_ANY;
         // Self-recursive return type expansion: `function f(): typeof f { return f; }`
         // stores an opaque `typeof f` as the return type.  Expand it once when the
         // `typeof X` name matches the callee so `f()` shows `() => typeof f`, not
@@ -26885,12 +26888,115 @@ pub const Checker = struct {
             }
             break :blk inner;
         };
-        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0))
+        const found = if (expanded_inner.eq(tymod.ID_UNKNOWN) and self.provenAbsent(lookup_ty, .{ .member = prop_name }, 0) and self.receiverTypeIsCertain(data.lhs, 0))
             tymod.ID_ANY
         else
             expanded_inner;
         const result = self.maybeAddOptionalUndefined(found, nullcheck_ty, in_chain);
         return self.narrowMemberAtUse(node, result);
+    }
+
+    /// Whether the type read for `node` can be trusted enough to report a
+    /// member missing from it.  Only where the primitive is written in the
+    /// source: a literal, a cast to a primitive type, a variable annotated
+    /// with one, or a variable initialized from one of these.  An inferred type
+    /// may come from a wrong overload or a narrowing that wasn't applied, so
+    /// every other form is uncertain.
+    fn receiverTypeIsCertain(self: *Checker, node: NodeIndex, depth: u8) bool {
+        if (node == .none or depth > 8) return false;
+        const data = self.ast_ref.nodeData(node);
+        switch (self.ast_ref.nodeTag(node)) {
+            .number_literal, .string_literal, .bigint_literal, .boolean_literal, .template_literal => return true,
+            .grouping_expr, .ts_non_null_expr => return self.receiverTypeIsCertain(data.lhs, depth + 1),
+            .ts_as_expr => return self.isWrittenPrimitive(data.rhs, depth + 1),
+            .ts_type_assertion => return self.isWrittenPrimitive(data.lhs, depth + 1),
+            .identifier => {},
+            else => return false,
+        }
+        const sym = self.symbolForIdentRef(node) orelse return false;
+        if (self.passedToCall(sym)) return false;
+        const binding = self.semantic.symbols.getDeclNode(sym);
+        if (binding == .none or self.ast_ref.nodeTag(binding) != .identifier) return false;
+        const annotation = self.ast_ref.nodeData(binding).rhs;
+        if (annotation != .none) {
+            return self.ast_ref.nodeTag(annotation) == .ts_type_annotation and
+                self.isWrittenPrimitive(self.ast_ref.nodeData(annotation).lhs, depth + 1);
+        }
+        const parents = self.semantic.parent_indices;
+        if (binding.toInt() >= parents.len or parents[binding.toInt()] == @backingInt(NodeIndex.none)) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(parents[binding.toInt()]));
+        if (self.ast_ref.nodeTag(parent) != .declarator) return false;
+        const decl = self.ast_ref.nodeData(parent);
+        return decl.lhs == binding and self.receiverTypeIsCertain(decl.rhs, depth + 1);
+    }
+
+    /// Whether a type node spells out primitives only: a keyword, a literal or
+    /// a union of them.  An alias or other reference could resolve wrongly.
+    fn isWrittenPrimitive(self: *Checker, ty_node: NodeIndex, depth: u8) bool {
+        if (ty_node == .none or depth > 8) return false;
+        const data = self.ast_ref.nodeData(ty_node);
+        switch (self.ast_ref.nodeTag(ty_node)) {
+            .ts_parenthesized_type => return self.isWrittenPrimitive(data.lhs, depth + 1),
+            .ts_union_type => {
+                const members = self.directRange(data.lhs, data.rhs) orelse return false;
+                for (members) |m| {
+                    if (!self.isWrittenPrimitive(@fromBackingInt(@intCast(m)), depth + 1)) return false;
+                }
+                return members.len > 0;
+            },
+            .ts_type_reference => {},
+            else => return false,
+        }
+        const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ty_node));
+        if (name.len == 0) return false;
+        return switch (name[0]) {
+            '\'', '"', '0'...'9', '-' => true,
+            else => written_primitive_names.has(name),
+        };
+    }
+
+    const written_primitive_names = std.StaticStringMap(void).initComptime(.{
+        .{"string"}, .{"number"}, .{"boolean"}, .{"bigint"}, .{"symbol"},
+        .{"null"},   .{"undefined"}, .{"true"}, .{"false"},
+    });
+
+    /// Whether any use of `sym` is part of a call argument, where an assertion
+    /// or type predicate may give it members its declared type lacks.
+    fn passedToCall(self: *Checker, sym: symbol_mod.SymbolId) bool {
+        if (self.call_arg_syms == null) self.call_arg_syms = self.collectCallArgSymbols();
+        const set = self.call_arg_syms orelse return true;
+        return sym.toInt() >= set.bit_length or set.isSet(sym.toInt());
+    }
+
+    fn collectCallArgSymbols(self: *Checker) ?std.DynamicBitSetUnmanaged {
+        var set = std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.sym_types.len) catch return null;
+        const refs = &self.semantic.references;
+        const node_col = refs.list.items(.node_id);
+        const sym_col = refs.list.items(.symbol_id);
+        for (node_col, sym_col) |node, sym| {
+            if (@backingInt(sym) == @backingInt(symbol_mod.SymbolId.none)) continue;
+            if (sym.toInt() < set.bit_length and self.inCallArgument(node)) set.set(sym.toInt());
+        }
+        return set;
+    }
+
+    fn inCallArgument(self: *Checker, node: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        var child = node;
+        // Bounded so the pass stays linear; deeper than this counts as passed.
+        for (0..16) |_| {
+            if (child.toInt() >= parents.len) return false;
+            const pidx = parents[child.toInt()];
+            if (pidx == @backingInt(NodeIndex.none)) return false;
+            const parent: NodeIndex = @fromBackingInt(@intCast(pidx));
+            switch (self.ast_ref.nodeTag(parent)) {
+                .call_expr, .optional_call_expr => if (self.ast_ref.nodeData(parent).lhs != child) return true,
+                .block_stmt, .root, .arrow_fn, .async_arrow_fn => return false,
+                else => {},
+            }
+            child = parent;
+        }
+        return true;
     }
 
     /// What a lookup that came back `unknown` was looking for.
@@ -26971,7 +27077,7 @@ pub const Checker = struct {
         const name = self.staticPropertyKey(key) orelse self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key));
         // Strings have a numeric index signature.
         if (self.mayBeString(obj_ty) and (name.len == 0 or std.ascii.isDigit(name[0]))) return tymod.ID_UNKNOWN;
-        return if (self.provenAbsent(obj_ty, .{ .member = name }, 0)) tymod.ID_ANY else tymod.ID_UNKNOWN;
+        return if (self.provenAbsent(obj_ty, .{ .member = name }, 0) and self.receiverTypeIsCertain(obj_node, 0)) tymod.ID_ANY else tymod.ID_UNKNOWN;
     }
 
     fn mayBeString(self: *Checker, ty: TypeId) bool {
@@ -36758,4 +36864,63 @@ test "collection constructors: an argument that depends on the result terminates
     defer file.deinit();
     const c = &file.checker;
     _ = try c.typeToString(c.typeOf(file.nth(.new_expr, 0)));
+}
+
+test "implicit any: a receiver type that may be wrong keeps unknown" {
+    const sources = [_][]const u8{
+        "[1, 2].reduce((acc, v) => { acc.push(v); return acc; }, [] as number[]);",
+        "declare function a(x: unknown): asserts x is string[]; function f(v: number) { a(v); v.push(''); }",
+        "declare function a(c: unknown): asserts c; function f(v: number | string[]) { a(typeof v !== 'number'); v.push(''); }",
+        "declare const o: { a(x: unknown): asserts x is string[] }; function f(v: number) { o.a(v); v.push(''); }",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const r = ov([1]); r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; ov([1]).push(1);",
+        "declare function cb(t: 'a', f: (x: number) => void): void; declare function cb(t: 'b', f: (x: string[]) => void): void; cb('b', x => x.push(''));",
+        "[1, 2].reduce<number[]>((acc, v) => { acc.push(v); return acc; }, []);",
+        "[1, 2].reduce((acc, v) => { acc.add(v); return acc; }, { add(n: number) {} });",
+        "[1, 2].reduce((acc, v) => { acc.set(v, v); return acc; }, new Map<number, number>());",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; declare const c: boolean; (c ? ov([1]) : ov([2])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (0, ov([1])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (ov([1])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; let r; (r = ov([1])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (ov([1]) || ov([2])).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; (ov([1]) satisfies unknown).push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; for (const x of [ov([1])]) x.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const o = { r: ov([1]) }; o.r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const a = [ov([1])]; a[0].push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const { r } = { r: ov([1]) }; r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const [r] = [ov([1])]; r.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; const r = ov([1]); const q = r; q.push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; function wrap() { return ov([1]); } wrap().push(1);",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; [ov([1])].map(x => x).forEach(x => x.push(1));",
+        "declare function ov(x: string): string; declare function ov(x: number[]): number[]; Promise.resolve(ov([1])).then(x => x.push(1));",
+        "declare function ov(x: string, y?: boolean): string; declare function ov(x: number[]): number[]; ov([1]).push(1);",
+        "class C { x: number | string[] = 0; isArr(): asserts this is { x: string[] } {} f() { this.isArr(); this.x.push(\"\"); } }",
+        "declare function a(x: unknown): asserts x is string[]; function f(v: number) { a(v); v.push(\"\"); }",
+        "type N = number; function f(v: N) { v.zz; }",
+    };
+    for (sources) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        var i: u32 = 0;
+        while (i < file.checker.node_types.len) : (i += 1) {
+            const node: NodeIndex = @fromBackingInt(@intCast(i));
+            if (file.checker.ast_ref.nodeTag(node) != .member_expr) continue;
+            const shown = try file.checker.typeToString(file.checker.typeOf(node));
+    try std.testing.expect(!std.mem.eql(u8, shown, "any"));
+        }
+    }
+}
+
+test "implicit any: a written primitive still lacks the member" {
+    try expectNodeDisplay("function f(v: number) { v.zz; }", .member_expr, 0, "any");
+    try expectNodeDisplay("function f(v: string | number) { v.zz(); }", .member_expr, 0, "any");
+    try expectNodeDisplay("function f(v?: 'a' | 'b') { v!.zz; }", .member_expr, 0, "any");
+    try expectNodeDisplay("const v = 1; const w = v; w.zz;", .member_expr, 0, "any");
+    try expectNodeDisplay("declare const u: unknown; (u as string).zz;", .member_expr, 0, "any");
+    try expectNodeDisplay("'a'.zz;", .member_expr, 0, "any");
+    // A callback's parameter is typed from the call, which is not written there.
+    try expectNodeDisplay("declare function f(o: { g: (s: string) => void }): void; f({ g: s => s.zz });", .member_expr, 0, "unknown");
 }
