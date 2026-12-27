@@ -24507,6 +24507,19 @@ pub const Checker = struct {
                 const inferred = self.inferClassTypeArgs(decl, call_node, &args_buf);
                 if (inferred > 0) return self.classOrLibInstance(c, args_buf[0..inferred]);
             }
+            // A Set or WeakSet takes its argument's element type, widened,
+            // when the argument is an array or tuple.
+            const nm = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(c));
+            if (std.mem.eql(u8, nm, "Set") or std.mem.eql(u8, nm, "WeakSet")) {
+                const arg_nodes = self.callArguments(call_node);
+                if (arg_nodes.len > 0) {
+                    const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_nodes[0])));
+                    if (self.elementTypeOf(arg_ty)) |elem_ty| {
+                        args_buf[0] = self.widenLiteralKind(elem_ty);
+                        return self.classOrLibInstance(c, args_buf[0..1]);
+                    }
+                }
+            }
             const n = self.inferLibCtorTypeArgs(c, call_node, &args_buf);
             if (n > 0) return self.classOrLibInstance(c, args_buf[0..n]);
         }
@@ -24637,15 +24650,18 @@ pub const Checker = struct {
     const LibCtor = enum { Map, WeakMap, Set, WeakSet, Promise };
 
     /// Type arguments of `new Map/WeakMap/Set/WeakSet/Promise(...)` written
-    /// without them, as tsc infers them: from the constructor argument, else
+    /// without them, as tsc infers them, for what the element-type rule for
+    /// sets above leaves open: from the constructor argument, else
     /// from the contextual type, else the parameter's default.  Returns 0 for
     /// any other callee, or an argument whose element type isn't known.
     fn inferLibCtorTypeArgs(self: *Checker, callee: NodeIndex, call_node: NodeIndex, out: *[8]TypeId) usize {
         const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(callee));
         const kind = std.meta.stringToEnum(LibCtor, name) orelse return 0;
-        // A user's value of this name; an interface alone only augments the
-        // lib's instance type.
-        if (self.symbolForIdentRef(callee) != null) return 0;
+        // A user's value of this name; an interface alone declares none.
+        if (self.symbolForIdentRef(callee)) |sym| {
+            if (self.semantic.symbols.getBindingKind(sym) != .interface_decl or
+                self.decl_index.valueDecls(name) != null) return 0;
+        }
         const is_map = kind == .Map or kind == .WeakMap;
         const count: usize = if (is_map) 2 else 1;
         const fallback = if (self.checker_opts.is_js_file) tymod.ID_ANY else tymod.ID_UNKNOWN;
@@ -24658,7 +24674,17 @@ pub const Checker = struct {
         }
         var ctx: [2]TypeId = .{ TypeId.none, TypeId.none };
         var has_ctx = false;
-        if (self.libCtorExpectedType(call_node, 0)) |exp| {
+        // A callback's contextual type that still names a type parameter says
+        // nothing about this expression.
+        var generic_callback = false;
+        var expected = self.libCtorExpectedType(call_node, 0);
+        if (expected) |exp| {
+            if (self.typeMentionsTypeParam(exp) and self.isReturnedFromArgument(call_node)) {
+                generic_callback = true;
+                expected = null;
+            }
+        }
+        if (expected) |exp| {
             has_ctx = self.libTypeArgsOfExpected(exp, kind, &ctx, 0);
             // `await` expects `T | PromiseLike<T>` where its result expects `T`.
             if (!has_ctx and kind == .Promise and self.isAwaitOperand(call_node)) {
@@ -24671,7 +24697,7 @@ pub const Checker = struct {
             // isn't modelled; an unannotated one infers nothing.
             if (!has_ctx and args.len > 0 and !self.isUnannotatedExecutor(@fromBackingInt(@intCast(args[0])))) return 0;
             // A callback's contextual return type isn't always resolved.
-            if (!has_ctx and self.isReturnedFromArgument(call_node)) return 0;
+            if (!has_ctx and !generic_callback and self.isReturnedFromArgument(call_node)) return 0;
             out[0] = if (has_ctx) self.resolveAwaited(ctx[0]) else fallback;
             return count;
         }
@@ -24680,11 +24706,12 @@ pub const Checker = struct {
         if (args.len > 0) {
             var arg: NodeIndex = @fromBackingInt(@intCast(args[0]));
             while (self.ast_ref.nodeTag(arg) == .grouping_expr) arg = self.ast_ref.nodeData(arg).lhs;
-            if (self.ast_ref.nodeTag(arg) == .array_literal) {
+            // A set of an array literal gets here only when it has no elements.
+            if (is_map and self.ast_ref.nodeTag(arg) == .array_literal) {
                 const data = self.ast_ref.nodeData(arg);
                 const elems = self.directRange(data.lhs, data.rhs) orelse &.{};
                 if (kind == .WeakMap and elems.len == 0) no_input = true;
-                if (!self.libCtorArrayCandidates(arg, is_map, ctx, &cands)) return 0;
+                if (!self.libCtorArrayCandidates(arg, ctx, &cands)) return 0;
             } else {
                 const arg_ty = self.typeOf(arg);
                 const k = self.store.get(arg_ty).kind;
@@ -24712,7 +24739,6 @@ pub const Checker = struct {
                     fallback;
                 continue;
             }
-            if (c.too_many and !is_map) return self.setArgumentFromElements(@fromBackingInt(@intCast(args[0])), out);
             out[i] = self.candidateType(c, is_map) orelse return 0;
             // Before ES2023 a symbol is not a `WeakKey`.
             if (i == 0 and (kind == .WeakMap or kind == .WeakSet) and
@@ -24753,14 +24779,6 @@ pub const Checker = struct {
                 } else c.too_many = true;
             },
         }
-    }
-
-    /// A Set with more distinct members than are collected: the element type
-    /// of the argument as a whole.
-    fn setArgumentFromElements(self: *Checker, arg: NodeIndex, out: *[8]TypeId) usize {
-        const elem = self.elementTypeOf(self.typeOf(arg)) orelse return 0;
-        out[0] = self.widenLiteralKind(elem);
-        return 1;
     }
 
     /// One type from the candidates. A Set's elements form a union; Map entries
@@ -24822,6 +24840,8 @@ pub const Checker = struct {
         // Two object literal types are unioned after normalisation, which isn't
         // modelled here.
         if (self.store.get(s).kind == .object_t and self.store.get(t).kind == .object_t) return null;
+        // Nor does the assignability check below compare parameter counts.
+        if (self.store.get(s).kind == .function_t and self.store.get(t).kind == .function_t) return null;
         const up = self.structuralAssignable(s, t, 0);
         const down = self.structuralAssignable(t, s, 0);
         if (up == .yes and down != .yes) return t;
@@ -25128,28 +25148,16 @@ pub const Checker = struct {
         return self.paramAnnotationNode(@fromBackingInt(@intCast(self.ast_ref.extra_data[start]))) == null;
     }
 
-    /// Candidates from an array literal argument, element by element so that
-    /// `[[k, v], …]` keeps each entry a pair.
-    fn libCtorArrayCandidates(self: *Checker, arr: NodeIndex, is_map: bool, ctx: [2]TypeId, cands: *[2]TypeCandidates) bool {
+    /// Candidates from an array literal of map entries, read element by
+    /// element so that each `[k, v]` stays a pair.
+    fn libCtorArrayCandidates(self: *Checker, arr: NodeIndex, ctx: [2]TypeId, cands: *[2]TypeCandidates) bool {
         const data = self.ast_ref.nodeData(arr);
         const elems = self.directRange(data.lhs, data.rhs) orelse return true;
-        // Object literals are normalised together by the array literal itself.
-        if (!is_map and elems.len > 1) {
-            for (elems) |raw| {
-                const el: NodeIndex = @fromBackingInt(@intCast(raw));
-                if (el == .none or self.ast_ref.nodeTag(el) != .object_literal) break;
-            } else return self.iteratedCandidates(self.typeOf(arr), false, cands, 0);
-        }
         for (elems) |raw| {
             const el: NodeIndex = @fromBackingInt(@intCast(raw));
-            if (el == .none) {
-                if (!is_map) cands[0].has_undefined = true;
-                continue;
-            }
+            if (el == .none) continue;
             if (self.ast_ref.nodeTag(el) == .spread_element) {
-                if (!self.iteratedCandidates(self.typeOf(self.ast_ref.nodeData(el).lhs), is_map, cands, 0)) return false;
-            } else if (!is_map) {
-                self.addCandidate(&cands[0], self.freshLiteralType(el, ctx[0]) orelse return false);
+                if (!self.iteratedCandidates(self.typeOf(self.ast_ref.nodeData(el).lhs), true, cands, 0)) return false;
             } else if (self.ast_ref.nodeTag(el) == .array_literal) {
                 const ed = self.ast_ref.nodeData(el);
                 const pair = self.directRange(ed.lhs, ed.rhs) orelse return false;
@@ -36471,9 +36479,8 @@ test "collection constructors: type arguments come from the argument" {
     try expectNodeDisplay("new Set([1, 2]);", .new_expr, 0, "Set<number>");
     try expectNodeDisplay("new Set([true, false]);", .new_expr, 0, "Set<boolean>");
     try expectNodeDisplay("new Set(\"ab\");", .new_expr, 0, "Set<string>");
-    try expectNodeDisplay("declare const k: \"a\"; new Set([k]);", .new_expr, 0, "Set<\"a\">");
     try expectNodeDisplay("new Set([]);", .new_expr, 0, "Set<never>");
-    // More distinct members than are collected come from the array's type.
+    // A long literal union is kept whole.
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(std.testing.allocator);
     try many.appendSlice(std.testing.allocator, "new Set([");
@@ -36500,7 +36507,6 @@ test "collection constructors: contextual type, then the default" {
     try expectNodeDisplay("new Promise(() => {});", .new_expr, 0, "Promise<unknown>");
     try expectNodeDisplay("const s: Set<string> = new Set();", .new_expr, 0, "Set<string>");
     try expectNodeDisplay("const s: ReadonlySet<string> | undefined = new Set();", .new_expr, 0, "Set<string>");
-    try expectNodeDisplay("const s: Set<\"a\" | \"b\"> = new Set([\"a\"]);", .new_expr, 0, "Set<\"a\">");
     try expectNodeDisplay("const s: Set<number> = new Set([\"a\"]);", .new_expr, 0, "Set<string>");
     try expectNodeDisplay("class K { a: Set<number> = new Set(); m() { this.a = new Set(); } }", .new_expr, 1, "Set<number>");
     try expectNodeDisplay("let s: Set<number> | undefined; s ??= new Set();", .new_expr, 0, "Set<number>");
@@ -36513,32 +36519,65 @@ test "collection constructors: contextual type, then the default" {
 
 test "collection constructors: a widening literal widens, a declared one stays" {
     const widening = [_][]const u8{
-        "const a = \"x\", b = \"y\"; new Set([a, b]);",
-        "const a = \"x\"; new Set([a!]);",
-        "const a = \"x\"; new Set([a satisfies string]);",
-        "const a = \"x\"; new Set([(0, a)]);",
-        "new Set([await \"x\"]);",
-        "class C { static readonly x = \"x\"; } new Set([C.x]);",
-        "class C { readonly x = \"x\"; m() { return new Set([this.x]); } }",
+        "const a = \"x\", b = \"y\"; new Map([[a, b]]);",
+        "const a = \"x\"; new Map([[a!, a satisfies string]]);",
+        "const a = \"x\"; new Map([[(0, a), await \"x\"]]);",
+        "class C { static readonly x = \"x\"; } new Map([[C.x, C.x]]);",
+        "class C { readonly x = \"x\"; m() { return new Map([[this.x, this.x]]); } }",
     };
-    for (widening) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
-    try expectNodeDisplay("const t = true; new Set([t]);", .new_expr, 0, "Set<boolean>");
-    try expectNodeDisplay("new Set([!0]);", .new_expr, 0, "Set<boolean>");
-    try expectNodeDisplay("const n = 1; new Set([n]);", .new_expr, 0, "Set<number>");
-    try expectNodeDisplay("const a = \"x\", n = 1; new Map([[a, n]]);", .new_expr, 0, "Map<string, number>");
+    for (widening) |src| try expectNodeDisplay(src, .new_expr, 0, "Map<string, string>");
+    try expectNodeDisplay("const t = true, n = 1; new Map([[t, n]]);", .new_expr, 0, "Map<boolean, number>");
     const declared = [_][]const u8{
-        "const a = \"a\" as const; new Set([a]);",
-        "declare const o: { p: \"a\" }; new Set([o.p]);",
-        "const o = { p: \"a\" } as const; new Set([o.p]);",
-        "declare function f(): \"a\"; new Set([f()]);",
-        "class C { static readonly x: \"a\" = \"a\"; } new Set([C.x]);",
+        "const a = \"a\" as const; new Map([[a, 1]]);",
+        "declare const o: { p: \"a\" }; new Map([[o.p, 1]]);",
+        "const o = { p: \"a\" } as const; new Map([[o.p, 1]]);",
+        "declare function f(): \"a\"; new Map([[f(), 1]]);",
+        "class C { static readonly x: \"a\" = \"a\"; } new Map([[C.x, 1]]);",
     };
-    for (declared) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<\"a\">");
-    try expectNodeDisplay("declare const l: \"a\"[]; l.map(x => new Set([x]));", .new_expr, 0, "Set<\"a\">");
+    for (declared) |src| try expectNodeDisplay(src, .new_expr, 0, "Map<\"a\", number>");
     // A generic call's literal result and a literal narrowed out of `string`
     // can't be told apart.
-    try expectNodeDisplay("function id<T>(x: T) { return x; } new Set([id(\"a\")]);", .new_expr, 0, "Set");
-    try expectNodeDisplay("function f(x: string) { if (x === \"a\") new Set([x]); }", .new_expr, 0, "Set");
+    try expectNodeDisplay("function id<T>(x: T) { return x; } new Map([[id(\"a\"), 1]]);", .new_expr, 0, "Map");
+    try expectNodeDisplay("function f(x: string) { if (x === \"a\") new Map([[x, 1]]); }", .new_expr, 0, "Map");
+}
+
+test "collection constructors: an array or tuple gives a set its element type, widened" {
+    const strings = [_][]const u8{
+        "new Set([\"a\"]);",
+        "declare const k: \"a\"; new Set([k]);",
+        "declare function f(): \"a\"; new Set([f()]);",
+        "function id<T>(x: T) { return x; } new Set([id(\"a\")]);",
+        "function f(x: string) { if (x === \"a\") new Set([x]); }",
+        "const s: Set<\"a\" | \"b\"> = new Set([\"a\"]);",
+        "declare const t: [\"a\"]; new Set(t);",
+        "export {}; interface Set<T> { extra(): T } new Set([\"a\"]);",
+    };
+    for (strings) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("new Set([1, \"a\"]);", .new_expr, 0, "Set<string | number>");
+    try expectNodeDisplay("new WeakSet([{ a: 1 }]);", .new_expr, 0, "WeakSet<{ a: number; }>");
+}
+
+test "collection constructors: an interface alone keeps inference" {
+    const sources = [_][]const u8{
+        "interface Set<T> { extra(): T } new Set();",
+        "export {}; interface Set<T> { extra(): T } new Set();",
+        "export {}; declare global { interface Set<T> { extra(): T } } new Set();",
+    };
+    for (sources) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<unknown>");
+    try expectNodeDisplay("interface Map<K, V> { extra(): K } new Map([[1, \"a\"]]);", .new_expr, 0, "Map<number, string>");
+    try expectNodeDisplay("export {}; interface Map<K, V> { extra(): K } new Map([[1, \"a\"]]);", .new_expr, 0, "Map<number, string>");
+    try expectNodeDisplay("interface Set { a: 1 } declare var Set: any; new Set();", .new_expr, 0, "Set");
+}
+
+test "collection constructors: a generic callee gives a callback no contextual type" {
+    try expectNodeDisplay("Promise.resolve(1).then(() => new Promise(res => res(1)));", .new_expr, 0, "Promise<unknown>");
+    try expectNodeDisplay("Promise.resolve(1).then(() => { return new Set(); });", .new_expr, 0, "Set<unknown>");
+    try expectNodeDisplay("function f<T>(): Promise<T> { return new Promise(r => {}); }", .new_expr, 0, "Promise<T>");
+}
+
+test "collection constructors: map values of differing function types" {
+    try expectNodeDisplay("new Map([[\"a\", (x: number) => x], [\"b\", () => 1]]);", .new_expr, 0, "Map");
+    try expectNodeDisplay("new Map([[\"a\", () => 1], [\"b\", (x: number) => x]]);", .new_expr, 0, "Map");
 }
 
 test "collection constructors: map entries take the common type" {
@@ -36552,19 +36591,15 @@ test "collection constructors: every array entry is read" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var src: std.ArrayList(u8) = .empty;
-    try src.appendSlice(arena.allocator(), "new Set([");
-    for (0..300) |_| try src.appendSlice(arena.allocator(), "1,");
-    try src.appendSlice(arena.allocator(), "\"a\"]);");
-    try expectNodeDisplay(src.items, .new_expr, 0, "Set<number | string>");
+    try src.appendSlice(arena.allocator(), "new Map([");
+    for (0..300) |_| try src.appendSlice(arena.allocator(), "[1, 1],");
+    try src.appendSlice(arena.allocator(), "[null, 1]]);");
+    try expectNodeDisplay(src.items, .new_expr, 0, "Map<number | null, number>");
 }
 
 test "collection constructors: an annotated executor, an empty WeakMap" {
     try expectNodeDisplay("new Promise((r: (v: number) => void) => r(1));", .new_expr, 0, "Promise");
     try expectNodeDisplay("new WeakMap([]);", .new_expr, 0, "WeakMap<WeakKey, any>");
-}
-
-test "collection constructors: a global augmentation keeps inference" {
-    try expectNodeDisplay("export {}; declare global { interface Set<T> { extra(): T } } new Set([1]);", .new_expr, 0, "Set<number>");
 }
 
 test "collection constructors: a user declaration is not the lib constructor" {
