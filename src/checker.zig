@@ -12018,8 +12018,7 @@ pub const Checker = struct {
         const sig = sigs[0];
         const params_t = self.store.signatureParamsOf(sig);
         if (@as(usize, @intCast(arg_slot)) >= params_t.len) return null;
-        var cb_ty = self.expectedArgType(params_t[@intCast(arg_slot)]);
-        cb_ty = self.instantiateCloned(sig, call_node, cb_ty, true);
+        const cb_ty = self.expectedArgType(params_t[@intCast(arg_slot)]);
         // cb_ty should be a function type — take its param_slot-th param.
         const cb_t = self.store.get(cb_ty);
         if (cb_t.kind != .function_t) return null;
@@ -13541,7 +13540,7 @@ pub const Checker = struct {
         const prefix = self.buildTypeParamsPrefix(tp_start, tp_end) orelse
             return self.store.functionType(sig) catch tymod.ID_UNKNOWN;
         sig.type_param_fp = std.hash.Wyhash.hash(0, prefix);
-        sig.type_params = self.ownTypeParams(tp_start, tp_end);
+        self.setOwnTypeParams(&sig, tp_start, tp_end);
         const ty = self.store.functionType(sig) catch {
             self.gpa.free(prefix);
             return tymod.ID_UNKNOWN;
@@ -13554,9 +13553,10 @@ pub const Checker = struct {
         return ty;
     }
 
-    /// The `Signature.type_params` of the declarations at [tp_start, tp_end).
-    fn ownTypeParams(self: *Checker, tp_start: u32, tp_end: u32) tymod.TypeIdList {
-        if (tp_start >= tp_end or tp_end > self.ast_ref.extra_data.len) return .empty;
+    /// Record the declarations at [tp_start, tp_end) as `sig`'s own type
+    /// parameters.
+    fn setOwnTypeParams(self: *Checker, sig: *tymod.Signature, tp_start: u32, tp_end: u32) void {
+        if (tp_start >= tp_end or tp_end > self.ast_ref.extra_data.len) return;
         self.type_pos_depth += 1;
         defer self.type_pos_depth -= 1;
         var buf: [2 * max_cloned_tps]TypeId = undefined;
@@ -13564,22 +13564,110 @@ pub const Checker = struct {
         for (self.ast_ref.extra_data[tp_start..tp_end]) |raw| {
             const tp: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
-            if (n == buf.len) return .empty;
+            if (n == buf.len) return;
             const d = self.ast_ref.nodeData(tp);
             const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
             const constraint = if (d.lhs == .none) TypeId.none else self.resolveTypeNode(d.lhs);
             const default = if (d.rhs == .none) TypeId.none else self.resolveTypeNode(d.rhs);
-            buf[n] = self.store.typeParam(name, constraint) catch return .empty;
+            buf[n] = self.store.typeParam(name, constraint) catch return;
             buf[n + 1] = default;
             n += 2;
+            if (self.typeParamIsConst(tp) or !self.signatureIsPlain(tp) or
+                (d.lhs != .none and !self.typeNodeIsPlain(d.lhs, 0)) or
+                (d.rhs != .none and !self.typeNodeIsPlain(d.rhs, 0))) sig.never_instantiate = true;
         }
-        return self.store.appendTypeIds(buf[0..n]) catch .empty;
+        sig.type_params = self.store.appendTypeIds(buf[0..n]) catch .empty;
+    }
+
+    /// Whether the signature declaring `tp_node` is written only with types
+    /// that resolve without losing anything.  A conditional, indexed access or
+    /// utility type resolves here to something simpler, such as a bare `T`,
+    /// that would be instantiated to the wrong answer.
+    fn signatureIsPlain(self: *Checker, tp_node: NodeIndex) bool {
+        const owner = self.typeParamOwnerOf(tp_node);
+        if (owner == 0 or owner == tp_node.toInt()) return false;
+        const node: NodeIndex = @fromBackingInt(@intCast(owner));
+        const d = self.ast_ref.nodeData(node);
+        var start: u32 = 0;
+        var end: u32 = 0;
+        var ret: NodeIndex = .none;
+        switch (self.ast_ref.nodeTag(node)) {
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .ts_declare_function, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => {
+                const f = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                start = f.params;
+                end = f.params_end;
+                ret = f.return_type;
+            },
+            .ts_function_type => {
+                const f = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
+                start = f.params;
+                end = f.params_end;
+                ret = f.body;
+            },
+            .arrow_fn, .async_arrow_fn => {
+                const f = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
+                start = f.params_start;
+                end = f.params_end;
+                ret = f.return_type;
+            },
+            .method_def => {
+                const f = self.ast_ref.extraData(ast.MethodData, @backingInt(d.rhs));
+                start = f.params_start;
+                end = f.params_end;
+                ret = f.return_type;
+            },
+            .ts_method_signature, .ts_call_signature => {
+                const f = self.ast_ref.extraData(ast.InterfaceSigData, @backingInt(d.lhs));
+                start = f.params_start;
+                end = f.params_end;
+                ret = f.return_type;
+            },
+            else => return false,
+        }
+        if (start > end or end > self.ast_ref.extra_data.len) return false;
+        for (self.ast_ref.extra_data[start..end]) |raw| {
+            const annotation = self.paramAnnotationNode(@fromBackingInt(@intCast(raw))) orelse continue;
+            if (!self.typeNodeIsPlain(annotation, 0)) return false;
+        }
+        if (ret != .none and self.ast_ref.nodeTag(ret) == .ts_type_annotation) ret = self.ast_ref.nodeData(ret).lhs;
+        return ret == .none or self.typeNodeIsPlain(ret, 0);
+    }
+
+    fn typeNodeIsPlain(self: *Checker, node: NodeIndex, depth: u8) bool {
+        if (depth > 8 or node == .none) return false;
+        const d = self.ast_ref.nodeData(node);
+        const members = switch (self.ast_ref.nodeTag(node)) {
+            .string_literal, .number_literal, .boolean_literal, .bigint_literal, .null_literal => return true,
+            .ts_array_type, .ts_parenthesized_type => return self.typeNodeIsPlain(d.lhs, depth + 1),
+            // Also `readonly T[]`, but not `keyof T`.
+            .ts_keyof_type => return std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node)), "readonly") and
+                self.typeNodeIsPlain(d.lhs, depth + 1),
+            .ts_type_reference => blk: {
+                if (d.rhs == .none) return true;
+                if (!builtin_containers.has(self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node)))) return false;
+                const range = self.safeSubRange(d.rhs) orelse return false;
+                if (range.start > range.end or range.end > self.ast_ref.extra_data.len) return false;
+                break :blk self.ast_ref.extra_data[range.start..range.end];
+            },
+            .ts_union_type, .ts_intersection_type, .ts_tuple_type, .ts_type_literal => self.directRange(d.lhs, d.rhs) orelse return false,
+            .ts_property_signature => return d.rhs != .none and self.typeNodeIsPlain(
+                if (self.ast_ref.nodeTag(d.rhs) == .ts_type_annotation) self.ast_ref.nodeData(d.rhs).lhs else d.rhs,
+                depth + 1,
+            ),
+            else => return false,
+        };
+        for (members) |raw| {
+            if (!self.typeNodeIsPlain(@fromBackingInt(@intCast(raw)), depth + 1)) return false;
+        }
+        return true;
     }
 
     const max_cloned_tps = 8;
+    const max_cloned_params = 16;
 
-    /// Type arguments for a signature cloned from another module, matched
-    /// structurally from the argument types.
+    /// Type arguments for a signature cloned from another module.  They are
+    /// given only where the arguments settle them exactly; everywhere else the
+    /// signature stays uninstantiated.
     const ClonedInference = struct {
         count: usize = 0,
         names: [max_cloned_tps][]const u8 = undefined,
@@ -13593,6 +13681,15 @@ pub const Checker = struct {
             }
             return null;
         }
+
+        /// Whether one of the names occurs as a word in `text`.
+        fn namedIn(inf: *const ClonedInference, text: []const u8) bool {
+            var words = std.mem.tokenizeAny(u8, text, " \t\n<>[](){}|&,.:;?=+-*/!`'\"");
+            while (words.next()) |word| {
+                if (inf.indexOf(word) != null) return true;
+            }
+            return false;
+        }
     };
 
     fn nakedOwnParam(self: *Checker, id: TypeId, inf: *const ClonedInference) ?usize {
@@ -13604,126 +13701,286 @@ pub const Checker = struct {
         };
     }
 
-    fn mentionsOwnParam(self: *Checker, id: TypeId, inf: *const ClonedInference, idx: ?usize, depth: u8) bool {
-        if (self.nakedOwnParam(id, inf)) |i| return idx == null or idx.? == i;
-        if (depth > 6) return false;
+    const ClonedScan = enum {
+        /// A type parameter or named type spelled like one of `inf`'s.
+        own_name,
+        /// In a signature: a generic signature inside it, or a type parameter
+        /// that is not one of `inf`'s.
+        foreign_param,
+        literal,
+        enum_member,
+    };
+
+    /// Whether `what` occurs anywhere in `id`.  Answers true when `budget` or
+    /// the depth limit runs out, so that an unread type is never trusted.
+    fn scanCloned(self: *Checker, id: TypeId, what: ClonedScan, inf: *const ClonedInference, depth: u8, budget: *u16) bool {
+        if (id == .none) return false;
+        if (depth > 8 or budget.* == 0) return true;
+        budget.* -= 1;
         const t = self.store.get(id);
-        switch (t.kind) {
-            .array_t, .readonly_array_t, .rest_t, .tuple_t, .union_t, .intersection_t, .type_ref => {
-                for (self.store.idsOf(t.list_data)) |m| {
-                    if (self.mentionsOwnParam(m, inf, idx, depth + 1)) return true;
+        switch (what) {
+            .own_name => if (switch (t.kind) {
+                .string_literal, .number_literal, .bigint_literal, .boolean_literal => false,
+                else => inf.namedIn(t.name) or inf.namedIn(t.alias_name) or inf.namedIn(t.display_name),
+            }) return true,
+            .foreign_param => if (t.kind == .type_param and inf.indexOf(t.name) == null) return true,
+            .literal => switch (t.kind) {
+                .string_literal, .number_literal, .bigint_literal, .boolean_literal => return true,
+                else => {},
+            },
+            // An imported member is a reference spelled `E.A`.
+            .enum_member => if (t.enum_name.len > 0 or
+                (t.kind == .type_ref and std.mem.indexOfScalar(u8, t.name, '.') != null)) return true,
+        }
+        for (self.store.idsOf(t.list_data)) |m| {
+            if (self.scanCloned(m, what, inf, depth + 1, budget)) return true;
+        }
+        for (self.store.idsOf(t.alias_args)) |m| {
+            if (self.scanCloned(m, what, inf, depth + 1, budget)) return true;
+        }
+        for (self.store.propsOf(t.object_props)) |p| {
+            if (self.scanCloned(p.type_id, what, inf, depth + 1, budget)) return true;
+        }
+        for (self.store.signaturesOf(t.signatures)) |sg| {
+            if (what == .foreign_param and (sg.type_param_fp != 0 or sg.type_params.len() > 0)) return true;
+            if (what == .own_name) {
+                for (self.store.idsOf(sg.type_params)) |tp| {
+                    if (self.scanCloned(tp, what, inf, depth + 1, budget)) return true;
                 }
-            },
-            .object_t => for (self.store.propsOf(t.object_props)) |p| {
-                if (self.mentionsOwnParam(p.type_id, inf, idx, depth + 1)) return true;
-            },
-            .function_t => for (self.store.signaturesOf(t.signatures)) |sg| {
-                for (self.store.signatureParamsOf(sg)) |p| {
-                    if (self.mentionsOwnParam(p, inf, idx, depth + 1)) return true;
-                }
-                if (self.mentionsOwnParam(sg.return_type, inf, idx, depth + 1)) return true;
-            },
-            else => {},
+            }
+            for (self.store.signatureParamsOf(sg)) |p| {
+                if (self.scanCloned(p, what, inf, depth + 1, budget)) return true;
+            }
+            if (self.scanCloned(sg.return_type, what, inf, depth + 1, budget)) return true;
+            if (self.scanCloned(sg.predicate_target, what, inf, depth + 1, budget)) return true;
         }
         return false;
     }
 
-    /// Bind `inf`'s parameters found in `param` from the matching parts of
-    /// `arg`.  Adds no types while it holds store slices, except in the tuple
-    /// and union cases, which copy first.  Two different candidates give `any`.
-    fn matchClonedParam(self: *Checker, param: TypeId, arg: TypeId, inf: *ClonedInference, keep_literal: *const [max_cloned_tps]bool, depth: u8) void {
-        if (depth > 6) return;
-        if (self.nakedOwnParam(param, inf)) |i| {
-            if (self.mentionsOwnParam(arg, inf, null, 0)) return;
-            const cand = if (keep_literal[i]) arg else self.widenLiteral(arg);
-            const prev = inf.bindings[i];
-            if (prev == .none) {
-                inf.bindings[i] = cand;
-            } else if (!prev.eq(cand)) {
-                const w = self.widenLiteral(prev);
-                inf.bindings[i] = if (w.eq(self.widenLiteral(cand))) w else tymod.ID_ANY;
-            }
-            return;
+    const builtin_containers = std.StaticStringMap(void).initComptime(.{
+        .{"Array"},         .{"ReadonlyArray"},         .{"Promise"},
+        .{"PromiseLike"},   .{"Set"},                   .{"ReadonlySet"},
+        .{"Map"},           .{"ReadonlyMap"},           .{"WeakSet"},
+        .{"WeakMap"},       .{"Iterable"},              .{"Iterator"},
+        .{"AsyncIterable"}, .{"IterableIterator"},      .{"Generator"},
+    });
+
+    /// Whether an array or object literal holds a value of a literal type that
+    /// is not written there, or an enum member.  Its own type widens those,
+    /// which is wrong for a declared literal type.
+    fn hidesLiteral(self: *Checker, node: NodeIndex, inf: *const ClonedInference, depth: u8) bool {
+        if (depth > 6) return true;
+        const d = self.ast_ref.nodeData(node);
+        switch (self.ast_ref.nodeTag(node)) {
+            .number_literal, .string_literal, .boolean_literal, .bigint_literal => return false,
+            .grouping_expr => return self.hidesLiteral(d.lhs, inf, depth + 1),
+            .array_literal, .object_literal => {
+                const elements = self.directRange(d.lhs, d.rhs) orelse return true;
+                for (elements) |raw| {
+                    const el: NodeIndex = @fromBackingInt(@intCast(raw));
+                    if (el == .none) return true;
+                    const value = switch (self.ast_ref.nodeTag(el)) {
+                        .property => self.ast_ref.nodeData(el).rhs,
+                        .shorthand_property => self.ast_ref.nodeData(el).lhs,
+                        .computed_property, .spread_element => return true,
+                        else => el,
+                    };
+                    if (self.hidesLiteral(value, inf, depth + 1)) return true;
+                }
+                return false;
+            },
+            else => {
+                const ty = self.typeOf(node);
+                return self.clonedHas(ty, .literal, inf) or self.clonedHas(ty, .enum_member, inf);
+            },
         }
-        const p = self.store.get(param).*;
-        const a = self.store.get(arg).*;
+    }
+
+    fn clonedHas(self: *Checker, id: TypeId, what: ClonedScan, inf: *const ClonedInference) bool {
+        var budget: u16 = 512;
+        return self.scanCloned(id, what, inf, 0, &budget);
+    }
+
+    const ClonedSite = struct { index: usize, candidate: TypeId };
+
+    /// The one type parameter `param` mentions and what `arg` has in its place,
+    /// for `T`, `T[]`, `{ p: T }` and `Name<T>`.  Null for any other shape.
+    fn clonedSite(self: *Checker, param: TypeId, arg: TypeId, inf: *const ClonedInference) ?ClonedSite {
+        if (self.nakedOwnParam(param, inf)) |i| return .{ .index = i, .candidate = arg };
+        const p = self.store.get(param);
+        const a = self.store.get(arg);
         switch (p.kind) {
-            .array_t, .readonly_array_t, .rest_t => {
-                if (p.list_data.len() == 0) return;
-                const elem = self.store.idsOf(p.list_data)[0];
-                switch (a.kind) {
-                    .array_t, .readonly_array_t, .tuple_t => {
-                        var i: u32 = 0;
-                        while (i < a.list_data.len()) : (i += 1) {
-                            self.matchClonedParam(elem, self.store.idsOf(a.list_data)[i], inf, keep_literal, depth + 1);
-                        }
-                    },
-                    else => {},
-                }
+            .array_t, .readonly_array_t => {
+                if (a.kind != .array_t and !(a.kind == .readonly_array_t and p.kind == .readonly_array_t)) return null;
+                if (p.list_data.len() != 1 or a.list_data.len() != 1) return null;
+                const i = self.nakedOwnParam(self.store.idsOf(p.list_data)[0], inf) orelse return null;
+                return .{ .index = i, .candidate = self.store.idsOf(a.list_data)[0] };
             },
-            .tuple_t, .type_ref => {
-                if (p.kind != a.kind or p.list_data.len() != a.list_data.len()) return;
-                if (p.kind == .type_ref and !std.mem.eql(u8, p.name, a.name)) return;
-                var i: u32 = 0;
-                while (i < p.list_data.len()) : (i += 1) {
-                    self.matchClonedParam(self.store.idsOf(p.list_data)[i], self.store.idsOf(a.list_data)[i], inf, keep_literal, depth + 1);
-                }
-            },
-            .union_t => {
-                // `T | null`: the argument's other members bind `T`.
-                var naked: ?TypeId = null;
-                var i: u32 = 0;
-                while (i < p.list_data.len()) : (i += 1) {
-                    const m = self.store.idsOf(p.list_data)[i];
-                    if (self.nakedOwnParam(m, inf) != null) {
-                        if (naked != null) return;
-                        naked = m;
-                    } else if (self.mentionsOwnParam(m, inf, null, 0)) return;
-                }
-                const target = naked orelse return;
-                var rest: [16]TypeId = undefined;
-                var n: usize = 0;
-                const own: []const TypeId = if (a.kind == .union_t) self.store.idsOf(a.list_data) else &.{arg};
-                for (own) |m| {
-                    const listed = for (self.store.idsOf(p.list_data)) |pm| {
-                        if (pm.eq(m)) break true;
-                    } else false;
-                    if (listed) continue;
-                    if (n == rest.len) return;
-                    rest[n] = m;
-                    n += 1;
-                }
-                if (n == 0) return;
-                const u = if (n == 1) rest[0] else self.store.unionOf(rest[0..n]) catch return;
-                self.matchClonedParam(target, u, inf, keep_literal, depth + 1);
+            .type_ref => {
+                if (a.kind != .type_ref or !std.mem.eql(u8, p.name, a.name)) return null;
+                if (p.list_data.len() != 1 or a.list_data.len() != 1) return null;
+                const i = self.nakedOwnParam(self.store.idsOf(p.list_data)[0], inf) orelse return null;
+                return .{ .index = i, .candidate = self.store.idsOf(a.list_data)[0] };
             },
             .object_t => {
-                if (a.kind != .object_t) return;
-                var i: u32 = 0;
-                while (i < p.object_props.len()) : (i += 1) {
-                    const pp = self.store.propsOf(p.object_props)[i];
-                    for (self.store.propsOf(a.object_props)) |ap| {
-                        if (!std.mem.eql(u8, ap.name, pp.name)) continue;
-                        self.matchClonedParam(pp.type_id, ap.type_id, inf, keep_literal, depth + 1);
-                        break;
-                    }
-                }
+                if (a.kind != .object_t or p.object_props.len() != 1 or a.object_props.len() != 1) return null;
+                if (p.signatures.len() != 0 or a.signatures.len() != 0) return null;
+                const pp = self.store.propsOf(p.object_props)[0];
+                const ap = self.store.propsOf(a.object_props)[0];
+                if (ap.optional or !std.mem.eql(u8, pp.name, ap.name)) return null;
+                const i = self.nakedOwnParam(pp.type_id, inf) orelse return null;
+                return .{ .index = i, .candidate = ap.type_id };
             },
-            .function_t => {
-                if (a.kind != .function_t or p.signatures.len() == 0 or a.signatures.len() == 0) return;
-                const ps = self.store.signaturesOf(p.signatures)[0];
-                const as = self.store.signaturesOf(a.signatures)[0];
-                var i: u32 = 0;
-                while (i < @min(ps.params_end - ps.params_start, as.params_end - as.params_start)) : (i += 1) {
-                    const ap = self.store.signatureParamsOf(as)[i];
-                    // An untyped callback parameter is no inference site.
-                    if (tymod.isAny(&self.store, ap)) continue;
-                    self.matchClonedParam(self.store.signatureParamsOf(ps)[i], ap, inf, keep_literal, depth + 1);
-                }
-                self.matchClonedParam(ps.return_type, as.return_type, inf, keep_literal, depth + 1);
-            },
-            else => {},
+            else => return null,
         }
+    }
+
+    /// Whether nothing around `call` can steer what it infers: a statement, the
+    /// object of a member access, or the initializer of an unannotated name.
+    fn callHasNoContext(self: *Checker, call: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        if (call.toInt() >= parents.len) return false;
+        const parent: NodeIndex = @fromBackingInt(@intCast(parents[call.toInt()]));
+        if (parent == .none) return false;
+        const d = self.ast_ref.nodeData(parent);
+        return switch (self.ast_ref.nodeTag(parent)) {
+            .expression_stmt => true,
+            .member_expr, .optional_member_expr => d.lhs == call,
+            .declarator => d.lhs != .none and self.ast_ref.nodeTag(d.lhs) == .identifier and
+                self.ast_ref.nodeData(d.lhs).rhs == .none,
+            else => false,
+        };
+    }
+
+    /// Match `sig`'s own type parameters against the arguments of `call`, or
+    /// null where the answer would be a guess.
+    fn inferCloned(self: *Checker, sig: tymod.Signature, call: NodeIndex) ?ClonedInference {
+        if (!sig.cloned or sig.never_instantiate or sig.type_params.len() == 0) return null;
+        const callee = self.ast_ref.nodeData(call).lhs;
+        if (callee == .none or self.ast_ref.nodeTag(callee) == .ts_instantiation_expr) return null;
+        const parents = self.semantic.parent_indices;
+        if (call.toInt() < parents.len) {
+            const parent: NodeIndex = @fromBackingInt(@intCast(parents[call.toInt()]));
+            if (parent != .none and self.ast_ref.nodeTag(parent) == .ts_instantiation_expr) return null;
+        }
+        var inf: ClonedInference = .{};
+        var i: u32 = 0;
+        while (i + 1 < sig.type_params.len()) : (i += 2) {
+            const tp = self.store.get(self.store.idsOf(sig.type_params)[i]);
+            inf.names[inf.count] = tp.name;
+            inf.constraints[inf.count] = if (tp.list_data.len() > 0) self.store.idsOf(tp.list_data)[0] else .none;
+            inf.defaults[inf.count] = self.store.idsOf(sig.type_params)[i + 1];
+            inf.count += 1;
+        }
+        // Copied: typing the arguments grows the store's pools.
+        var params: [max_cloned_params]TypeId = undefined;
+        var optional: [max_cloned_params]bool = @splat(false);
+        const own = self.store.signatureParamsOf(sig);
+        const args = self.callArguments(call);
+        if (own.len > params.len or args.len > max_cloned_params) return null;
+        @memcpy(params[0..own.len], own);
+        const opts = self.store.signatureParamOptionalsOf(sig);
+        @memcpy(optional[0..@min(opts.len, own.len)], opts[0..@min(opts.len, own.len)]);
+        const ret = sig.return_type;
+        if (self.clonedHas(ret, .foreign_param, &inf)) return null;
+        for (params[0..own.len]) |p| {
+            if (self.clonedHas(p, .foreign_param, &inf)) return null;
+        }
+        const no_context = self.callHasNoContext(call);
+        var sites: [max_cloned_tps]u8 = @splat(0);
+        var repeatable: [max_cloned_tps]bool = @splat(true);
+        for (args, 0..) |raw, ai| {
+            var arg: NodeIndex = @fromBackingInt(@intCast(raw));
+            const is_rest = sig.rest_param_index != 0xFFFF and ai >= sig.rest_param_index;
+            const pi = if (is_rest) sig.rest_param_index else ai;
+            const spread = self.ast_ref.nodeTag(arg) == .spread_element;
+            if (spread) {
+                if (!is_rest) return null;
+                arg = self.ast_ref.nodeData(arg).lhs;
+            }
+            while (self.ast_ref.nodeTag(arg) == .grouping_expr) arg = self.ast_ref.nodeData(arg).lhs;
+            switch (self.ast_ref.nodeTag(arg)) {
+                .array_literal, .object_literal => if (self.hidesLiteral(arg, &inf, 0)) return null,
+                else => {},
+            }
+            var arg_ty = self.typeOf(arg);
+            // A name the argument shares with a callee parameter would be
+            // substituted along with it.
+            if (self.clonedHas(arg_ty, .own_name, &inf)) return null;
+            if (pi >= own.len) continue;
+            var pt = params[pi];
+            if (!self.clonedHas(pt, .own_name, &inf)) continue;
+            if (is_rest) {
+                // Only `...xs: T[]`; a naked or tuple rest gathers a tuple.
+                const r = self.store.get(pt);
+                if (r.kind != .array_t or r.list_data.len() != 1) return null;
+                pt = self.store.idsOf(r.list_data)[0];
+                if (self.nakedOwnParam(pt, &inf) == null) return null;
+                if (spread) {
+                    const s = self.store.get(arg_ty);
+                    if (s.kind != .array_t or s.list_data.len() != 1) return null;
+                    arg_ty = self.store.idsOf(s.list_data)[0];
+                }
+            }
+            const site = self.clonedSite(pt, arg_ty, &inf) orelse return null;
+            const k = site.index;
+            var cand = site.candidate;
+            if (self.clonedHas(cand, .enum_member, &inf)) return null;
+            // An omitted optional value is not part of what `x?: T` infers.
+            if (optional[pi] and self.typeContainsUndefined(cand)) return null;
+            const naked = self.nakedOwnParam(pt, &inf) != null;
+            const has_literal = self.clonedHas(cand, .literal, &inf);
+            const constraint = inf.constraints[k];
+            if (constraint != .none) {
+                switch (self.store.get(constraint).kind) {
+                    .string, .number, .boolean, .bigint, .symbol => {},
+                    else => return null,
+                }
+                if (!cand.eq(constraint)) return null;
+            }
+            const is_result = self.nakedOwnParam(ret, &inf) == k;
+            const written = switch (self.ast_ref.nodeTag(arg)) {
+                .number_literal, .string_literal, .boolean_literal, .bigint_literal => true,
+                else => false,
+            };
+            if (!no_context and !(written and naked and is_result)) {
+                switch (self.ast_ref.nodeTag(arg)) {
+                    .array_literal, .object_literal => return null,
+                    else => if (written or has_literal) return null,
+                }
+            }
+            // A literal stays one where the parameter is the result, and widens
+            // otherwise only where it was written at the call: a declared
+            // literal type keeps itself, and the two look alike here.
+            if (has_literal) {
+                const ret_t = self.store.get(ret);
+                const keeps = is_result or
+                    ((ret_t.kind == .union_t or ret_t.kind == .intersection_t) and for (self.store.idsOf(ret_t.list_data)) |m| {
+                        if (self.nakedOwnParam(m, &inf) == k) break true;
+                    } else false);
+                if (!keeps) {
+                    if (!written or !naked) return null;
+                    cand = self.widenLiteral(cand);
+                }
+            }
+            // Several values must all be the same plain type.
+            if (has_literal or spread) repeatable[k] = false;
+            sites[k] +|= 1;
+            if (sites[k] > 1 and (!repeatable[k] or !inf.bindings[k].eq(cand))) return null;
+            inf.bindings[k] = cand;
+        }
+        for (0..inf.count) |k| {
+            if (inf.bindings[k] != .none) continue;
+            if (!no_context) return null;
+            const fallback = if (inf.defaults[k] != .none) inf.defaults[k] else inf.constraints[k];
+            // A default may name a parameter of the enclosing declaration.
+            if (fallback != .none and self.clonedHas(fallback, .foreign_param, &inf)) return null;
+            inf.bindings[k] = if (fallback == .none)
+                tymod.ID_UNKNOWN
+            else
+                self.substituteTypeId(fallback, inf.names[0..k], inf.bindings[0..k]);
+        }
+        return inf;
     }
 
     fn widenLiteral(self: *Checker, id: TypeId) TypeId {
@@ -13736,81 +13993,12 @@ pub const Checker = struct {
         };
     }
 
-    /// Match `sig`'s own type parameters against the arguments of `call`.
-    /// `skip_context_sensitive` leaves out callbacks still waiting on the
-    /// answer for their parameter types.
-    fn inferCloned(self: *Checker, sig: tymod.Signature, call: NodeIndex, skip_context_sensitive: bool) ?ClonedInference {
-        if (!sig.cloned) return null;
-        var inf: ClonedInference = .{};
-        var keep_literal: [max_cloned_tps]bool = @splat(false);
-        var i: u32 = 0;
-        while (i + 1 < sig.type_params.len() and inf.count < max_cloned_tps) : (i += 2) {
-            const tp_id = self.store.idsOf(sig.type_params)[i];
-            const tp = self.store.get(tp_id);
-            inf.names[inf.count] = tp.name;
-            inf.constraints[inf.count] = if (tp.list_data.len() > 0) self.store.idsOf(tp.list_data)[0] else .none;
-            inf.defaults[inf.count] = self.store.idsOf(sig.type_params)[i + 1];
-            inf.count += 1;
-        }
-        // A literal stays one when the parameter is the result itself or is
-        // constrained to a primitive.
-        for (0..inf.count) |k| {
-            const ret = self.store.get(sig.return_type);
-            keep_literal[k] = self.nakedOwnParam(sig.return_type, &inf) == k or
-                (ret.kind == .union_t and for (self.store.idsOf(ret.list_data)) |m| {
-                    if (self.nakedOwnParam(m, &inf) == k) break true;
-                } else false) or
-                (inf.constraints[k] != .none and switch (self.store.get(inf.constraints[k]).kind) {
-                    .string, .number, .boolean, .bigint, .union_t => true,
-                    else => false,
-                });
-        }
-        // Copied: typing the arguments grows the store's pools.
-        var params: [16]TypeId = undefined;
-        const own = self.store.signatureParamsOf(sig);
-        const np = @min(own.len, params.len);
-        @memcpy(params[0..np], own[0..np]);
-        var unread: [max_cloned_tps]bool = @splat(false);
-        for (self.callArguments(call), 0..) |raw, ai| {
-            const arg: NodeIndex = @fromBackingInt(@intCast(raw));
-            const is_rest = sig.rest_param_index != 0xFFFF and ai >= sig.rest_param_index;
-            const pi = if (is_rest) sig.rest_param_index else ai;
-            if (pi >= np) continue;
-            var pt = params[pi];
-            if (is_rest) {
-                const r = self.store.get(pt);
-                if ((r.kind == .array_t or r.kind == .rest_t) and r.list_data.len() > 0) pt = self.store.idsOf(r.list_data)[0];
-            }
-            if (!self.mentionsOwnParam(pt, &inf, null, 0)) continue;
-            const sensitive = self.argIsContextSensitiveFn(arg);
-            // A spread types as its element, which only a rest parameter takes.
-            if ((is_rest or self.ast_ref.nodeTag(arg) != .spread_element) and !(sensitive and skip_context_sensitive)) {
-                self.matchClonedParam(pt, self.typeOf(arg), &inf, &keep_literal, 0);
-            }
-            for (0..inf.count) |k| {
-                if (inf.bindings[k] == .none and self.mentionsOwnParam(pt, &inf, k, 0)) unread[k] = true;
-            }
-        }
-        for (0..inf.count) |k| {
-            // An argument that could have told us but did not: `any`, not a guess.
-            if (inf.bindings[k] != .none) continue;
-            if (unread[k]) {
-                inf.bindings[k] = tymod.ID_ANY;
-                continue;
-            }
-            const fallback = if (inf.defaults[k] != .none) inf.defaults[k] else inf.constraints[k];
-            inf.bindings[k] = if (fallback == .none)
-                tymod.ID_UNKNOWN
-            else
-                self.substituteTypeId(fallback, inf.names[0..k], inf.bindings[0..k]);
-        }
-        return inf;
-    }
-
-    /// `ty` as `sig`, a signature from another module, has it at this call.
-    fn instantiateCloned(self: *Checker, sig: tymod.Signature, call: NodeIndex, ty: TypeId, skip_context_sensitive: bool) TypeId {
-        const inf = self.inferCloned(sig, call, skip_context_sensitive) orelse return ty;
-        return self.substituteTypeId(ty, inf.names[0..inf.count], inf.bindings[0..inf.count]);
+    /// The return type of `sig`, a signature from another module, at this call.
+    fn instantiateCloned(self: *Checker, sig: tymod.Signature, call: NodeIndex) TypeId {
+        const inf = self.inferCloned(sig, call) orelse return sig.return_type;
+        const out = self.substituteTypeId(sig.return_type, inf.names[0..inf.count], inf.bindings[0..inf.count]);
+        // Substitution has size limits of its own; a half-done result is no answer.
+        return if (self.clonedHas(out, .own_name, &inf)) sig.return_type else out;
     }
 
     /// Fingerprint of a function's type-parameter prefix (0 when none), for
@@ -14155,7 +14343,7 @@ pub const Checker = struct {
         for (sig_buf[0..sig_count], tp_buf[0..sig_count]) |*s, tp| {
             if (tp.start < tp.end) {
                 s.type_param_fp = self.typeParamsFingerprint(tp.start, tp.end);
-                s.type_params = self.ownTypeParams(tp.start, tp.end);
+                self.setOwnTypeParams(s, tp.start, tp.end);
             }
         }
         const sig_list = self.store.appendSignatures(sig_buf[0..sig_count]) catch return null;
@@ -14229,7 +14417,7 @@ pub const Checker = struct {
         for (sig_buf[0..sig_count], tp_buf[0..sig_count]) |*s, tp| {
             if (tp.start < tp.end) {
                 s.type_param_fp = self.typeParamsFingerprint(tp.start, tp.end);
-                s.type_params = self.ownTypeParams(tp.start, tp.end);
+                self.setOwnTypeParams(s, tp.start, tp.end);
             }
         }
         const sig_list = self.store.appendSignatures(sig_buf[0..sig_count]) catch return null;
@@ -15555,7 +15743,7 @@ pub const Checker = struct {
         const list = self.store.appendObjectProps(props_buf[0..prop_count]) catch return tymod.ID_UNKNOWN;
         const sig_list = if (sig_count == 0) tymod.SignatureList.empty else blk: {
             for (sig_buf[0..sig_count], sig_tp_buf[0..sig_count]) |*sg, tp| {
-                if (tp.start < tp.end) sg.type_params = self.ownTypeParams(tp.start, tp.end);
+                if (tp.start < tp.end) self.setOwnTypeParams(sg, tp.start, tp.end);
             }
             const sl = self.store.appendSignatures(sig_buf[0..sig_count]) catch break :blk tymod.SignatureList.empty;
             for (sig_tp_buf[0..sig_count], 0..) |tp, i| {
@@ -23347,7 +23535,7 @@ pub const Checker = struct {
                 };
                 if (best_opt) |best| {
                     const picked = self.store.signaturesOf(sig_range)[best];
-                    result = self.instantiateCloned(picked, node, picked.return_type, false);
+                    result = self.instantiateCloned(picked, node);
                 } else {
                     // No overload matched the argument types — return `any` so the
                     // call site is a gap rather than a wrong concrete type.
@@ -34145,13 +34333,6 @@ pub const Checker = struct {
             if (n == 0) return null;
             if (n == 1) return self.nonNullExpected(buf[0]);
             return self.nonNullExpected(self.store.unionOf(buf[0..n]) catch return null);
-        }
-        if (sigs[0].cloned) {
-            const sig = sigs[0];
-            const own = self.store.signatureParamsOf(sig);
-            if (ai >= own.len) return null;
-            const inst = self.instantiateCloned(sig, call_node, own[ai], true);
-            return self.nonNullExpected(self.expectedArgType(inst));
         }
         const params = self.store.signatureParamsOf(sigs[0]);
         if (ai >= params.len) return null;

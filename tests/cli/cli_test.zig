@@ -201,13 +201,13 @@ test "types: imported generic signatures are instantiated at the call (#114)" {
         \\
     , &.{
         "a : string",        "b : 1",       "d : \"p\"",  "e : [number, number]",
-        "f : string",        "x : number",  "g : number", "h : string[]",
-        "k : string",        "l : string",  "m : number", "n : 2",
+        "f : string",        "g : number", "h : string[]",
+        "k : T",             "l : string",  "m : number", "n : 2",
         "o : string",        "p : string",  "q : 4",      "r : 5",
     });
 }
 
-test "types: what an imported generic call cannot infer is any or unknown, never a parameter (#114)" {
+test "types: an imported generic call that cannot be inferred answers as declared (#114)" {
     try expectImportedTypes(
         \\export interface I {
         \\    same<T>(a: T, b: T): T;
@@ -227,7 +227,291 @@ test "types: what an imported generic call cannot infer is any or unknown, never
         \\const d = i.plain(1);
         \\const e = l.same(2, 2);
         \\
-    , &.{ "a : any", "b : any", "i.none() : unknown", "d : string", "e : 2" });
+    , &.{ "a : T", "b : T", "i.none() : unknown", "d : string", "e : 2" });
+}
+
+test "types: an imported generic call is instantiated only when the arguments settle it (#114)" {
+    // Each value is tsc's, or what the uninstantiated signature answers where
+    // inference would have to guess.
+    try expectImportedTypes(
+        \\export enum E { A, B }
+        \\export interface H { h: number }
+        \\export interface Box<T> { v: T }
+        \\export type Fn<T> = (x: T) => void;
+        \\export type El<T> = T extends (infer U)[] ? U : T;
+        \\export interface I {
+        \\    inner<T>(x: T): <T>(y: T) => T[];
+        \\    innerApply<T>(x: T): { f<T>(y: T): T };
+        \\    same<T>(a: T, b: T): T;
+        \\    id<T>(x: T): T;
+        \\    box<T>(x: T): { v: T };
+        \\    arr<T>(x: T): T[];
+        \\    first<T>(x: T[]): T;
+        \\    wrapArr<T>(x: T[]): T[];
+        \\    unbox<T>(x: { v: T }): T;
+        \\    named<T>(x: Box<T>): T;
+        \\    tup<T extends unknown[]>(...a: T): T;
+        \\    rtup<T>(...a: T): T;
+        \\    curry<A extends unknown[], R>(f: (...a: A) => R): (...a: A) => R;
+        \\    ro<const T>(x: T): T;
+        \\    make<T>(): T[];
+        \\    dflt<T = number>(): { v: T };
+        \\    prio<T>(a: T, f: (x: T) => T): T;
+        \\    keys<T, K extends keyof T>(o: T, ks: K[]): Pick<T, K>;
+        \\    str<T extends string>(x?: T): T;
+        \\    opt<T>(x?: T): T;
+        \\    orUndef<T>(x: T | undefined): T;
+        \\    pair<T, U = T>(x: T): [T, U];
+        \\    map<T, U>(x: T, f: (t: T) => U): U;
+        \\    rest<T>(...xs: T[]): T[];
+        \\    orNull<T>(x: T | null): T;
+        \\    el<T>(x: T): El<T>;
+        \\    two<T, U>(a: T, b: U): [T, U];
+        \\    num<T extends number>(x: T): T[];
+        \\}
+        \\export interface G<S> { m<T>(x: T): [S, T] }
+        \\export class C { box<T>(x: T): { v: T } { return { v: x }; } }
+        \\export function fn<T>(x: T): { v: T } { return { v: x }; }
+        \\export const arrow = <T>(x: T): T => x;
+        \\export const obj = { m<T>(x: T): T { return x; } };
+        \\export interface M {
+        \\    inl<T>(x: T): T extends string ? T : never;
+        \\    mapped<T>(x: T): { [K in keyof T]: T[K] };
+        \\    tpl<T extends string>(x: T): `p-${T}`;
+        \\    idx<T>(x: { a: T }): { a: T }["a"];
+        \\    partial<T>(x: T): Partial<T>;
+        \\    w<T>(x: T): W<T>;
+        \\    pred<S>(a: unknown[], g: (x: unknown) => x is S): S[];
+        \\    kn<T>(x: T): keyof T;
+        \\}
+        \\export type W<T> = T extends number ? "n" : "o";
+        \\export interface N {
+        \\    nn<T>(x: T): NonNullable<T>;
+        \\    aw<T>(x: T): Awaited<T>;
+        \\    ni<T>(a: T, b: NoInfer<T>): T;
+        \\    condp<T>(x: T extends string ? T : number): T;
+        \\    ia<T>(x: T): { a: T }["a"];
+        \\    ro<T>(x: readonly T[]): readonly T[];
+        \\    pr<T>(x: Promise<T>): Promise<T>;
+        \\}
+        \\export function decl<T>(x: T): T extends string ? T : never { return x as any; }
+        \\export const arrowC = <T>(x: T): T extends string ? T : never => x as any;
+        \\export class D { m<T>(x: T): NonNullable<T> { return x as any; } st<T>(x: T): T[] { return [x]; } }
+        \\export function over<T>(x: T): T[];
+        \\export function over(x: any): any { return x; }
+        \\export interface Q<S> {
+        \\    appf<T, U>(f: (x: T) => U, x: T): U;
+        \\    fromOuter<T = S>(): T;
+        \\    deep<T>(x: T): { a: { b: T } };
+        \\}
+        \\
+    ,
+        \\import { I, G, C, E, H, fn, arrow, obj } from "./lib";
+        \\declare const i: I, c: C, g: G<number>, ns: number[], sn: string | null, ss: string[], h: H, e: E;
+        \\declare const lit: "a", lits: "a"[], n: number, s: string, mixed: (string | number)[], un: string | undefined, pairs: [number, string];
+        \\const cs = "a";
+        \\const r_inner_shadow = i.inner("s")(1);
+        \\const r_inner_shadow_fn = i.inner("s");
+        \\const r_inner_method = i.innerApply("s").f(1);
+        \\const r_two_literals = i.same(1, 2);
+        \\const r_two_strings = i.same("a", "b");
+        \\const r_enum_member = i.id(E.A);
+        \\const r_enum_two = i.wrapArr([E.A, E.B]);
+        \\const r_tup_one = i.tup(1);
+        \\const r_tup_two = i.tup([1], [2]);
+        \\const r_rtup = i.rtup(1, "a");
+        \\const r_curry = i.curry((a: number, b: string) => true);
+        \\const r_const = i.ro(["a", 1]);
+        \\const r_ctx_wrap: { v: "a" } = i.box("a");
+        \\const r_ctx_arr: 1[] = i.wrapArr([1]);
+        \\const r_ctx_tuple: [number] = i.id([1]);
+        \\const r_ctx_obj: { a: "x" } = i.id({ a: "x" });
+        \\const r_ctx_empty: string[] = i.make();
+        \\const r_priority = i.prio(1, x => x);
+        \\const r_keyof = i.keys({ a: 1, b: 2 }, ["a"]);
+        \\const r_violation = i.str(1 as any as number);
+        \\const r_violation_num = i.num(s);
+        \\const r_outer_param = g.m("s");
+        \\const r_conditional = i.el(ns);
+        \\interface T { t: number }
+        \\declare const t: T, ts_: T[], u: { a: T };
+        \\function gen<T>(x: T, xs: T[]) {
+        \\    const r_same_caller = i.id(x);
+        \\    const r_same_caller_arr = i.first(xs);
+        \\    const r_same_cb_param = i.map(x, y => y);
+        \\}
+        \\const r_same_iface = i.id(t);
+        \\const r_same_in_object = i.unbox({ v: t });
+        \\function ident<T>(x: T): T { return x; }
+        \\const r_app_ident = i.id(ident);
+        \\const r_box = i.box("s").v;
+        \\const r_cbox = c.box("s").v;
+        \\const r_fnbox = fn("z").v;
+        \\const r_arrow = arrow(4);
+        \\const r_objm = obj.m(5);
+        \\const r_id = i.id(1);
+        \\const r_id_enum = i.id(e);
+        \\const r_id_arr = i.id([1, 2]);
+        \\const r_arr = i.arr(1);
+        \\const r_first = i.first(ns);
+        \\const r_first_lit = i.first([1]);
+        \\const r_first_empty = i.first([]);
+        \\const r_first_declared = i.first(lits);
+        \\const r_box_declared = i.box(lit);
+        \\const r_box_const = i.box(cs);
+        \\const r_id_declared = i.id(lit);
+        \\const r_unbox = i.unbox({ v: 1 });
+        \\const r_unbox_declared = i.unbox({ v: lit });
+        \\const r_same_bad = i.same(1, "a");
+        \\const r_two = i.two(1, "a");
+        \\const r_str_none = i.str();
+        \\const r_opt_none = i.opt();
+        \\const r_opt_undef = i.opt(un);
+        \\const r_pair = i.pair(1);
+        \\const r_make = i.make();
+        \\const r_dflt = i.dflt().v;
+        \\const r_rest = i.rest(...ss);
+        \\const r_rest_lits = i.rest(1, 2);
+        \\const r_rest_spread_lits = i.rest(...lits);
+        \\const r_orundef = i.orUndef(un);
+        \\const r_ornull = i.orNull(sn);
+        \\const r_explicit = i.id<string | number>("a");
+        \\const r_explicit_box = i.box<string | number>("a");
+        \\let r_let = i.id(1);
+        \\let r_let_box = i.box(1).v;
+        \\const r_enum_let = i.wrapArr([E.A]);
+        \\const r_first_hidden = i.first([lit]);
+        \\function ret(): "a" { return i.id("a"); }
+        \\import { M } from "./lib";
+        \\declare const m: M;
+        \\const r_inl = m.inl(n);
+        \\const r_idx = m.idx({ a: 1 });
+        \\const r_w = m.w(n);
+        \\const r_pred = m.pred([], (x): x is string => true);
+        \\import { N, decl, arrowC, D, over } from "./lib";
+        \\declare const nq: N, d: D, on: number | null, pn: Promise<number>;
+        \\const r_nn = nq.nn(on);
+        \\const r_aw = nq.aw(pn);
+        \\const r_ni = nq.ni("a", "b");
+        \\const r_condp = nq.condp(n);
+        \\const r_ia = nq.ia(1);
+        \\const r_ro = nq.ro(ns);
+        \\const r_pr = nq.pr(pn);
+        \\const r_decl = decl(n);
+        \\const r_dm = d.m(on);
+        \\const r_dst = d.st(1);
+        \\import { Q } from "./lib";
+        \\declare const q: Q<number>;
+        \\declare function dbl<T>(x: T): number;
+        \\const r_app_same = q.appf(dbl, 1);
+        \\const r_from_outer = q.fromOuter();
+        \\function deeper<T>(x: T) { const r_deep_same = q.deep({ v: { w: x } }); }
+        \\
+    , &.{
+        "r_inner_shadow : number[]",
+        "r_inner_shadow_fn : (y: T) => T[]",
+        "r_inner_method : 1",
+        "r_two_literals : T",
+        "r_two_strings : T",
+        "r_enum_member : T",
+        "r_enum_two : T[]",
+        "r_tup_one : T",
+        "r_tup_two : T",
+        "r_rtup : T",
+        "r_curry : (...a: A) => R",
+        "r_const : T",
+        "r_ctx_wrap : { v: \"a\"; }",
+        "r_ctx_arr : 1[]",
+        "r_ctx_tuple : [number]",
+        "r_ctx_obj : { a: \"x\"; }",
+        "r_ctx_empty : string[]",
+        "r_priority : T",
+        "r_keyof : Pick<T, K>",
+        "r_violation : T",
+        "r_violation_num : T[]",
+        "r_outer_param : [S, T]",
+        "r_conditional : El<T>",
+        "r_same_caller : T",
+        "r_same_caller_arr : T",
+        "r_same_cb_param : U",
+        "r_same_iface : T",
+        "r_same_in_object : T",
+        "r_app_ident : T",
+        "r_box : string",
+        "r_cbox : string",
+        "r_fnbox : string",
+        "r_arrow : 4",
+        "r_objm : 5",
+        "r_id : 1",
+        "r_id_enum : E",
+        "r_id_arr : number[]",
+        "r_arr : number[]",
+        "r_first : number",
+        "r_first_lit : number",
+        "r_first_empty : never",
+        "r_first_declared : \"a\"",
+        "r_box_declared : { v: T; }",
+        "r_box_const : { v: T; }",
+        "r_id_declared : \"a\"",
+        "r_unbox : number",
+        "r_unbox_declared : T",
+        "r_same_bad : T",
+        "r_two : [number, string]",
+        "r_str_none : string",
+        "r_opt_none : any",
+        "r_opt_undef : T",
+        "r_pair : [number, number]",
+        "r_make : unknown[]",
+        "r_dflt : number",
+        "r_rest : string[]",
+        "r_rest_lits : T[]",
+        "r_rest_spread_lits : T[]",
+        "r_orundef : T",
+        "r_ornull : T",
+        "r_explicit : any",
+        "r_explicit_box : any",
+        "r_let : number",
+        "r_let_box : number",
+        "r_enum_let : T[]",
+        "r_first_hidden : T",
+        "r_inl : T",
+        "r_idx : T",
+        "r_w : W<T>",
+        "r_pred : S[]",
+        "r_nn : T",
+        "r_aw : Awaited<T>",
+        "r_ni : T",
+        "r_condp : T",
+        "r_ia : T",
+        "r_ro : readonly number[]",
+        "r_pr : Promise<number>",
+        "r_decl : T",
+        "r_dm : T",
+        "r_dst : number[]",
+        "r_app_same : number",
+        "r_from_outer : T",
+        "r_deep_same : { a: { b: T; }; }",
+    });
+}
+
+// Both write `<T = D>` and return `D[]`, so only the resolved default tells the
+// two signatures apart.
+test "types: imported signatures that differ only in a default stay apart, in either order" {
+    const a: File = .{ .name = "/p/a.ts", .source = "type D = { v: string };\nexport interface A { m<T = D>(): T[] }\n" };
+    const b: File = .{ .name = "/p/b.ts", .source = "type D = { v: number };\nexport interface B { m<T = D>(): T[] }\n" };
+    const head = "import { A } from \"./a\";\nimport { B } from \"./b\";\ndeclare const x: A, y: B;\n";
+    const orders = [_][]const u8{
+        head ++ "const s = x.m();\nconst t = y.m();\nconst p = s[0].v;\nconst q = t[0].v;\n",
+        head ++ "const t = y.m();\nconst s = x.m();\nconst q = t[0].v;\nconst p = s[0].v;\n",
+    };
+    for (orders) |source| {
+        const files = [_]File{ .{ .name = "/p/main.ts", .source = source }, a, b };
+        var r = try render(&files, &.{0}, .list);
+        defer r.deinit();
+        errdefer std.debug.print("{s}", .{r.out});
+        try testing.expect(std.mem.indexOf(u8, r.out, "  p : string\n") != null);
+        try testing.expect(std.mem.indexOf(u8, r.out, "  q : number\n") != null);
+    }
 }
 
 test "types: import cycle terminates" {

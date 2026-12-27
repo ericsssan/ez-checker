@@ -170,6 +170,9 @@ pub const Signature = struct {
     /// The signature's own type parameters, as pairs: a `type_param` (name and
     /// constraint) and its default, or `.none`.
     type_params: TypeIdList = .empty,
+    /// The declaration holds something inference from another module cannot
+    /// honour: a `const` type parameter, or a type that resolving simplifies.
+    never_instantiate: bool = false,
     /// Copied in from another store, so no declaration here can be read to
     /// infer `type_params`.
     cloned: bool = false,
@@ -409,6 +412,11 @@ pub const InternContext = struct {
             h.update(std.mem.asBytes(&pt));
             h.update(std.mem.asBytes(&s.type_param_fp));
             h.update(std.mem.asBytes(&s.cloned));
+            h.update(std.mem.asBytes(&s.never_instantiate));
+            for (self.store.idsOf(s.type_params)) |tp| {
+                const v = tp.toInt();
+                h.update(std.mem.asBytes(&v));
+            }
         }
         return h.final();
     }
@@ -464,6 +472,11 @@ pub const InternContext = struct {
             if (!x.predicate_target.eq(y.predicate_target)) return false;
             if (x.type_param_fp != y.type_param_fp) return false;
             if (x.cloned != y.cloned) return false;
+            if (x.never_instantiate != y.never_instantiate) return false;
+            const xtp = self.store.idsOf(x.type_params);
+            const ytp = self.store.idsOf(y.type_params);
+            if (xtp.len != ytp.len) return false;
+            for (xtp, ytp) |m, nn| if (!m.eq(nn)) return false;
             const xpa = self.store.signatureParamsOf(x);
             const ypa = self.store.signatureParamsOf(y);
             if (xpa.len != ypa.len) return false;
