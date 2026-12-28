@@ -1190,8 +1190,6 @@ pub const Checker = struct {
     /// rebuilds the whole class on every resolution — unboundedly, and
     /// *exponentially* when a method has both a `this` param and `this` return.
     building_classes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
-    resolving_class_heritage_args: bool = false,
-    class_heritage_index_misses: usize = 0,
 
     /// Bounded stack of object-literal nodes whose structural `this` type is
     /// currently being computed by `objectLiteralStructuralThisType`.  Guards
@@ -17103,17 +17101,7 @@ pub const Checker = struct {
         var member_n: usize = 0;
         var i: usize = 0;
         while (i < key_count) : (i += 1) {
-            const t = self.propertyTypeOfTypeId(obj_ty, key_buf[i]) orelse {
-                if (self.resolving_class_heritage_args) {
-                    const obj = self.store.get(obj_ty);
-                    if (obj.kind == .type_ref) {
-                        if (self.decl_index.primaryDecl(obj.name)) |decl| {
-                            if (self.building_classes.contains(decl)) self.class_heritage_index_misses +%= 1;
-                        }
-                    }
-                }
-                continue;
-            };
+            const t = self.propertyTypeOfTypeId(obj_ty, key_buf[i]) orelse continue;
             // Indexed access on an OPTIONAL property includes `| undefined`
             // (`Test["testy"]` where `testy?: string` → `string | undefined`).
             const pt = if (self.propertyIsOptionalInType(obj_ty, key_buf[i]))
@@ -20484,15 +20472,7 @@ pub const Checker = struct {
                 // consumers get a usable structural shape rather than null.
                 const dd = self.ast_ref.nodeData(decl);
                 const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
-                const heritage_misses = self.class_heritage_index_misses;
-                const r = self.resolveTypeNode(ad.type_node);
-                if (self.resolving_class_heritage_args and heritage_misses != self.class_heritage_index_misses) {
-                    // The indexed class was still being built. Keep the sentinel
-                    // only during resolution so a later alias read can try again.
-                    self.typeCacheRemove(name, scope);
-                    return r;
-                }
-                break :blk r;
+                break :blk self.resolveTypeNode(ad.type_node);
             },
             else => {
                 self.typeCacheRemove(name, null);
@@ -21069,6 +21049,62 @@ pub const Checker = struct {
             }
             base = self.ast_ref.nodeData(base).lhs;
         }
+    }
+
+    /// A class is still being built when we copy its base members. Only lower
+    /// arguments that cannot look up another declaration or a constraint.
+    /// Validate the entire edge before producing any type arguments.
+    fn classHeritageArgs(self: *Checker, decl: NodeIndex, base: NodeIndex, name: []const u8, args_node: NodeIndex, buf: *[8]TypeId) []const TypeId {
+        if (self.ast_ref.nodeTag(args_node) != .ts_instantiation_expr) return &.{};
+        const range = self.safeSubRange(self.ast_ref.nodeData(args_node).rhs) orelse return &.{};
+        const args = self.ast_ref.extra_data[range.start..range.end];
+        if (args.len == 0 or args.len > buf.len) return &.{};
+        // The existing flat inheritance lookup uses the primary declaration.
+        // Only specialize when it is the class the extends identifier binds to.
+        const parent = self.classDeclForCalleeIdent(base) orelse return &.{};
+        if (self.decl_index.primaryDecl(name) != parent) return &.{};
+        const params = self.typeParamsRangeOf(parent) orelse return &.{};
+        if (params.end < params.start or params.end - params.start != args.len) return &.{};
+
+        const Arg = struct { leaf: NodeIndex, arrays: usize, ty: ?TypeId, is_param: bool };
+        var checked: [8]Arg = undefined;
+        for (args, 0..) |raw, i| {
+            var leaf: NodeIndex = @fromBackingInt(@intCast(raw));
+            var arrays: usize = 0;
+            while (true) {
+                switch (self.ast_ref.nodeTag(leaf)) {
+                    .ts_array_type => arrays += 1,
+                    .ts_parenthesized_type => {},
+                    else => break,
+                }
+                leaf = self.ast_ref.nodeData(leaf).lhs;
+            }
+            if (self.ast_ref.nodeTag(leaf) != .ts_type_reference) return &.{};
+            const data = self.ast_ref.nodeData(leaf);
+            if (data.rhs != .none or (data.lhs != .none and self.ast_ref.nodeTag(data.lhs) != .identifier)) return &.{};
+            const token = self.ast_ref.nodeMainToken(leaf);
+            const spelling = self.ast_ref.tokenText(token);
+            const ty = self.resolveSimpleTypeNodeSafe(leaf);
+            var is_param = false;
+            if (ty == null) switch (self.ast_ref.tokens.items(.tag)[token]) {
+                .string_literal, .number_literal, .bigint_literal, .kw_true, .kw_false => {},
+                else => {
+                    const tp = self.typeParamNodeByName(decl, spelling) orelse return &.{};
+                    if (self.ast_ref.nodeData(tp).lhs != .none) return &.{};
+                    is_param = true;
+                },
+            };
+            checked[i] = .{ .leaf = leaf, .arrays = arrays, .ty = ty, .is_param = is_param };
+        }
+        for (checked[0..args.len], 0..) |arg, i| {
+            var ty = arg.ty orelse if (arg.is_param) blk: {
+                const spelling = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(arg.leaf));
+                break :blk self.store.typeParamOwned(spelling, .none, decl.toInt()) catch return &.{};
+            } else self.resolveTypeRef(arg.leaf);
+            for (0..arg.arrays) |_| ty = self.store.arrayOf(ty) catch return &.{};
+            buf[i] = ty;
+        }
+        return buf[0..args.len];
     }
 
     /// Borrow the already-flattened props of a named parent. Rewalking its
@@ -21787,12 +21823,7 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(sc) == .identifier) {
                 const parent_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(sc));
                 var ta_buf: [8]TypeId = undefined;
-                const ta = blk: {
-                    const was_resolving = self.resolving_class_heritage_args;
-                    self.resolving_class_heritage_args = true;
-                    defer self.resolving_class_heritage_args = was_resolving;
-                    break :blk self.collectTypeArgsParamAware(heritage.args_node, &ta_buf);
-                };
+                const ta = self.classHeritageArgs(decl, sc, parent_name, heritage.args_node, &ta_buf);
                 if (self.store.typeRef(parent_name, ta)) |br| {
                     base_buf[0] = br;
                     base_n = 1;
@@ -36119,11 +36150,14 @@ test "generic heritage: class arguments compose across direct superclasses (#65)
         \\  set item(value: T | undefined) {}
         \\  label: string | number = '';
         \\}
-        \\class Middle<U> extends Base<U[]> { override label = ''; }
+        \\type U = boolean;
+        \\class Middle<U> extends Base<(U)[]> { override label = ''; }
         \\class Later<V> extends Middle<V> {}
         \\class Leaf extends Later<number> {}
+        \\class Literal extends Base<"yes"> {}
         \\declare const leaf: Leaf, later: Later<string>, middle: Middle<number>, base: Base<boolean>;
-        \\leaf.value; later.value; middle.value; base.value; leaf.label; leaf.item;
+        \\declare const literal: Literal;
+        \\leaf.value; later.value; middle.value; base.value; leaf.label; leaf.item; literal.value;
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -36131,7 +36165,7 @@ test "generic heritage: class arguments compose across direct superclasses (#65)
     try file.init(arena.allocator(), src, null);
     defer file.deinit();
     const c = &file.checker;
-    for ([_][]const u8{ "number[]", "string[]", "number[]", "boolean", "string", "number[]" }, 0..) |want, i| {
+    for ([_][]const u8{ "number[]", "string[]", "number[]", "boolean", "string", "number[]", "\"yes\"" }, 0..) |want, i| {
         const got = try c.typeToString(c.typeOf(file.nth(.member_expr, i)));
         try std.testing.expectEqualStrings(want, got);
     }
@@ -36147,12 +36181,12 @@ test "generic heritage: class arguments compose across direct superclasses (#65)
     } else return error.TestUnexpectedResult;
 }
 
-test "generic heritage: indexed aliases recover after class construction (#65)" {
+test "generic heritage: alias arguments leave the whole class edge bare in either query order (#65)" {
     const src =
-        \\declare class Component<P> { readonly props: P; }
+        \\declare class Component<K, P> { readonly kind: K; readonly props: P; }
         \\type Fields = { onPick: Picker["pick"]; id: Picker["id"] };
         \\type Props = Fields;
-        \\class Picker extends Component<Props> {
+        \\class Picker extends Component<number, Props> {
         \\  id: number = 1;
         \\  pick(id: number): string { return String(id); }
         \\}
@@ -36169,8 +36203,17 @@ test "generic heritage: indexed aliases recover after class construction (#65)" 
         const c = &file.checker;
         for (order) |i| {
             try std.testing.expectEqualStrings(expected[i], try c.typeToString(c.typeOf(file.nth(.member_expr, i))));
+            if (i == 0 and order[0] == 0) {
+                try std.testing.expect(c.typeCacheGet("Props", null) == null);
+                try std.testing.expect(c.typeCacheGet("Fields", null) == null);
+            }
         }
         try std.testing.expectEqual(tymod.ID_STRING, c.typeOf(file.nth(.call_expr, 1)));
+        const picker = c.resolveDeclaredType("Picker").?;
+        const bases = c.store.idsOf(c.store.get(picker).list_data);
+        try std.testing.expectEqual(@as(usize, 1), bases.len);
+        try std.testing.expectEqualStrings("Component", try c.typeToString(bases[0]));
+        try std.testing.expectEqualStrings("K", try c.typeToString(try testPropType(c, picker, "kind")));
         try std.testing.expect(!c.depthLimitStatus().incomplete());
     }
 }
