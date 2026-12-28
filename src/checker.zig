@@ -1183,14 +1183,13 @@ pub const Checker = struct {
     /// generic-dense code.
     type_param_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty,
 
-    /// Bounded stack of class decls currently inside `buildClassInstanceType`.
+    /// Class decls currently being built on either the instance or static side.
     /// Breaks `this`-type / inheritance recursion: a re-entrant build of a
     /// class already on the stack resolves to a cheap `type_ref` placeholder
     /// instead of rebuilding the class. Without this, `this` in a class method
     /// rebuilds the whole class on every resolution — unboundedly, and
     /// *exponentially* when a method has both a `this` param and `this` return.
-    building_classes: [32]NodeIndex = undefined,
-    building_n: u8 = 0,
+    building_classes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
 
     /// Bounded stack of object-literal nodes whose structural `this` type is
     /// currently being computed by `objectLiteralStructuralThisType`.  Guards
@@ -1677,6 +1676,7 @@ pub const Checker = struct {
         for (self.string_pool.items) |s| self.gpa.free(s);
         self.string_pool.deinit(self.gpa);
         self.pooled_names.deinit(self.gpa);
+        self.building_classes.deinit(self.gpa);
         self.store.deinit();
         self.spine_provisional.deinit(self.gpa);
         self.trip_provisional.deinit(self.gpa);
@@ -1964,7 +1964,7 @@ pub const Checker = struct {
         // the in-progress `any`).  Leaving such results uncached lets them
         // recompute against the finished class type on the next query, instead
         // of poisoning the method's whole return type to `any`.
-        const poisoned_by_class_build = self.building_n > 0 and
+        const poisoned_by_class_build = self.building_classes.count() != 0 and
             (computed.eq(tymod.ID_ANY) or computed.eq(tymod.ID_UNKNOWN));
         // A context-sensitive function literal typed DURING a pass-2 re-typing
         // (`infer_pass2_depth > 0`) may be incomplete/context-polluted — its
@@ -7659,7 +7659,7 @@ pub const Checker = struct {
         var below: ?[2]TypeId = null;
         var next_pos: u32 = 0;
         const memoizable = self.evolving_in_progress.count() == 0 and
-            self.building_n == 0 and self.infer_pass2_depth == 0;
+            self.building_classes.count() == 0 and self.infer_pass2_depth == 0;
         while (start > 0) : (start -= 1) {
             const link = spine.links[relevant[start - 1]];
             below = self.spineMemoGet(link, target, ty, path);
@@ -21037,25 +21037,11 @@ pub const Checker = struct {
         }
     }
 
-    /// Append the props of a named parent type (already flattened through its
-    /// own extends/super chain when it was built) into `props`.  Skips parent
-    /// names already visited in `seen`.
-    fn flattenInheritedProps(
-        self: *Checker,
-        parent_name: []const u8,
-        seen: *[8][]const u8,
-        seen_n: *u8,
-        props: *std.ArrayList(tymod.ObjectProp),
-    ) void {
-        if (seen_n.* >= seen.len or self.stackExhausted()) return;
-        // Dedup: skip if already visited.
-        for (seen[0..seen_n.*]) |s| {
-            if (std.mem.eql(u8, s, parent_name)) return;
-        }
-        seen[seen_n.*] = parent_name;
-        seen_n.* += 1;
-
-        const parent_ty = self.resolveDeclaredType(parent_name) orelse return;
+    /// Borrow the already-flattened props of a named parent. Rewalking its
+    /// own extends/super chain would copy the same props at each level (#56).
+    fn inheritedProps(self: *Checker, parent_name: []const u8) []const tymod.ObjectProp {
+        if (self.stackExhausted()) return &.{};
+        const parent_ty = self.resolveDeclaredType(parent_name) orelse return &.{};
         // If the parent resolved to a type_ref (e.g. `type Pair<T> = AB<T, T>`
         // resolves to type_ref("AB", [T, T])), follow it one level to reach the
         // structural object type with type args applied.
@@ -21067,15 +21053,7 @@ pub const Checker = struct {
             }
         }
         const pt = self.store.get(structural);
-        if (pt.kind != .object_t) return;
-        for (self.store.propsOf(pt.object_props)) |p| {
-            props.append(self.gpa, p) catch {};
-        }
-        // No recursion into the parent's own extends/super chain: the parent's
-        // built object type (buildClassInstanceType / buildInterfaceType) already
-        // flattened it.  Recursing appended every ancestor's props again on top,
-        // so a class chain C1 <- C2 <- ... <- Cn doubled its prop list per level
-        // (#56: 2^n props, 4 GB at 28 classes).
+        return if (pt.kind == .object_t) self.store.propsOf(pt.object_props) else &.{};
     }
 
     /// Build an object_t from an interface declaration's body.  Each
@@ -21159,14 +21137,16 @@ pub const Checker = struct {
         // Direct base types (the `extends` clause) recorded as type_refs so the
         // facade's getBaseTypes can answer isBuiltinSymbolLike — e.g.
         // no-unsafe-call's `interface X extends Function` detection.
-        var base_buf: [8]TypeId = undefined;
-        var base_n: usize = 0;
+        var bases: std.ArrayList(TypeId) = .empty;
+        defer bases.deinit(self.gpa);
         // Inherit props through the full extends chain.
         if (id.extends_end > id.extends_start) {
-            var seen: [8][]const u8 = undefined;
-            var seen_n: u8 = 0;
+            var seen_parents: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen_parents.deinit(self.gpa);
+            var prop_parents: std.StringHashMapUnmanaged(usize) = .empty;
+            defer prop_parents.deinit(self.gpa);
             const extends = self.ast_ref.extra_data[id.extends_start..id.extends_end];
-            for (extends) |raw| {
+            for (extends, 0..) |raw, parent| {
                 var ext_node: NodeIndex = @fromBackingInt(@intCast(raw));
                 while (true) {
                     const t_tag = self.ast_ref.nodeTag(ext_node);
@@ -21179,17 +21159,30 @@ pub const Checker = struct {
                 if (self.ast_ref.nodeTag(ext_node) != .ts_type_reference and
                     self.ast_ref.nodeTag(ext_node) != .identifier) continue;
                 const ext_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ext_node));
-                if (base_n < base_buf.len) {
-                    // Keep the base's type args (`extends Promise<any>`) so the
-                    // facade can unwrap an interface that extends a Promise.
-                    var ta_buf: [4]TypeId = undefined;
-                    const ta = self.collectTypeArgs(ext_node, &ta_buf);
-                    if (self.store.typeRef(ext_name, ta)) |br| {
-                        base_buf[base_n] = br;
-                        base_n += 1;
-                    } else |_| {}
+                // Keep the base's type args (`extends Promise<any>`) so the
+                // facade can unwrap an interface that extends a Promise.
+                var ta_buf: [4]TypeId = undefined;
+                const ta = self.collectTypeArgs(ext_node, &ta_buf);
+                if (self.store.typeRef(ext_name, ta)) |br| {
+                    bases.append(self.gpa, br) catch return tymod.ID_UNKNOWN;
+                } else |_| {}
+                if (extends.len > 1) {
+                    const seen = seen_parents.getOrPut(self.gpa, ext_name) catch return tymod.ID_UNKNOWN;
+                    if (seen.found_existing) continue;
+                    for (self.inheritedProps(ext_name)) |p| {
+                        // Keep the first parent's named member, matching lookup
+                        // order. Index signatures are combined below, and one
+                        // parent's own duplicates keep their existing semantics.
+                        if (!std.mem.startsWith(u8, p.name, "[]")) {
+                            const origin = prop_parents.getOrPut(self.gpa, p.name) catch return tymod.ID_UNKNOWN;
+                            if (!origin.found_existing) origin.value_ptr.* = parent;
+                            if (origin.value_ptr.* != parent) continue;
+                        }
+                        props.append(self.gpa, p) catch return tymod.ID_UNKNOWN;
+                    }
+                } else {
+                    props.appendSlice(self.gpa, self.inheritedProps(ext_name)) catch return tymod.ID_UNKNOWN;
                 }
-                self.flattenInheritedProps(ext_name, &seen, &seen_n, &props);
             }
         }
         // Count of inherited (extends-clause) props: own body props override ONLY
@@ -21414,7 +21407,7 @@ pub const Checker = struct {
         // Tag the object with the interface name + base-type refs (in list_data)
         // — object_t doesn't otherwise use either — so the facade can expose
         // getSymbol()/getBaseTypes() for isBuiltinSymbolLike.
-        const base_list = if (base_n == 0) tymod.TypeIdList.empty else (self.store.appendTypeIds(base_buf[0..base_n]) catch tymod.TypeIdList.empty);
+        const base_list = if (bases.items.len == 0) tymod.TypeIdList.empty else (self.store.appendTypeIds(bases.items) catch tymod.TypeIdList.empty);
         // Merge signatures: later-declared (extra) overloads first, then the
         // first declaration's — matching TS overload precedence.
         var all_sig_buf: [16]tymod.Signature = undefined;
@@ -21731,15 +21724,10 @@ pub const Checker = struct {
         // Cycle break: if this class is already being built (reached via a
         // `this` annotation on one of its own members, or an inheritance
         // cycle), resolve to a `type_ref` by name rather than rebuilding it.
-        for (self.building_classes[0..self.building_n]) |d| {
-            if (d == decl) return self.store.typeRef(name, &.{}) catch tymod.ID_UNKNOWN;
-        }
-        if (self.building_n >= self.building_classes.len) {
-            return self.store.typeRef(name, &.{}) catch tymod.ID_UNKNOWN;
-        }
-        self.building_classes[self.building_n] = decl;
-        self.building_n += 1;
-        defer self.building_n -= 1;
+        if (self.stackExhausted()) return tymod.ID_UNKNOWN;
+        const active = self.building_classes.getOrPut(self.gpa, decl) catch return tymod.ID_UNKNOWN;
+        if (active.found_existing) return self.store.typeRef(name, &.{}) catch tymod.ID_UNKNOWN;
+        defer _ = self.building_classes.remove(decl);
 
         const data = self.ast_ref.nodeData(decl);
         const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
@@ -21765,9 +21753,7 @@ pub const Checker = struct {
                     base_buf[0] = br;
                     base_n = 1;
                 } else |_| {}
-                var seen: [8][]const u8 = undefined;
-                var seen_n: u8 = 0;
-                self.flattenInheritedProps(parent_name, &seen, &seen_n, &props);
+                props.appendSlice(self.gpa, self.inheritedProps(parent_name)) catch return tymod.ID_UNKNOWN;
                 inherited = props.items.len > 0;
             }
             // Couldn't resolve the parent's structural shape (e.g. extends a
@@ -21989,15 +21975,10 @@ pub const Checker = struct {
         // Same cycle break as buildClassInstanceType: a static initializer that
         // references the class's own static side (`static bar = A.foo`) must not
         // rebuild the static type re-entrantly.
-        for (self.building_classes[0..self.building_n]) |d| {
-            if (d == decl) return self.store.typeRef(name, &.{}) catch tymod.ID_UNKNOWN;
-        }
-        if (self.building_n >= self.building_classes.len) {
-            return self.store.typeRef(name, &.{}) catch tymod.ID_UNKNOWN;
-        }
-        self.building_classes[self.building_n] = decl;
-        self.building_n += 1;
-        defer self.building_n -= 1;
+        if (self.stackExhausted()) return tymod.ID_UNKNOWN;
+        const active = self.building_classes.getOrPut(self.gpa, decl) catch return tymod.ID_UNKNOWN;
+        if (active.found_existing) return self.store.typeRef(name, &.{}) catch tymod.ID_UNKNOWN;
+        defer _ = self.building_classes.remove(decl);
 
         const data = self.ast_ref.nodeData(decl);
         const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(data.lhs));
@@ -35964,9 +35945,7 @@ test "class chain: a 40-class extends chain builds linear-size instance types (#
     _ = &lex_result;
     var checker = try Checker.init(a, &ast_result, &sem, .{});
     defer checker.deinit();
-    // Source order: querying C40 first nests one class build per level, and
-    // past `building_classes`' 32 slots the deepest bases degrade to a bare
-    // ref (a separate, pre-existing limit).
+    // Warm the base classes in source order.
     for (1..ast_result.nodes.len) |i| _ = checker.typeOf(@fromBackingInt(@intCast(@as(u32, @intCast(i)))));
     // C1 has 2 props and every subclass adds 2: exactly 80, never 2^n.
     const c40 = checker.resolveDeclaredType("C40") orelse return error.TestUnexpectedResult;
@@ -35975,6 +35954,87 @@ test "class chain: a 40-class extends chain builds linear-size instance types (#
     try std.testing.expectEqual(@as(usize, 2 * n), checker.store.propsOf(t.object_props).len);
     // The whole store stays small: linear in the number of classes.
     try std.testing.expect(checker.store.object_prop_pool.items.len < 100 * n);
+}
+
+test "inheritance bookkeeping: a ten-base interface retains every base (#65)" {
+    const src =
+        \\interface I1 { first: number }
+        \\interface I2 {}
+        \\interface I3 {}
+        \\interface I4 {}
+        \\interface I5 {}
+        \\interface I6 {}
+        \\interface I7 {}
+        \\interface I8 {}
+        \\interface I9 { ninth: string }
+        \\interface I10 { tenth: boolean }
+        \\interface Wide extends I1, I2, I3, I4, I5, I6, I7, I8, I9, I10 {}
+        \\declare const w: Wide;
+        \\w.first; w.ninth; w.tenth;
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    for ([_]TypeId{ tymod.ID_NUMBER, tymod.ID_STRING, tymod.ID_BOOLEAN }, 0..) |want, i| {
+        try std.testing.expectEqual(want, c.typeOf(file.nth(.member_expr, i)));
+    }
+    const wide = c.store.get(c.resolveDeclaredType("Wide").?);
+    const bases = c.store.idsOf(wide.list_data);
+    try std.testing.expectEqual(@as(usize, 10), bases.len);
+    try std.testing.expectEqualStrings("I9", c.store.get(bases[8]).name);
+    try std.testing.expectEqualStrings("I10", c.store.get(bases[9]).name);
+    try std.testing.expect(!c.depthLimitStatus().incomplete());
+}
+
+test "inheritance bookkeeping: a deep class chain retains members in either query order (#65)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "class C1 { root: string = ''; }\n");
+    for (2..40) |i| try src.print(a, "class C{d} extends C{d} {{}}\n", .{ i, i - 1 });
+    try src.appendSlice(a,
+        \\class C40 extends C39 { leaf: boolean = true; }
+        \\declare const base: C1, leaf: C40;
+        \\base.root; leaf.root; leaf.leaf;
+    );
+    const expected = [_]TypeId{ tymod.ID_STRING, tymod.ID_STRING, tymod.ID_BOOLEAN };
+    for ([_]bool{ false, true }) |reverse| {
+        var file: StackTestFile = undefined;
+        try file.init(a, src.items, null);
+        defer file.deinit();
+        const c = &file.checker;
+        for (0..expected.len) |i| {
+            const j = if (reverse) expected.len - 1 - i else i;
+            try std.testing.expectEqual(expected[j], c.typeOf(file.nth(.member_expr, j)));
+        }
+        try std.testing.expect(!c.depthLimitStatus().incomplete());
+    }
+}
+
+test "inheritance bookkeeping: a diamond retains the shared property once (#65)" {
+    const src =
+        \\interface Root { shared: number }
+        \\interface Left extends Root { left: string }
+        \\interface Right extends Root { right: boolean }
+        \\interface Diamond extends Left, Right {}
+        \\declare const d: Diamond;
+        \\d.shared; d.left; d.right;
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    for ([_]TypeId{ tymod.ID_NUMBER, tymod.ID_STRING, tymod.ID_BOOLEAN }, 0..) |want, i| {
+        try std.testing.expectEqual(want, c.typeOf(file.nth(.member_expr, i)));
+    }
+    const diamond = c.store.get(c.resolveDeclaredType("Diamond").?);
+    try std.testing.expectEqual(@as(usize, 3), c.store.propsOf(diamond.object_props).len);
 }
 
 test "class chain: an override two levels down wins over the middle one (#56)" {
