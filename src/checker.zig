@@ -1110,11 +1110,11 @@ pub const Checker = struct {
     /// `typeOf` keeps them in `trip_provisional`, `narrowLogicalSpine` skips
     /// its memo.
     depth_limit_trips: u64 = 0,
-    /// What the current outermost query was asked for; `first_cut_offset` is
-    /// derived from it.
+    /// Node or name that started this checker's active query, used to locate
+    /// a cut in this file even when another checker started the shared query.
     query_origin: QueryOrigin = .{ .node = .none },
-    /// Source offset of the query that was cut first (see `queryOffset`).
-    /// Never changes once set; null while nothing was cut.
+    /// Byte offset from `queryOffset` on the first native-stack cut in this
+    /// file. Null until then.
     first_cut_offset: ?u32 = null,
     /// Upward flow walks (narrowAtUse / narrowMemberAtUse): the top of a long
     /// run of chain links (see `chainRunTop`), so each walk crosses a
@@ -1908,9 +1908,9 @@ pub const Checker = struct {
         /// Number of native-stack budget checks that cut work short.
         /// One query can hit the budget more than once.
         hits: u64 = 0,
-        /// Byte offset of the outermost query on the first hit: the main token
-        /// of its node or, for a query by name (`exportedTypeOf`), of that
-        /// name's declaration, or the name in its import.
+        /// Byte offset of this checker's active query on its first hit: the
+        /// node's main token, the queried name's declaration or import, or
+        /// zero if there is no matching location. Null until the first hit.
         first_query_offset: ?u32 = null,
 
         pub fn incomplete(self: DepthLimitStatus) bool {

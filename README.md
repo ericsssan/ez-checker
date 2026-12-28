@@ -116,9 +116,10 @@ with the same fields per expression.
 that file is named on the command line or found on disk next to the importer
 (`.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`, `index.*`). Files on disk are only read
 from the working directory, the directories of the given files, and any
-`--root <dir>` (symlinks are followed before that check). An import outside them,
-or a chain more than 64 modules deep, stays unresolved (`any`). Package imports
-(`node_modules`) and `tsconfig.json` paths are not resolved; their types are `any`.
+`--root <dir>` (symlinks are followed before that check). Imports outside those
+roots stay unresolved. A query can follow up to 64 nested imports. A later
+query with a shorter import path can resolve a dependency skipped at that limit.
+The CLI uses `any` for package imports (`node_modules`) and `tsconfig.json` paths.
 
 **Options.** Files are checked as `strict: true` with `target: esnext`
 (`--no-strict`, `--target es5…esnext` to change); `.js`/`.jsx` files read JSDoc
@@ -130,9 +131,10 @@ and `--max-total-size` (default 8 MiB per run); peak memory is up to about
 the cap, a binary file, or the right file with different letter case is
 reported and exits 1. es-parser caps recursive parsing at 400 levels. If it
 reports `maximum nesting depth (400) exceeded`, the CLI exits 1 and can still
-report types for expressions in the recovered syntax tree. If the checker's
-stack budget cut types short in a file, a note on stderr says so
-(`type results are incomplete`); the exit status does not change.
+report types for expressions in the recovered syntax tree. The CLI prints a
+`type results are incomplete` note on stderr for each file where the checker
+hits its native-stack budget, including imported files. This note leaves the
+exit status unchanged.
 
 ---
 
@@ -262,13 +264,13 @@ if (types.isAssignableTo(&checker.store, src, dst)) { /* assignable */ }
 ### Incomplete results
 
 After querying a file, call `checker.depthLimitStatus()`. Its `incomplete()`
-method reports whether the native-stack budget cut any queries short. The
-checker's fixed depth and capacity limits are not reported, so `false` does
-not mean that every type is complete. The `hits` count includes every cut, so
-one query can contribute more than one. `first_query_offset` is the byte
-offset of the outermost query on the first hit: the main token of its node or,
-for a query by name such as `exportedTypeOf`, of that name's declaration, or the
-name in its import (0 for any other name, such as one bound by
+method reports whether the native-stack budget cut any queries short. Fixed
+depth and capacity limits, including the CLI's import-depth limit, are
+outside this status. The `hits` count can include multiple native-stack cuts
+from one query. `first_query_offset` is the byte offset of the query that first
+hit the budget in that checker. It points to the node's main token or, for a
+query by name such as `exportedTypeOf`, to the name's declaration or its place
+in the import (0 for any other name, such as one bound by
 `import * as ns`). It is `null` until a hit occurs.
 
 A type that was cut, or built from one by any checker in the same query, serves
@@ -286,13 +288,19 @@ result. The new checker starts at zero.
 A cut is counted only by the checker it happened in. With a custom module
 resolver, read the status on each checker the resolver uses: an importing
 checker can return a type that was cut in a dependency while its own status
-reports zero hits. Even a small dependency can be cut, when the importer first
-asks for it deep in its own stack. The importer asks for each imported declared
-type once and keeps what it resolves to. It does not pick up a type the
-dependency completes later, and neither does anything built from it, including
-the types of imported or local values declared with it. To ask again, create new
-checkers for every module between the importer and the one that was cut, not
-only a new importer.
+reports zero hits. Even a small dependency can be cut when the importer first
+asks for it deep in its own stack. A successfully resolved imported declared
+type stays cached even if it was cut by the native-stack budget. The importer
+can request an imported value again. A value typed using a cached declaration
+can still carry its cut result. To pick up the completed declaration, use
+fresh checkers for the importer and every intervening module on the import
+path. The checker where the cut occurred can complete the declaration on a
+later query with enough stack.
+
+A resolver can call `Checker.noteImportDepthCut()` before refusing an import
+so the checker keeps affected results only for the running query. The CLI does
+this at its import-depth limit. A later query with a shorter import path can
+retry with the existing checkers.
 
 An explicit `CheckerOpts.max_stack_bytes` budget is measured from the outermost
 call that can build types: `typeOf`, `exportedTypeOf`, `exportedValueTypeOf`,
