@@ -20472,8 +20472,7 @@ pub const Checker = struct {
                 // consumers get a usable structural shape rather than null.
                 const dd = self.ast_ref.nodeData(decl);
                 const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
-                const r = self.resolveTypeNode(ad.type_node);
-                break :blk r;
+                break :blk self.resolveTypeNode(ad.type_node);
             },
             else => {
                 self.typeCacheRemove(name, null);
@@ -21037,6 +21036,77 @@ pub const Checker = struct {
         }
     }
 
+    /// A class's arguments live on its instantiation expression. An interface's
+    /// arguments live on the type reference itself.
+    fn unwrapHeritage(self: *Checker, node: NodeIndex) struct { base: NodeIndex, args_node: NodeIndex } {
+        var base = node;
+        var instantiation: ?NodeIndex = null;
+        while (true) {
+            switch (self.ast_ref.nodeTag(base)) {
+                .ts_instantiation_expr => instantiation = base,
+                .grouping_expr => {},
+                else => return .{ .base = base, .args_node = instantiation orelse base },
+            }
+            base = self.ast_ref.nodeData(base).lhs;
+        }
+    }
+
+    /// A class is still being built when we copy its base members. Only lower
+    /// arguments that cannot look up another declaration or a constraint.
+    /// Validate the entire edge before producing any type arguments.
+    fn classHeritageArgs(self: *Checker, decl: NodeIndex, base: NodeIndex, name: []const u8, args_node: NodeIndex, buf: *[8]TypeId) []const TypeId {
+        if (self.ast_ref.nodeTag(args_node) != .ts_instantiation_expr) return &.{};
+        const range = self.safeSubRange(self.ast_ref.nodeData(args_node).rhs) orelse return &.{};
+        const args = self.ast_ref.extra_data[range.start..range.end];
+        if (args.len == 0 or args.len > buf.len) return &.{};
+        // The existing flat inheritance lookup uses the primary declaration.
+        // Only specialize when it is the class the extends identifier binds to.
+        const parent = self.classDeclForCalleeIdent(base) orelse return &.{};
+        if (self.decl_index.primaryDecl(name) != parent) return &.{};
+        const params = self.typeParamsRangeOf(parent) orelse return &.{};
+        if (params.end < params.start or params.end - params.start != args.len) return &.{};
+
+        const Arg = struct { leaf: NodeIndex, arrays: usize, ty: ?TypeId, is_param: bool };
+        var checked: [8]Arg = undefined;
+        for (args, 0..) |raw, i| {
+            var leaf: NodeIndex = @fromBackingInt(@intCast(raw));
+            var arrays: usize = 0;
+            while (true) {
+                switch (self.ast_ref.nodeTag(leaf)) {
+                    .ts_array_type => arrays += 1,
+                    .ts_parenthesized_type => {},
+                    else => break,
+                }
+                leaf = self.ast_ref.nodeData(leaf).lhs;
+            }
+            if (self.ast_ref.nodeTag(leaf) != .ts_type_reference) return &.{};
+            const data = self.ast_ref.nodeData(leaf);
+            if (data.rhs != .none or (data.lhs != .none and self.ast_ref.nodeTag(data.lhs) != .identifier)) return &.{};
+            const token = self.ast_ref.nodeMainToken(leaf);
+            const spelling = self.ast_ref.tokenText(token);
+            const ty = self.resolveSimpleTypeNodeSafe(leaf);
+            var is_param = false;
+            if (ty == null) switch (self.ast_ref.tokens.items(.tag)[token]) {
+                .string_literal, .number_literal, .bigint_literal, .kw_true, .kw_false => {},
+                else => {
+                    const tp = self.typeParamNodeByName(decl, spelling) orelse return &.{};
+                    if (self.ast_ref.nodeData(tp).lhs != .none) return &.{};
+                    is_param = true;
+                },
+            };
+            checked[i] = .{ .leaf = leaf, .arrays = arrays, .ty = ty, .is_param = is_param };
+        }
+        for (checked[0..args.len], 0..) |arg, i| {
+            var ty = arg.ty orelse if (arg.is_param) blk: {
+                const spelling = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(arg.leaf));
+                break :blk self.store.typeParamOwned(spelling, .none, decl.toInt()) catch return &.{};
+            } else self.resolveTypeRef(arg.leaf);
+            for (0..arg.arrays) |_| ty = self.store.arrayOf(ty) catch return &.{};
+            buf[i] = ty;
+        }
+        return buf[0..args.len];
+    }
+
     /// Borrow the already-flattened props of a named parent. Rewalking its
     /// own extends/super chain would copy the same props at each level (#56).
     fn inheritedProps(self: *Checker, parent_name: []const u8) []const tymod.ObjectProp {
@@ -21054,6 +21124,18 @@ pub const Checker = struct {
         }
         const pt = self.store.get(structural);
         return if (pt.kind == .object_t) self.store.propsOf(pt.object_props) else &.{};
+    }
+
+    fn substituteInheritedProps(self: *Checker, name: []const u8, args: []const TypeId, props: []tymod.ObjectProp) void {
+        if (props.len == 0 or args.len == 0) return;
+        const decl = self.decl_index.primaryDecl(name) orelse return;
+        var bindings: DeclTypeArgBindings = undefined;
+        var subst = self.declTypeArgSubstitution(decl, args, &bindings) orelse return;
+        // A method's own type parameter can have the same name as the base's.
+        subst.owner = decl.toInt();
+        // The child already owns these copies. Apply this edge's arguments in
+        // place so the cached parent stays reusable and no extra object is built.
+        for (props) |*prop| self.substituteProp(prop, subst);
     }
 
     /// Build an object_t from an interface declaration's body.  Each
@@ -21147,25 +21229,19 @@ pub const Checker = struct {
             defer prop_parents.deinit(self.gpa);
             const extends = self.ast_ref.extra_data[id.extends_start..id.extends_end];
             for (extends, 0..) |raw, parent| {
-                var ext_node: NodeIndex = @fromBackingInt(@intCast(raw));
-                while (true) {
-                    const t_tag = self.ast_ref.nodeTag(ext_node);
-                    if (t_tag == .grouping_expr or t_tag == .ts_instantiation_expr) {
-                        ext_node = self.ast_ref.nodeData(ext_node).lhs;
-                        continue;
-                    }
-                    break;
-                }
+                const heritage = self.unwrapHeritage(@fromBackingInt(@intCast(raw)));
+                const ext_node = heritage.base;
                 if (self.ast_ref.nodeTag(ext_node) != .ts_type_reference and
                     self.ast_ref.nodeTag(ext_node) != .identifier) continue;
                 const ext_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(ext_node));
                 // Keep the base's type args (`extends Promise<any>`) so the
                 // facade can unwrap an interface that extends a Promise.
                 var ta_buf: [4]TypeId = undefined;
-                const ta = self.collectTypeArgs(ext_node, &ta_buf);
+                const ta = self.collectTypeArgsParamAware(heritage.args_node, &ta_buf);
                 if (self.store.typeRef(ext_name, ta)) |br| {
                     bases.append(self.gpa, br) catch return tymod.ID_UNKNOWN;
                 } else |_| {}
+                const first = props.items.len;
                 if (extends.len > 1) {
                     const seen = seen_parents.getOrPut(self.gpa, ext_name) catch return tymod.ID_UNKNOWN;
                     if (seen.found_existing) continue;
@@ -21183,6 +21259,7 @@ pub const Checker = struct {
                 } else {
                     props.appendSlice(self.gpa, self.inheritedProps(ext_name)) catch return tymod.ID_UNKNOWN;
                 }
+                self.substituteInheritedProps(ext_name, ta, props.items[first..]);
             }
         }
         // Count of inherited (extends-clause) props: own body props override ONLY
@@ -21740,20 +21817,19 @@ pub const Checker = struct {
         var base_n: usize = 0;
         // Inherit instance props through the full superclass chain.
         if (cd.super_class != .none) {
-            var sc = cd.super_class;
-            while (self.ast_ref.nodeTag(sc) == .grouping_expr or
-                self.ast_ref.nodeTag(sc) == .ts_instantiation_expr)
-            {
-                sc = self.ast_ref.nodeData(sc).lhs;
-            }
+            const heritage = self.unwrapHeritage(cd.super_class);
+            const sc = heritage.base;
             var inherited = false;
             if (self.ast_ref.nodeTag(sc) == .identifier) {
                 const parent_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(sc));
-                if (self.store.typeRef(parent_name, &.{})) |br| {
+                var ta_buf: [8]TypeId = undefined;
+                const ta = self.classHeritageArgs(decl, sc, parent_name, heritage.args_node, &ta_buf);
+                if (self.store.typeRef(parent_name, ta)) |br| {
                     base_buf[0] = br;
                     base_n = 1;
                 } else |_| {}
                 props.appendSlice(self.gpa, self.inheritedProps(parent_name)) catch return tymod.ID_UNKNOWN;
+                self.substituteInheritedProps(parent_name, ta, props.items);
                 inherited = props.items.len > 0;
             }
             // Couldn't resolve the parent's structural shape (e.g. extends a
@@ -30970,49 +31046,43 @@ pub const Checker = struct {
     /// to substitute each arg.  Returns `body` unchanged when there are no args or
     /// no matching type params.
     fn applyDeclTypeArgs(self: *Checker, ref_id: TypeId, name: []const u8, body: TypeId) TypeId {
-        const tr = self.store.get(ref_id);
-        const args_slice = self.store.idsOf(tr.list_data);
-        if (args_slice.len == 0) return body;
-
+        const args = self.store.idsOf(self.store.get(ref_id).list_data);
+        if (args.len == 0) return body;
         const decl = self.decl_index.primaryDecl(name) orelse return body;
-        var tp_start: u32 = 0;
-        var tp_end: u32 = 0;
+        var bindings: DeclTypeArgBindings = undefined;
+        const subst = self.declTypeArgSubstitution(decl, args, &bindings) orelse return body;
+        return self.substituteType(body, subst);
+    }
+
+    const DeclTypeArgBindings = struct {
+        keys: [8][]const u8 = undefined,
+        vals: [8]TypeId = undefined,
+    };
+
+    const TypeSubstitution = struct {
+        keys: []const []const u8,
+        vals: []const TypeId,
+        owner: ?u32 = null,
+    };
+
+    fn declTypeArgSubstitution(self: *Checker, decl: NodeIndex, args: []const TypeId, bindings: *DeclTypeArgBindings) ?TypeSubstitution {
         switch (self.ast_ref.nodeTag(decl)) {
-            .ts_interface_decl => {
-                const d = self.ast_ref.nodeData(decl);
-                const id = self.ast_ref.extraData(ast.InterfaceData, @backingInt(d.lhs));
-                tp_start = id.type_params;
-                tp_end = id.type_params_end;
-            },
-            .class_decl => {
-                const d = self.ast_ref.nodeData(decl);
-                const cd = self.ast_ref.extraData(ast.ClassData, @backingInt(d.lhs));
-                tp_start = cd.type_params;
-                tp_end = cd.type_params_end;
-            },
-            else => return body,
+            .ts_interface_decl, .class_decl => {},
+            else => return null,
         }
-        if (tp_end <= tp_start) return body;
-
-        // Snapshot args before substituteTypeId may realloc the type_id_pool.
-        var args_buf: [8]TypeId = undefined;
-        const arg_count = @min(args_slice.len, args_buf.len);
-        @memcpy(args_buf[0..arg_count], args_slice[0..arg_count]);
-
-        var keys_buf: [8][]const u8 = undefined;
-        var vals_buf: [8]TypeId = undefined;
-        var nsub: usize = 0;
-        const n = @min(@min(tp_end - tp_start, @as(u32, @intCast(arg_count))), @as(u32, keys_buf.len));
-        var i: u32 = 0;
-        while (i < n) : (i += 1) {
-            const tp: NodeIndex = @fromBackingInt(@intCast(self.ast_ref.extra_data[tp_start + i]));
+        const range = self.typeParamsRangeOf(decl) orelse return null;
+        if (range.end <= range.start or range.end > self.ast_ref.extra_data.len) return null;
+        const n = @min(range.end - range.start, args.len, bindings.keys.len);
+        var count: usize = 0;
+        for (self.ast_ref.extra_data[range.start..][0..n], args[0..n]) |raw, arg| {
+            const tp: NodeIndex = @fromBackingInt(@intCast(raw));
             if (self.ast_ref.nodeTag(tp) != .ts_type_parameter) continue;
-            keys_buf[nsub] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
-            vals_buf[nsub] = args_buf[i];
-            nsub += 1;
+            bindings.keys[count] = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp));
+            bindings.vals[count] = arg;
+            count += 1;
         }
-        if (nsub == 0) return body;
-        return self.substituteTypeId(body, keys_buf[0..nsub], vals_buf[0..nsub]);
+        if (count == 0) return null;
+        return .{ .keys = bindings.keys[0..count], .vals = bindings.vals[0..count] };
     }
 
     /// Walk a TypeId and replace any `type_ref` whose name matches a
@@ -31020,6 +31090,10 @@ pub const Checker = struct {
     /// array, tuple, object props).  Returns the original id when no
     /// substitution happened.
     fn substituteTypeId(self: *Checker, id: TypeId, keys: []const []const u8, vals: []const TypeId) TypeId {
+        return self.substituteType(id, .{ .keys = keys, .vals = vals });
+    }
+
+    fn substituteType(self: *Checker, id: TypeId, subst: TypeSubstitution) TypeId {
         // Structural substitution recurses through union/intersection/array/object/
         // function members; a self-referential instantiation (bluebird's
         // `then<U>(…): Bluebird<U>` whose params substitute through `Resolvable<U>
@@ -31046,7 +31120,7 @@ pub const Checker = struct {
             var new_args_buf: [8]TypeId = undefined;
             var changed = false;
             for (orig_args[0..aargs.len], 0..) |a, i| {
-                new_args_buf[i] = self.substituteTypeId(a, keys, vals);
+                new_args_buf[i] = self.substituteType(a, subst);
                 if (!new_args_buf[i].eq(a)) changed = true;
             }
             if (!changed) break :alias;
@@ -31061,7 +31135,7 @@ pub const Checker = struct {
                 if (self.evalComputedAlias(base, new_args)) |evaluated| return evaluated;
             }
             const bare_id = self.store.add(bare) catch break :alias;
-            const sub_body = self.substituteTypeId(bare_id, keys, vals);
+            const sub_body = self.substituteType(bare_id, subst);
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(self.gpa);
             buf.appendSlice(self.gpa, base) catch break :alias;
@@ -31083,7 +31157,10 @@ pub const Checker = struct {
             // element of `Readonly<T>[]` after Readonly unwraps) — substitute by
             // name. Without this, `Alias<Arg>['prop']` leaves T unsubstituted.
             .type_param => {
-                for (keys, vals) |k, v| {
+                if (subst.owner) |owner| {
+                    if (t.tp_owner != owner) return id;
+                }
+                for (subst.keys, subst.vals) |k, v| {
                     if (std.mem.eql(u8, k, t.name)) return v;
                 }
                 return id;
@@ -31093,8 +31170,10 @@ pub const Checker = struct {
                 // below can realloc types.items, invalidating the `t` pointer.
                 const ref_name = t.name;
                 const ref_list = t.list_data;
-                for (keys, vals) |k, v| {
-                    if (std.mem.eql(u8, k, ref_name)) return v;
+                if (subst.owner == null) {
+                    for (subst.keys, subst.vals) |k, v| {
+                        if (std.mem.eql(u8, k, ref_name)) return v;
+                    }
                 }
                 // Substitute through type args (e.g. `Promise<T>`).
                 const args_slice = self.store.idsOf(ref_list);
@@ -31108,16 +31187,16 @@ pub const Checker = struct {
                 var new_args_buf: [8]TypeId = undefined;
                 var changed = false;
                 for (args, 0..) |a, i| {
-                    new_args_buf[i] = self.substituteTypeId(a, keys, vals);
+                    new_args_buf[i] = self.substituteType(a, subst);
                     if (!new_args_buf[i].eq(a)) changed = true;
                 }
                 if (!changed) return id;
                 return self.store.typeRef(ref_name, new_args_buf[0..args.len]) catch id;
             },
-            .union_t => return self.substituteList(id, t, keys, vals, .union_t),
-            .intersection_t => return self.substituteList(id, t, keys, vals, .intersection_t),
-            .array_t, .readonly_array_t, .tuple_t, .rest_t => return self.substituteArrayLike(id, t, keys, vals),
-            .object_t => return self.substituteObject(id, t, keys, vals),
+            .union_t => return self.substituteList(id, t, subst, .union_t),
+            .intersection_t => return self.substituteList(id, t, subst, .intersection_t),
+            .array_t, .readonly_array_t, .tuple_t, .rest_t => return self.substituteArrayLike(id, t, subst),
+            .object_t => return self.substituteObject(id, t, subst),
             .function_t => {
                 // Substitute type params into each signature's param types and return type.
                 const sigs_slice = self.store.signaturesOf(t.signatures);
@@ -31145,10 +31224,10 @@ pub const Checker = struct {
                     const old_params = op_buf[0..op_slice.len];
                     var new_params_buf: [8]TypeId = undefined;
                     for (old_params, 0..) |p, pi| {
-                        new_params_buf[pi] = self.substituteTypeId(p, keys, vals);
+                        new_params_buf[pi] = self.substituteType(p, subst);
                         if (!new_params_buf[pi].eq(p)) changed = true;
                     }
-                    const new_ret = self.substituteTypeId(sig.return_type, keys, vals);
+                    const new_ret = self.substituteType(sig.return_type, subst);
                     if (!new_ret.eq(sig.return_type)) changed = true;
                     // Snapshot names + optional flags before appendSignatureParamsFull —
                     // that call may grow the pools, invalidating borrowed slices.
@@ -31218,7 +31297,7 @@ pub const Checker = struct {
         }
     }
 
-    fn substituteList(self: *Checker, id: TypeId, t: *const tymod.Type, keys: []const []const u8, vals: []const TypeId, kind: tymod.TypeKind) TypeId {
+    fn substituteList(self: *Checker, id: TypeId, t: *const tymod.Type, subst: TypeSubstitution, kind: tymod.TypeKind) TypeId {
         const members_slice = self.store.idsOf(t.list_data);
         if (members_slice.len == 0) return id;
         var members_buf: [16]TypeId = undefined;
@@ -31229,7 +31308,7 @@ pub const Checker = struct {
         var new_buf: [16]TypeId = undefined;
         var changed = false;
         for (members, 0..) |m, i| {
-            new_buf[i] = self.substituteTypeId(m, keys, vals);
+            new_buf[i] = self.substituteType(m, subst);
             if (!new_buf[i].eq(m)) changed = true;
         }
         if (!changed) return id;
@@ -31237,7 +31316,7 @@ pub const Checker = struct {
         return self.store.intersectionOf(new_buf[0..members.len]) catch id;
     }
 
-    fn substituteArrayLike(self: *Checker, id: TypeId, t: *const tymod.Type, keys: []const []const u8, vals: []const TypeId) TypeId {
+    fn substituteArrayLike(self: *Checker, id: TypeId, t: *const tymod.Type, subst: TypeSubstitution) TypeId {
         const elems_slice = self.store.idsOf(t.list_data);
         if (elems_slice.len == 0) return id;
         if (t.kind == .tuple_t) {
@@ -31249,7 +31328,7 @@ pub const Checker = struct {
             var new_buf: [16]TypeId = undefined;
             var changed = false;
             for (elems, 0..) |m, i| {
-                new_buf[i] = self.substituteTypeId(m, keys, vals);
+                new_buf[i] = self.substituteType(m, subst);
                 if (!new_buf[i].eq(m)) changed = true;
             }
             if (!changed) return id;
@@ -31257,14 +31336,14 @@ pub const Checker = struct {
         }
         // Copy the element id out before recursing (the borrowed slice dangles).
         const elem0 = elems_slice[0];
-        const new_elem = self.substituteTypeId(elem0, keys, vals);
+        const new_elem = self.substituteType(elem0, subst);
         if (new_elem.eq(elem0)) return id;
         if (t.kind == .readonly_array_t) return self.store.readonlyArrayOf(new_elem) catch id;
         if (t.kind == .rest_t) return self.store.restOf(new_elem) catch id;
         return self.store.arrayOf(new_elem) catch id;
     }
 
-    fn substituteObject(self: *Checker, id: TypeId, t: *const tymod.Type, keys: []const []const u8, vals: []const TypeId) TypeId {
+    fn substituteObject(self: *Checker, id: TypeId, t: *const tymod.Type, subst: TypeSubstitution) TypeId {
         // Snapshot the TYPE too, not just its props: `t` borrows into the store's
         // type array, and the substitution below calls `store.add`, which can
         // realloc it.  Reading `t.*` afterwards would copy a dangling struct
@@ -31281,20 +31360,10 @@ pub const Checker = struct {
         var new_buf: [16]tymod.ObjectProp = undefined;
         var changed = false;
         for (props, 0..) |p, i| {
-            const new_pty = self.substituteTypeId(p.type_id, keys, vals);
-            // Copy wholesale (preserving is_static / index-signature / quote
-            // flags), then substitute the type fields.
             new_buf[i] = p;
-            new_buf[i].type_id = new_pty;
-            if (!new_pty.eq(p.type_id)) changed = true;
-            // Divergent accessor: substitute the setter (write) type too, so
-            // `set foo(s: T | undefined)` on `Class<string>` writes `string |
-            // undefined`, not the un-substituted `T | undefined`.
-            if (p.has_write_type) {
-                const new_wty = self.substituteTypeId(p.write_type_id, keys, vals);
-                new_buf[i].write_type_id = new_wty;
-                if (!new_wty.eq(p.write_type_id)) changed = true;
-            }
+            self.substituteProp(&new_buf[i], subst);
+            if (!new_buf[i].type_id.eq(p.type_id) or
+                (p.has_write_type and !new_buf[i].write_type_id.eq(p.write_type_id))) changed = true;
         }
         if (!changed) return id;
         // Rebuild by COPYING the original type and swapping only the props:
@@ -31311,6 +31380,12 @@ pub const Checker = struct {
         nt.alias_name = "";
         nt.display_name = "";
         return self.store.add(nt) catch id;
+    }
+
+    fn substituteProp(self: *Checker, prop: *tymod.ObjectProp, subst: TypeSubstitution) void {
+        prop.type_id = self.substituteType(prop.type_id, subst);
+        // A divergent accessor keeps a separate setter type.
+        if (prop.has_write_type) prop.write_type_id = self.substituteType(prop.write_type_id, subst);
     }
 
     /// Look up a property on a lib type_ref (Promise / Array / Set /
@@ -36035,6 +36110,112 @@ test "inheritance bookkeeping: a diamond retains the shared property once (#65)"
     }
     const diamond = c.store.get(c.resolveDeclaredType("Diamond").?);
     try std.testing.expectEqual(@as(usize, 3), c.store.propsOf(diamond.object_props).len);
+}
+
+test "generic heritage: interface arguments compose across direct bases (#65)" {
+    const src =
+        \\interface G<T> { g: T; f(value: T): T; id<T>(value: T): T; label: string | number }
+        \\interface Extra { extra: boolean }
+        \\interface H<U> extends Extra, G<U[]> { label: string }
+        \\interface K<V> extends H<V> {}
+        \\interface L extends K<number> {}
+        \\declare const l: L, k: K<string>, h: H<number>, direct: G<boolean>;
+        \\l.g; k.g; h.g; direct.g; l.f; l.id; l.label; l.extra;
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    const expected = [_][]const u8{
+        "number[]",                      "string[]",           "number[]", "boolean",
+        "(value: number[]) => number[]", "<T>(value: T) => T", "string",   "boolean",
+    };
+    for (expected, 0..) |want, i| {
+        const got = try c.typeToString(c.typeOf(file.nth(.member_expr, i)));
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const leaf = c.store.get(c.resolveDeclaredType("L").?);
+    const bases = c.store.idsOf(leaf.list_data);
+    try std.testing.expectEqual(@as(usize, 1), bases.len);
+    try std.testing.expectEqualStrings("K<number>", try c.typeToString(bases[0]));
+}
+
+test "generic heritage: class arguments compose across direct superclasses (#65)" {
+    const src =
+        \\class Base<T> {
+        \\  value!: T;
+        \\  get item(): T { return null!; }
+        \\  set item(value: T | undefined) {}
+        \\  label: string | number = '';
+        \\}
+        \\type U = boolean;
+        \\class Middle<U> extends Base<(U)[]> { override label = ''; }
+        \\class Later<V> extends Middle<V> {}
+        \\class Leaf extends Later<number> {}
+        \\class Literal extends Base<"yes"> {}
+        \\declare const leaf: Leaf, later: Later<string>, middle: Middle<number>, base: Base<boolean>;
+        \\declare const literal: Literal;
+        \\leaf.value; later.value; middle.value; base.value; leaf.label; leaf.item; literal.value;
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    const c = &file.checker;
+    for ([_][]const u8{ "number[]", "string[]", "number[]", "boolean", "string", "number[]", "\"yes\"" }, 0..) |want, i| {
+        const got = try c.typeToString(c.typeOf(file.nth(.member_expr, i)));
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const leaf = c.store.get(c.resolveDeclaredType("Leaf").?);
+    const bases = c.store.idsOf(leaf.list_data);
+    try std.testing.expectEqual(@as(usize, 1), bases.len);
+    try std.testing.expectEqualStrings("Later<number>", try c.typeToString(bases[0]));
+    for (c.store.propsOf(leaf.object_props)) |prop| {
+        if (!std.mem.eql(u8, prop.name, "item")) continue;
+        try std.testing.expect(prop.has_write_type);
+        try std.testing.expectEqualStrings("number[] | undefined", try c.typeToString(prop.write_type_id));
+        break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "generic heritage: alias arguments leave the whole class edge bare in either query order (#65)" {
+    const src =
+        \\declare class Component<K, P> { readonly kind: K; readonly props: P; }
+        \\type Fields = { onPick: Picker["pick"]; id: Picker["id"] };
+        \\type Props = Fields;
+        \\class Picker extends Component<number, Props> {
+        \\  id: number = 1;
+        \\  pick(id: number): string { return String(id); }
+        \\}
+        \\declare const picker: Picker, options: Props;
+        \\picker.pick; picker.id; options.onPick; options.id; options.onPick(2);
+    ;
+    const expected = [_][]const u8{ "(id: number) => string", "number", "(id: number) => string", "number" };
+    for ([_][4]usize{ .{ 0, 1, 2, 3 }, .{ 2, 3, 0, 1 } }) |order| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const c = &file.checker;
+        for (order) |i| {
+            try std.testing.expectEqualStrings(expected[i], try c.typeToString(c.typeOf(file.nth(.member_expr, i))));
+            if (i == 0 and order[0] == 0) {
+                try std.testing.expect(c.typeCacheGet("Props", null) == null);
+                try std.testing.expect(c.typeCacheGet("Fields", null) == null);
+            }
+        }
+        try std.testing.expectEqual(tymod.ID_STRING, c.typeOf(file.nth(.call_expr, 1)));
+        const picker = c.resolveDeclaredType("Picker").?;
+        const bases = c.store.idsOf(c.store.get(picker).list_data);
+        try std.testing.expectEqual(@as(usize, 1), bases.len);
+        try std.testing.expectEqualStrings("Component", try c.typeToString(bases[0]));
+        try std.testing.expectEqualStrings("K", try c.typeToString(try testPropType(c, picker, "kind")));
+        try std.testing.expect(!c.depthLimitStatus().incomplete());
+    }
 }
 
 test "class chain: an override two levels down wins over the middle one (#56)" {
