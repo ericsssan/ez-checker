@@ -13,6 +13,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- Interfaces with more than eight direct bases retain their bases and inherited named members. Class chains retain inherited members beyond the old 32-class limit in either query order. The checker still reports cuts when inheritance resolution reaches the stack budget. Interface diamonds list a shared named member once. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
 - The CLI keeps value and declared-type import fallbacks at its 64-hop limit only for the running query, allowing a later query with a shorter import path to resolve the dependency. ([#96](https://github.com/ericsssan/ez-checker/issues/96))
 - Narrowing under long `&&` and `||` guards is faster and uses less memory. ([#53](https://github.com/ericsssan/ez-checker/issues/53))
 - A string, number, boolean, bigint or symbol now has some of the members the checked file adds to its wrapper interface (or to `Object`), in `declare global` or at the top level of a script, under names the lib does not declare. Only a member declared once, with keyword and literal types, is typed: no generics, references to other types, object types, overloads, accessors, or quoted or computed names, and the interface has no `extends` and no quoted or computed member. Anything else is left as before. ([#112](https://github.com/ericsssan/ez-checker/issues/112))
