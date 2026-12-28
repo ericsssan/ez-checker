@@ -9,9 +9,11 @@ All notable changes to this project are documented here. Versions follow [Semant
 - `Checker.isConditionalAliasRef(id)` tells a lint rule that a type is an unexpanded reference `Name<args>` to a conditional alias of the file, whose result is not known. ([ericsssan/ez#127](https://github.com/ericsssan/ez/issues/127))
 - `Checker.depthLimitStatus()` reports stack-budget cuts with a per-file count and the first affected query location. The CLI reports incomplete types on stderr, and the oracle includes a stack-limit hit count. ([#47](https://github.com/ericsssan/ez-checker/issues/47))
 - `Checker.canParseHere()` tells a module resolver whether enough of the running query's stack budget is left to parse a module. The CLI uses it: a dependency is parsed only while enough of the budget is left. ([#91](https://github.com/ericsssan/ez-checker/issues/91))
+- `Checker.noteImportDepthCut()` lets a module resolver report that its own import-depth limit prevented an answer. Call it before returning null so the active query keeps affected types only provisionally. ([#96](https://github.com/ericsssan/ez-checker/issues/96))
 
 ### Fixed
 
+- The CLI keeps value and declared-type import fallbacks at its 64-hop limit only for the running query, allowing a later query with a shorter import path to resolve the dependency. ([#96](https://github.com/ericsssan/ez-checker/issues/96))
 - Narrowing under long `&&` and `||` guards is faster and uses less memory. ([#53](https://github.com/ericsssan/ez-checker/issues/53))
 - A string, number, boolean, bigint or symbol now has some of the members the checked file adds to its wrapper interface (or to `Object`), in `declare global` or at the top level of a script, under names the lib does not declare. Only a member declared once, with keyword and literal types, is typed: no generics, references to other types, object types, overloads, accessors, or quoted or computed names, and the interface has no `extends` and no quoted or computed member. Anything else is left as before. ([#112](https://github.com/ericsssan/ez-checker/issues/112))
 - Narrowing long optional chains (`if (a?.b?.c…) a?.b?.c…`) is much faster: its time no longer grows quadratically or worse with the number of parts. ([#107](https://github.com/ericsssan/ez-checker/issues/107))
