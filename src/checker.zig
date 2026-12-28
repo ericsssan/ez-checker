@@ -996,6 +996,12 @@ const SpineIndex = struct {
     refs_built: bool = false,
     indexed_roots: std.AutoHashMapUnmanaged(u32, void) = .empty,
     relevant: std.AutoHashMapUnmanaged(Key, std.ArrayListUnmanaged(u32)) = .empty,
+    /// References mentioning each (root, path); linear in the file.
+    mentions: std.AutoHashMapUnmanaged(Mention, std.ArrayListUnmanaged(u32)) = .empty,
+    /// The mentions already put into `relevant`.
+    spread: std.AutoHashMapUnmanaged(Mention, void) = .empty,
+
+    const Mention = struct { root: u32, path: u32 };
 
     fn deinit(self: *SpineIndex, gpa: std.mem.Allocator) void {
         var spines = self.spines.valueIterator();
@@ -1007,12 +1013,16 @@ const SpineIndex = struct {
         while (refs.next()) |list| list.deinit(gpa);
         var relevant = self.relevant.valueIterator();
         while (relevant.next()) |list| list.deinit(gpa);
+        var mentions = self.mentions.valueIterator();
+        while (mentions.next()) |list| list.deinit(gpa);
         self.positions.deinit(gpa);
         self.spines.deinit(gpa);
         self.owners.deinit(gpa);
         self.refs.deinit(gpa);
         self.indexed_roots.deinit(gpa);
         self.relevant.deinit(gpa);
+        self.mentions.deinit(gpa);
+        self.spread.deinit(gpa);
     }
 };
 
@@ -7635,27 +7645,37 @@ pub const Checker = struct {
         var start = end;
         var below: ?[2]TypeId = null;
         var next_pos: u32 = 0;
+        const memoizable = self.evolving_in_progress.count() == 0 and
+            self.building_n == 0 and self.infer_pass2_depth == 0;
         while (start > 0) : (start -= 1) {
             const link = spine.links[relevant[start - 1]];
-            below = switch (target) {
-                .symbol => |sym| self.narrow_spine_memo.get(.{ .node = link.toInt(), .sym = sym.toInt(), .ty = ty.toInt() }),
-                .member => self.member_spine_memo.get(.{ .node = link.toInt(), .ty = ty.toInt(), .path = path }),
-            };
+            below = self.spineMemoGet(link, target, ty, path);
             if (below != null) {
                 next_pos = relevant[start - 1] + 1;
                 break;
             }
         }
+        // The lowest link also holds the bottom operand.  Unless it mentions
+        // the target, and so is remembered below, remember it on its own.
+        const keep_bottom = relevant.len == 0 or relevant[0] != 0;
+        if (below == null and keep_bottom) {
+            below = self.spineMemoGet(spine.links[0], target, ty, path);
+            if (below != null) next_pos = 1;
+        }
         // [0] = narrowed by the link being true, [1] = by it being false.
         var pair: [2]TypeId = below orelse blk: {
             const bottom = self.ast_ref.nodeData(spine.links[0]).lhs;
-            break :blk .{
+            var p: [2]TypeId = .{
                 self.applySpineOperand(bottom, target, ty, false),
                 self.applySpineOperand(bottom, target, ty, true),
             };
+            if (keep_bottom) {
+                self.skipSpineLinks(spine, target, ty, &p, 0, 1);
+                next_pos = 1;
+                if (memoizable and !self.queryTripped()) self.spineMemoPut(spine.links[0], target, ty, path, p);
+            }
+            break :blk p;
         };
-        const memoizable = self.evolving_in_progress.count() == 0 and
-            self.building_n == 0 and self.infer_pass2_depth == 0;
         while (start < end) : (start += 1) {
             const pos = relevant[start];
             self.skipSpineLinks(spine, target, ty, &pair, next_pos, pos);
@@ -7683,15 +7703,24 @@ pub const Checker = struct {
                 };
                 pair[1] = self.applySpineOperand(rhs, target, pair[1], true);
             }
-            if (memoizable and !self.queryTripped()) {
-                switch (target) {
-                    .symbol => |sym| self.narrow_spine_memo.put(self.gpa, .{ .node = link.toInt(), .sym = sym.toInt(), .ty = ty.toInt() }, pair) catch {},
-                    .member => self.member_spine_memo.put(self.gpa, .{ .node = link.toInt(), .ty = ty.toInt(), .path = path }, pair) catch {},
-                }
-            }
+            if (memoizable and !self.queryTripped()) self.spineMemoPut(link, target, ty, path, pair);
         }
         self.skipSpineLinks(spine, target, ty, &pair, next_pos, at.pos + 1);
         return pair;
+    }
+
+    fn spineMemoGet(self: *Checker, link: NodeIndex, target: SpineTarget, ty: TypeId, path: u32) ?[2]TypeId {
+        return switch (target) {
+            .symbol => |sym| self.narrow_spine_memo.get(.{ .node = link.toInt(), .sym = sym.toInt(), .ty = ty.toInt() }),
+            .member => self.member_spine_memo.get(.{ .node = link.toInt(), .ty = ty.toInt(), .path = path }),
+        };
+    }
+
+    fn spineMemoPut(self: *Checker, link: NodeIndex, target: SpineTarget, ty: TypeId, path: u32, pair: [2]TypeId) void {
+        switch (target) {
+            .symbol => |sym| self.narrow_spine_memo.put(self.gpa, .{ .node = link.toInt(), .sym = sym.toInt(), .ty = ty.toInt() }, pair) catch {},
+            .member => self.member_spine_memo.put(self.gpa, .{ .node = link.toInt(), .ty = ty.toInt(), .path = path }, pair) catch {},
+        }
     }
 
     fn applySpineOperand(self: *Checker, operand: NodeIndex, target: SpineTarget, ty: TypeId, negate: bool) TypeId {
@@ -7811,25 +7840,57 @@ pub const Checker = struct {
             },
         }
         try self.indexRoot(root);
+        try self.spreadMention(root, key);
         const found = self.spine_index.relevant.getPtr(.{ .top = top, .root = root, .path = key });
         return if (found) |list| list.items else &.{};
     }
 
-    /// Note that the links around `ref` mention `path` (0: the symbol).
-    fn indexMention(self: *Checker, ref: u32, root: u32, path: u32, touched: *std.ArrayListUnmanaged(SpineIndex.Key)) !void {
+    /// Put the mentions of one queried path into the long spines around them.
+    /// Shorter spines are never folded, so they get no list.
+    fn spreadMention(self: *Checker, root: u32, path: u32) !void {
         const index = &self.spine_index;
-        var link = try self.owningLink(ref);
-        while (link != @backingInt(NodeIndex.none)) {
-            const at = try self.spineOf(@fromBackingInt(@intCast(link)));
-            const key: SpineIndex.Key = .{ .top = at.top, .root = root, .path = path };
-            const gop = try index.relevant.getOrPut(self.gpa, key);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .empty;
-                try touched.append(self.gpa, key);
+        const what: SpineIndex.Mention = .{ .root = root, .path = path };
+        if (index.spread.contains(what)) return;
+        const refs: []const u32 = if (index.mentions.get(what)) |list| list.items else &.{};
+        var touched: std.ArrayListUnmanaged(SpineIndex.Key) = .empty;
+        defer touched.deinit(self.gpa);
+        for (refs) |ref| {
+            var link = try self.owningLink(ref);
+            while (link != @backingInt(NodeIndex.none)) {
+                const at = try self.spineOf(@fromBackingInt(@intCast(link)));
+                if (index.spines.get(at.top).?.links.len >= spine_prewarm_min) {
+                    const key: SpineIndex.Key = .{ .top = at.top, .root = root, .path = path };
+                    const gop = try index.relevant.getOrPut(self.gpa, key);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .empty;
+                        try touched.append(self.gpa, key);
+                    } else if (gop.value_ptr.getLastOrNull() == at.pos) {
+                        break; // this link and those above it are recorded
+                    }
+                    try gop.value_ptr.append(self.gpa, at.pos);
+                }
+                link = try self.owningLink(at.top);
             }
-            try gop.value_ptr.append(self.gpa, at.pos);
-            link = try self.owningLink(at.top);
         }
+        // Two mentions in one operand can record its link twice.
+        for (touched.items) |key| {
+            const list = index.relevant.getPtr(key).?;
+            std.mem.sort(u32, list.items, {}, std.sort.asc(u32));
+            var n: usize = 1;
+            for (list.items[1..]) |pos| {
+                if (pos == list.items[n - 1]) continue;
+                list.items[n] = pos;
+                n += 1;
+            }
+            list.shrinkRetainingCapacity(n);
+        }
+        try index.spread.put(self.gpa, what, {});
+    }
+
+    fn noteMention(self: *Checker, ref: u32, root: u32, path: u32) !void {
+        const gop = try self.spine_index.mentions.getOrPut(self.gpa, .{ .root = root, .path = path });
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.gpa, ref);
     }
 
     /// Record, for every spine around a reference to `root`, which links
@@ -7854,17 +7915,15 @@ pub const Checker = struct {
         }
         const refs: []const u32 = if (index.refs.get(root)) |list| list.items else &.{};
         const NONE: u32 = @backingInt(NodeIndex.none);
-        var touched: std.ArrayListUnmanaged(SpineIndex.Key) = .empty;
-        defer touched.deinit(self.gpa);
         for (refs) |ref| {
-            try self.indexMention(ref, root, 0, &touched);
+            try self.noteMention(ref, root, 0);
             var chain: u32 = ref;
             var path: u32 = 0;
             while (true) {
                 const next = self.accessPath(@fromBackingInt(@intCast(chain))).eq;
                 if (next == 0) break;
                 // Grouping around a chain names the same path again.
-                if (next != path) try self.indexMention(ref, root, next, &touched);
+                if (next != path) try self.noteMention(ref, root, next);
                 path = next;
                 const p = self.semantic.parent_indices[chain];
                 if (p == NONE) break;
@@ -7876,18 +7935,6 @@ pub const Checker = struct {
                 if (self.ast_ref.nodeData(parent).lhs.toInt() != chain) break;
                 chain = p;
             }
-        }
-        // Two mentions in one operand record its link twice.
-        for (touched.items) |key| {
-            const list = index.relevant.getPtr(key).?;
-            std.mem.sort(u32, list.items, {}, std.sort.asc(u32));
-            var n: usize = 1;
-            for (list.items[1..]) |pos| {
-                if (pos == list.items[n - 1]) continue;
-                list.items[n] = pos;
-                n += 1;
-            }
-            list.shrinkRetainingCapacity(n);
         }
         try index.indexed_roots.put(self.gpa, root, {});
     }
@@ -35160,6 +35207,8 @@ const DeepCheck = struct {
     limit_hit: bool,
     path_steps: u64,
     spine_entries: usize,
+    spine_lists: usize,
+    member_entries: usize,
 };
 
 /// `head ++ link × n ++ mid ++ closer × n ++ tail`.
@@ -35211,7 +35260,7 @@ fn deepCheck(out_gpa: std.mem.Allocator, src: []const u8, opts: CheckerOpts) !De
         i -= 1;
         _ = checker.typeOf(@fromBackingInt(@intCast(i)));
     }
-    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps, .spine_entries = checker.narrow_spine_memo.count() + checker.member_spine_memo.count(), .limit_hit = checker.depth_limit_hit };
+    return .{ .display = try out_gpa.dupe(u8, try checker.typeToString(ty)), .path_steps = checker.path_steps, .spine_entries = checker.narrow_spine_memo.count() + checker.member_spine_memo.count(), .spine_lists = checker.spine_index.relevant.count(), .member_entries = checker.member_spine_memo.count(), .limit_hit = checker.depth_limit_hit };
 }
 
 /// The chain `head (link × n) mid (closer × n) tail` types the same at
@@ -35755,6 +35804,48 @@ test "deep chains: a guard over many targets remembers each link once (#53)" {
         try std.testing.expect(!got.limit_hit);
         try std.testing.expect(got.spine_entries < 8 * n);
     }
+}
+
+test "deep chains: guards nested inside a guard get no lists of their own (#53)" {
+    // `p && … && (o.a && (o.a && …))`: only the long guard is folded, so only
+    // it lists the links that mention a path.
+    const gpa = std.testing.allocator;
+    const nest = try deepSource(gpa, "", "(o.a && ", 100, "p", ")", "");
+    defer gpa.free(nest);
+    const guard = try deepSource(gpa, "declare var o: { a?: string }; declare var p: boolean; if (p", " && p", 70, " && ", "", "");
+    defer gpa.free(guard);
+    const src = try std.mem.concat(gpa, u8, &.{ guard, nest, ") { var r = o.a; r; }" });
+    defer gpa.free(src);
+    const got = try deepCheck(gpa, src, .{});
+    defer gpa.free(got.display);
+    try std.testing.expectEqualStrings("string", got.display);
+    try std.testing.expect(!got.limit_hit);
+    try std.testing.expect(got.spine_lists < 8);
+}
+
+test "deep chains: the first operand of a guard is remembered for a path (#53)" {
+    // `((o.a && o.a) && …) && p && …`: no link above the first operand
+    // mentions `o.a`, so its narrowing by that operand is remembered once
+    // rather than redone at every read.
+    const gpa = std.testing.allocator;
+    var operand: []u8 = try gpa.dupe(u8, "o.a");
+    defer gpa.free(operand);
+    for (0..6) |_| {
+        const next = try std.fmt.allocPrint(gpa, "({s} && {s})", .{ operand, operand });
+        gpa.free(operand);
+        operand = next;
+    }
+    const head = try std.mem.concat(gpa, u8, &.{ "declare var o: { a?: string }; declare var p: boolean; if (", operand });
+    defer gpa.free(head);
+    const guard = try deepSource(gpa, head, " && p", 66, ") {", "", "");
+    defer gpa.free(guard);
+    const src = try std.mem.concat(gpa, u8, &.{ guard, " var r = o.a; r; }" });
+    defer gpa.free(src);
+    const got = try deepCheck(gpa, src, .{});
+    defer gpa.free(got.display);
+    try std.testing.expectEqualStrings("string", got.display);
+    try std.testing.expect(!got.limit_hit);
+    try std.testing.expectEqual(1, got.member_entries);
 }
 
 test "deep chains: links that skip a target carry it through both operators (#53)" {
