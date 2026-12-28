@@ -396,7 +396,10 @@ fn resolveExportType(
 ) ?ez.types.TypeId {
     _ = gpa;
     const self: *Program = @ptrCast(@alignCast(ctx));
-    if (self.query_depth >= max_import_depth) return null;
+    if (self.query_depth >= max_import_depth) {
+        Checker.noteImportDepthCut();
+        return null;
+    }
     self.query_depth += 1;
     defer self.query_depth -= 1;
     const f = self.resolveSpec(from_dir, spec) orelse return null;
@@ -415,7 +418,10 @@ fn resolveExportValueType(
 ) ?ez.types.TypeId {
     _ = gpa;
     const self: *Program = @ptrCast(@alignCast(ctx));
-    if (self.query_depth >= max_import_depth) return null;
+    if (self.query_depth >= max_import_depth) {
+        Checker.noteImportDepthCut();
+        return null;
+    }
     self.query_depth += 1;
     defer self.query_depth -= 1;
     const f = self.resolveSpec(from_dir, spec) orelse return null;

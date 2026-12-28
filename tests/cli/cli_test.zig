@@ -311,6 +311,64 @@ test "types: an import chain past max_import_depth is unresolved, not a stack ov
     try testing.expect(std.mem.indexOf(u8, short.out, "2:14  v : 1\n") != null);
 }
 
+fn checkImportDepthRecovery(declared: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = cli.Program.init(a, null, .{});
+    const leaf = cli.max_import_depth + 1;
+    for (0..leaf + 1) |i| {
+        const name = try std.fmt.allocPrint(a, "/depth/m{d}.ts", .{i});
+        const src = if (i == leaf)
+            "export const v = 1; export interface T { marker: number }"
+        else
+            try std.fmt.allocPrint(a, "import {{ v as u, T as U }} from './m{d}'; export const v = u; export interface T extends U {{}}", .{i + 1});
+        _ = try program.addFile(name, name, src);
+    }
+    const root = try program.analyze(program.files.items[0]);
+    try testing.expect(!try hasCompleteExport(root, declared));
+    // The CLI loaded exactly the allowed number of dependencies, and the
+    // checker never ran out of native stack.
+    try testing.expectEqual(cli.max_import_depth, program.deps.count());
+    try testing.expectEqual(0, root.checker.depthLimitStatus().hits);
+    var deps = program.deps.valueIterator();
+    while (deps.next()) |dep| try testing.expectEqual(0, dep.*.?.checker.depthLimitStatus().hits);
+
+    // Ask the same cached dependency as a root. Its acyclic suffix fits
+    // exactly within the depth cap, allowing both queries to recover.
+    const suffix = program.deps.get("/depth/m1.ts").?.?;
+    try testing.expect(try hasCompleteExport(suffix, declared));
+    try testing.expect(try hasCompleteExport(root, declared));
+}
+
+fn hasCompleteExport(unit: *cli.Unit, declared: bool) !bool {
+    if (declared) {
+        const ty = unit.checker.exportedTypeOf("T") orelse return error.MissingExport;
+        const props = unit.checker.store.propsOf(unit.checker.store.get(ty).object_props);
+        return props.len == 1 and std.mem.eql(u8, props[0].name, "marker");
+    }
+    const ty = unit.checker.exportedValueTypeOf("v") orelse return error.MissingExport;
+    return std.mem.eql(u8, try unit.checker.typeToString(ty), "1");
+}
+
+test "types: an import-depth cut leaves no truncated value types cached" {
+    var result: anyerror!void = error.NotRun;
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, runImportDepthRecovery, .{ false, &result });
+    thread.join();
+    return result;
+}
+
+test "types: an import-depth cut leaves no truncated declared types cached" {
+    var result: anyerror!void = error.NotRun;
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, runImportDepthRecovery, .{ true, &result });
+    thread.join();
+    return result;
+}
+
+fn runImportDepthRecovery(declared: bool, result: *anyerror!void) void {
+    result.* = checkImportDepthRecovery(declared);
+}
+
 test "types: the disk fallback only reads files under a root" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

@@ -1083,7 +1083,7 @@ pub const Checker = struct {
     /// types in this file were cut short (a pathologically deep expression or
     /// declaration chain) rather than computed.
     depth_limit_hit: bool = false,
-    /// Nodes typed while the current query ran out of stack.  Their types
+    /// Nodes typed after the current query was cut short.  Their types
     /// may be truncated, so they serve only the outermost query running then
     /// (its rest reuses them instead of re-tripping) and are reset to `.none`
     /// before any later one reads them (see `endQuery`).
@@ -1982,7 +1982,7 @@ pub const Checker = struct {
             if (!self.queryTripped()) {
                 self.node_types[idx] = computed;
             } else if (self.trip_provisional.append(self.gpa, idx)) {
-                // Computed while the query ran out of stack, so possibly
+                // Computed after a cut, so possibly
                 // truncated: reuse it for the rest of this query only.
                 self.node_types[idx] = computed;
             } else |_| {
@@ -2009,11 +2009,14 @@ pub const Checker = struct {
     /// checkers of a query use one native stack, so they share its budget.
     threadlocal var running_query: ?*Checker = null;
 
-    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry in
+    /// Stack-budget and import-depth cuts plus reuses of a `trip_provisional_types` entry in
     /// the running outermost query, by any checker.  One count for all of
     /// them: in an import cycle a module is asked again while it answers, and
     /// can then read a cut result along a path `running_query` does not show.
     threadlocal var query_cuts: u64 = 0;
+
+    /// Successful declared-type imports may contain an import-depth fallback.
+    threadlocal var query_import_depth_cut: bool = false;
 
     /// Calls made after such a cut, any of which may answer from a cut result
     /// without counting one.  `resolveDeclaredTypeIn` compares it around an
@@ -2027,6 +2030,7 @@ pub const Checker = struct {
     noinline fn beginQuery(self: *Checker, frame: usize, origin: QueryOrigin) bool {
         if (running_query == null) {
             query_cuts = 0;
+            query_import_depth_cut = false;
         } else if (query_cuts != 0) {
             calls_after_cut +%= 1;
         }
@@ -2104,6 +2108,15 @@ pub const Checker = struct {
         if (@frameAddress() -| q.stack_limit >= need) return true;
         q.countCut();
         return false;
+    }
+
+    /// A module resolver can report a temporary refusal at its import depth
+    /// limit before returning null. The running query keeps affected results
+    /// only provisionally. Native-stack diagnostics count their own cuts.
+    pub fn noteImportDepthCut() void {
+        if (running_query == null) return;
+        query_cuts +%= 1;
+        query_import_depth_cut = true;
     }
 
     /// Source offset that stands for the current query: the main token of its
@@ -20393,11 +20406,16 @@ pub const Checker = struct {
         const decl = self.decl_index.primaryDecl(name) orelse {
             const cuts_before = query_cuts +% calls_after_cut;
             // Not declared locally — try cross-file import resolution.  The
-            // answer is kept for good even when a stack budget cut it: asking
-            // again per query copies the type each time, and multiplies the
-            // work through every module in between.
+            // answer normally stays cached, even on a native-stack cut, to
+            // avoid repeatedly copying types through every module in between.
+            // An import-depth cut can recover when a later query starts closer
+            // to the dependency, so keep those answers provisional.
             if (self.resolveImportedType(name)) |imported| {
-                self.typeCachePut(name, null, imported);
+                if (query_import_depth_cut) {
+                    self.finishDeclaredType(name, null, imported);
+                } else {
+                    self.typeCachePut(name, null, imported);
+                }
                 return imported;
             }
             // Name is imported but module resolution failed → preserve as type_ref
@@ -20405,8 +20423,7 @@ pub const Checker = struct {
             // `() => ImportedType` rather than `() => any`.
             if (self.import_map.get(name) != null) {
                 const tr = self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
-                // Refused for lack of stack (`canParseHere`): ask again in a
-                // later query.
+                // Refused by a resolver limit: ask again in a later query.
                 if (query_cuts +% calls_after_cut != cuts_before) {
                     self.finishDeclaredType(name, null, tr);
                 } else {
