@@ -1930,7 +1930,10 @@ pub const Checker = struct {
         const idx = node.toInt();
         if (self.held_cut != 0) self.dropStaleCut();
         const cached = self.node_types[idx];
-        if (!cached.eq(TypeId.none)) return cached;
+        if (!cached.eq(TypeId.none)) {
+            if (cached.eq(tymod.ID_ANY) and self.hasValueResolver()) self.markImportCycle(node);
+            return cached;
+        }
         // Recursion that isn't a left-leaning chain (`f(f(f(…)))`, `var x1 =
         // x0; var x2 = x1; …`, nested literals) still nests one `typeOf` per
         // level.  Past the stack budget, answer `error` (and flag it) instead
@@ -1946,8 +1949,7 @@ pub const Checker = struct {
         // returns `any` for unresolvable cycles, not `unknown`).
         self.node_types[idx] = tymod.ID_ANY;
         const provisional_mark = self.spine_provisional.items.len;
-        self.prewarmSpine(node);
-        const computed = self.inferExpr(node);
+        const computed = if (self.hasValueResolver()) self.inferWithValueFrame(node) else self.inferNode(node);
         // Don't persist results produced while an evolving-any inference is in
         // progress: same-variable reads inside a reaching write's RHS get
         // short-circuited to `any` by the recursion guard, which would poison
@@ -2002,6 +2004,67 @@ pub const Checker = struct {
         return computed;
     }
 
+    const ValueFrame = struct {
+        checker: *Checker,
+        node: NodeIndex,
+        previous: ?*ValueFrame,
+        initializer: bool = false,
+        circular: bool = false,
+    };
+
+    threadlocal var value_frame: ?*ValueFrame = null;
+
+    fn hasValueResolver(self: *const Checker) bool {
+        const resolver = self.module_resolver orelse return false;
+        return resolver.resolve_value_fn != null;
+    }
+
+    noinline fn inferWithValueFrame(self: *Checker, node: NodeIndex) TypeId {
+        var frame: ValueFrame = .{ .checker = self, .node = node, .previous = value_frame };
+        value_frame = &frame;
+        defer value_frame = frame.previous;
+        return self.inferNode(node);
+    }
+
+    inline fn inferNode(self: *Checker, node: NodeIndex) TypeId {
+        self.prewarmSpine(node);
+        return self.inferExpr(node);
+    }
+
+    /// A cached `any` can be the recursion sentinel of an active expression.
+    /// If the path back to that expression crossed modules, the bindings
+    /// inferred along that path are circular. Expressions can still use the
+    /// provisional `any` to finish computing their own types.
+    noinline fn markImportCycle(self: *Checker, node: NodeIndex) void {
+        var crossed_module = false;
+        var current = value_frame;
+        while (current) |frame| : (current = frame.previous) {
+            if (frame.checker != self) crossed_module = true;
+            if (frame.checker == self and frame.node == node and !frame.initializer) {
+                if (!crossed_module) return;
+                noteImportCut();
+                var member = value_frame.?;
+                while (member != frame) : (member = member.previous.?) {
+                    if (member.initializer) member.circular = true;
+                }
+                // The repeated expression might itself be the initializer.
+                if (frame.previous) |owner| {
+                    if (owner.initializer and owner.checker == self and owner.node == node) owner.circular = true;
+                }
+                return;
+            }
+        }
+    }
+
+    noinline fn inferVariableInitializer(self: *Checker, node: NodeIndex) TypeId {
+        if (!self.hasValueResolver()) return self.typeOf(node);
+        var frame: ValueFrame = .{ .checker = self, .node = node, .previous = value_frame, .initializer = true };
+        value_frame = &frame;
+        defer value_frame = frame.previous;
+        const ty = self.typeOf(node);
+        return if (frame.circular) tymod.ID_ANY else ty;
+    }
+
     /// What a query was asked for: a node, or a top-level name.
     const QueryOrigin = union(enum) { node: NodeIndex, name: []const u8 };
 
@@ -2009,11 +2072,14 @@ pub const Checker = struct {
     /// checkers of a query use one native stack, so they share its budget.
     threadlocal var running_query: ?*Checker = null;
 
-    /// Stack-budget cuts plus reuses of a `trip_provisional_types` entry in
-    /// the running outermost query, by any checker.  One count for all of
+    /// Stack-budget and import cuts plus reuses of a `trip_provisional_types`
+    /// entry in the running outermost query, by any checker. One count for all of
     /// them: in an import cycle a module is asked again while it answers, and
     /// can then read a cut result along a path `running_query` does not show.
     threadlocal var query_cuts: u64 = 0;
+
+    /// Import cuts also make a resolved imported declared type provisional.
+    threadlocal var query_has_import_cut: bool = false;
 
     /// Calls made after such a cut, any of which may answer from a cut result
     /// without counting one.  `resolveDeclaredTypeIn` compares it around an
@@ -2027,6 +2093,7 @@ pub const Checker = struct {
     noinline fn beginQuery(self: *Checker, frame: usize, origin: QueryOrigin) bool {
         if (running_query == null) {
             query_cuts = 0;
+            query_has_import_cut = false;
         } else if (query_cuts != 0) {
             calls_after_cut +%= 1;
         }
@@ -2104,6 +2171,14 @@ pub const Checker = struct {
         if (@frameAddress() -| q.stack_limit >= need) return true;
         q.countCut();
         return false;
+    }
+
+    /// A module resolver returning early at its own depth limit should call
+    /// this before returning null, so the query won't keep the fallback.
+    pub fn noteImportCut() void {
+        if (running_query == null) return;
+        query_cuts +%= 1;
+        query_has_import_cut = true;
     }
 
     /// Source offset that stands for the current query: the main token of its
@@ -6465,7 +6540,7 @@ pub const Checker = struct {
             return self.resolveTypeNode(self.ast_ref.nodeData(ann).lhs);
         }
         if (data.rhs == .none) return tymod.ID_ANY;
-        const init_ty = self.typeOf(data.rhs);
+        const init_ty = self.inferVariableInitializer(data.rhs);
         if (init_ty.eq(tymod.ID_UNKNOWN) or init_ty.eq(tymod.ID_ERROR)) return tymod.ID_ANY;
         // Non-strict mode: array literals of all-null/undefined widen at the variable level.
         if (self.checker_opts.strict_explicitly_false)
@@ -6723,7 +6798,7 @@ pub const Checker = struct {
                     // Declarator with initializer: use the initializer's type, but
                     // if the initializer is unresolvable (unknown/error), return any
                     // since the variable itself is explicitly declared.
-                    const init_ty = self.typeOf(data.rhs);
+                    const init_ty = self.inferVariableInitializer(data.rhs);
                     if (init_ty.eq(tymod.ID_UNKNOWN) or init_ty.eq(tymod.ID_ERROR)) {
                         return tymod.ID_ANY;
                     }
@@ -10015,7 +10090,7 @@ pub const Checker = struct {
                     }
                 }
                 if (data.rhs != .none) {
-                    const raw = self.typeOf(data.rhs);
+                    const raw = self.inferVariableInitializer(data.rhs);
                     const t = self.store.get(raw);
                     // `unique symbol` only survives on a fresh `Symbol()` /
                     // `Symbol.for()` call (or an explicit annotation, handled
@@ -20393,11 +20468,15 @@ pub const Checker = struct {
         const decl = self.decl_index.primaryDecl(name) orelse {
             const cuts_before = query_cuts +% calls_after_cut;
             // Not declared locally — try cross-file import resolution.  The
-            // answer is kept for good even when a stack budget cut it: asking
+            // answer is kept for good even when a native stack budget cut it: asking
             // again per query copies the type each time, and multiplies the
             // work through every module in between.
             if (self.resolveImportedType(name)) |imported| {
-                self.typeCachePut(name, null, imported);
+                if (query_has_import_cut) {
+                    self.finishDeclaredType(name, null, imported);
+                } else {
+                    self.typeCachePut(name, null, imported);
+                }
                 return imported;
             }
             // Name is imported but module resolution failed → preserve as type_ref
@@ -20405,8 +20484,7 @@ pub const Checker = struct {
             // `() => ImportedType` rather than `() => any`.
             if (self.import_map.get(name) != null) {
                 const tr = self.store.typeRef(name, &.{}) catch tymod.ID_ANY;
-                // Refused for lack of stack (`canParseHere`): ask again in a
-                // later query.
+                // An import or native stack cut can resolve on a later query.
                 if (query_cuts +% calls_after_cut != cuts_before) {
                     self.finishDeclaredType(name, null, tr);
                 } else {

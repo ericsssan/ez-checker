@@ -109,9 +109,6 @@ pub const SourceFile = struct {
     name: []const u8,
     source: []const u8,
     lang: Language,
-    /// Stack-budget cuts while checking the file as a command-line argument.
-    /// Its checker as an imported module counts separately.
-    root_stack_hits: u64 = 0,
 };
 
 /// A parsed, analyzed, and (lazily) checked file.
@@ -132,10 +129,9 @@ pub const Program = struct {
     files: std.ArrayList(*SourceFile) = .empty,
     /// Names only — the relative-specifier resolver's view of `files`.
     module_files: std.ArrayList(ez.ModuleFile) = .empty,
-    /// Units checked on behalf of an importer, keyed by canonical name; null
-    /// caches a failure.  Kept apart from the units being reported on, as the
-    /// oracle does, so an importer's queries never run inside a half-built
-    /// report pass.
+    /// Units keyed by canonical name; null caches a dependency failure. A
+    /// report and its imports share a checker so a back-edge reaches the
+    /// same in-progress inference.
     deps: std.StringHashMapUnmanaged(?*Unit) = .empty,
     in_progress: std.StringHashMapUnmanaged(void) = .empty,
     /// Nesting of cross-file type queries in progress (a → b → c …): each
@@ -201,6 +197,7 @@ pub const Program = struct {
 
     /// Parse, analyze, and set up a checker for `file`.
     pub fn analyze(self: *Program, file: *const SourceFile) !*Unit {
+        if (self.deps.get(file.name) orelse null) |unit| return unit;
         const u = try self.arena.create(Unit);
         u.file = file;
         var lex = try parser.Lexer.tokenizeWithLanguage(self.arena, file.source, file.lang);
@@ -222,6 +219,7 @@ pub const Program = struct {
             .module_source_fn = resolveModuleSource,
             .resolve_value_fn = resolveExportValueType,
         };
+        try self.deps.put(self.arena, file.name, u);
         return u;
     }
 
@@ -373,10 +371,11 @@ pub const Program = struct {
         // Asked again by a later query, so not cached in `deps`.
         if (!Checker.canParseHere()) return null;
         self.in_progress.put(self.arena, file.name, {}) catch return null;
-        const u: ?*Unit = self.analyze(file) catch null;
-        _ = self.in_progress.remove(file.name);
-        self.deps.put(self.arena, file.name, u) catch {};
-        return u;
+        defer _ = self.in_progress.remove(file.name);
+        return self.analyze(file) catch {
+            self.deps.put(self.arena, file.name, null) catch {};
+            return null;
+        };
     }
 };
 
@@ -396,7 +395,10 @@ fn resolveExportType(
 ) ?ez.types.TypeId {
     _ = gpa;
     const self: *Program = @ptrCast(@alignCast(ctx));
-    if (self.query_depth >= max_import_depth) return null;
+    if (self.query_depth >= max_import_depth) {
+        Checker.noteImportCut();
+        return null;
+    }
     self.query_depth += 1;
     defer self.query_depth -= 1;
     const f = self.resolveSpec(from_dir, spec) orelse return null;
@@ -415,7 +417,10 @@ fn resolveExportValueType(
 ) ?ez.types.TypeId {
     _ = gpa;
     const self: *Program = @ptrCast(@alignCast(ctx));
-    if (self.query_depth >= max_import_depth) return null;
+    if (self.query_depth >= max_import_depth) {
+        Checker.noteImportCut();
+        return null;
+    }
     self.query_depth += 1;
     defer self.query_depth -= 1;
     const f = self.resolveSpec(from_dir, spec) orelse return null;
@@ -1211,7 +1216,6 @@ pub fn reportFiles(arena: Allocator, program: *Program, roots: []const *SourceFi
         }
         if (errs.items.len > 0) had_errors.* = true;
         const entries = try collect(arena, u, lines);
-        f.root_stack_hits = u.checker.depthLimitStatus().hits;
         try reports.append(arena, .{
             .display = f.display,
             .lines = lines,
@@ -1365,8 +1369,8 @@ pub fn run(arena: Allocator, io: std.Io, args: []const []const u8, out: *Writer,
 /// One note per incomplete file, whether it was named, imported or both.
 fn writeDepthLimitNotes(program: *const Program, err: *Writer) !void {
     for (program.files.items) |file| {
-        const dep = program.deps.get(file.name) orelse null;
-        const hits = file.root_stack_hits + if (dep) |u| u.checker.depthLimitStatus().hits else 0;
+        const u = (program.deps.get(file.name) orelse null) orelse continue;
+        const hits = u.checker.depthLimitStatus().hits;
         if (hits == 0) continue;
         try writeText(err, file.display);
         try err.print(": note: type results are incomplete (checker stack limit hit {d} {s})\n", .{
