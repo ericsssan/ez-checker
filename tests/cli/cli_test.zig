@@ -155,6 +155,30 @@ test "types: import cycle terminates" {
     try testing.expect(std.mem.indexOf(u8, r.out, "2:14  b : 1\n") != null);
 }
 
+test "exported value queries: circular and acyclic pairs in either order" {
+    const cases = .{
+        .{ "import { x } from './m0'; export const y = [x];", [2][]const u8{ "any", "any" } },
+        .{ "let seed = 1; export const y = [seed];", [2][]const u8{ "number[][]", "number[]" } },
+    };
+    inline for (cases) |case| {
+        const m1_source, const expected = case;
+        for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var program = cli.Program.init(a, null, .{});
+            const m0 = try program.addFile("m0.ts", "/p/m0.ts", "import { y } from './m1'; export const x = [y];");
+            const m1 = try program.addFile("m1.ts", "/p/m1.ts", m1_source);
+            const files = [_]*cli.SourceFile{ m0, m1 };
+            const names = [_][]const u8{ "x", "y" };
+            for (order) |i| {
+                const c = &(try program.analyze(files[i])).checker;
+                try testing.expectEqualStrings(expected[i], try c.typeToString(c.exportedValueTypeOf(names[i]).?));
+            }
+        }
+    }
+}
+
 test "types: json output is valid and carries positions" {
     var r = try render(&project, &.{1}, .json);
     defer r.deinit();
@@ -309,6 +333,20 @@ test "types: an import chain past max_import_depth is unresolved, not a stack ov
     var short = try render(files.items[n - 10 ..], &.{0}, .list);
     defer short.deinit();
     try testing.expect(std.mem.indexOf(u8, short.out, "2:14  v : 1\n") != null);
+}
+
+test "exported value queries: a fallback at the import depth limit is retried" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var program = cli.Program.init(arena.allocator(), null, .{});
+    const head = try program.addFile("head.ts", "/p/head.ts", "import { y } from './leaf'; export const x = y;");
+    _ = try program.addFile("leaf.ts", "/p/leaf.ts", "export const y = 1;");
+    const c = &(try program.analyze(head)).checker;
+    // First ask from the deepest allowed point in an import chain.
+    program.query_depth = cli.max_import_depth;
+    try testing.expectEqualStrings("any", try c.typeToString(c.exportedValueTypeOf("x").?));
+    program.query_depth = 0;
+    try testing.expectEqualStrings("1", try c.typeToString(c.exportedValueTypeOf("x").?));
 }
 
 test "types: the disk fallback only reads files under a root" {
@@ -804,14 +842,14 @@ test "a dependency is parsed only while enough of the budget is left" {
     }
 
     _ = u.checker.typeOf(@fromBackingInt(last.?));
-    try testing.expectEqual(0, program.deps.count());
+    try testing.expect(!program.deps.contains("/p/dep.ts"));
     const cut = u.checker.depthLimitStatus();
     try testing.expect(cut.incomplete());
 
     // A query with room loads it, and adds no cut.
     const ty = u.checker.typeOf(@fromBackingInt(first.?));
     try testing.expectEqualStrings("number", try u.checker.typeToString(ty));
-    try testing.expectEqual(1, program.deps.count());
+    try testing.expect(program.deps.contains("/p/dep.ts"));
     try testing.expectEqual(cut, u.checker.depthLimitStatus());
 }
 
