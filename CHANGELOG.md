@@ -13,7 +13,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
-- Inherited interface and class members use the type arguments supplied by each `extends` clause in a generic chain. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
+- Explicit type arguments now carry through inheritance chains of local interfaces and classes. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
 - Interfaces with more than eight direct bases retain their bases and inherited named members. Class chains retain inherited members beyond the old 32-class limit in either query order. The checker still reports cuts when inheritance resolution reaches the stack budget. Interface diamonds list a shared named member once. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
 - The CLI keeps value and declared-type import fallbacks at its 64-hop limit only for the running query, allowing a later query with a shorter import path to resolve the dependency. ([#96](https://github.com/ericsssan/ez-checker/issues/96))
 - Narrowing under long `&&` and `||` guards is faster and uses less memory. ([#53](https://github.com/ericsssan/ez-checker/issues/53))

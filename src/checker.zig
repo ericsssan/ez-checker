@@ -1190,6 +1190,8 @@ pub const Checker = struct {
     /// rebuilds the whole class on every resolution — unboundedly, and
     /// *exponentially* when a method has both a `this` param and `this` return.
     building_classes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    resolving_class_heritage_args: bool = false,
+    class_heritage_index_misses: usize = 0,
 
     /// Bounded stack of object-literal nodes whose structural `this` type is
     /// currently being computed by `objectLiteralStructuralThisType`.  Guards
@@ -17101,7 +17103,17 @@ pub const Checker = struct {
         var member_n: usize = 0;
         var i: usize = 0;
         while (i < key_count) : (i += 1) {
-            const t = self.propertyTypeOfTypeId(obj_ty, key_buf[i]) orelse continue;
+            const t = self.propertyTypeOfTypeId(obj_ty, key_buf[i]) orelse {
+                if (self.resolving_class_heritage_args) {
+                    const obj = self.store.get(obj_ty);
+                    if (obj.kind == .type_ref) {
+                        if (self.decl_index.primaryDecl(obj.name)) |decl| {
+                            if (self.building_classes.contains(decl)) self.class_heritage_index_misses +%= 1;
+                        }
+                    }
+                }
+                continue;
+            };
             // Indexed access on an OPTIONAL property includes `| undefined`
             // (`Test["testy"]` where `testy?: string` → `string | undefined`).
             const pt = if (self.propertyIsOptionalInType(obj_ty, key_buf[i]))
@@ -20472,7 +20484,14 @@ pub const Checker = struct {
                 // consumers get a usable structural shape rather than null.
                 const dd = self.ast_ref.nodeData(decl);
                 const ad = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(dd.lhs));
+                const heritage_misses = self.class_heritage_index_misses;
                 const r = self.resolveTypeNode(ad.type_node);
+                if (self.resolving_class_heritage_args and heritage_misses != self.class_heritage_index_misses) {
+                    // The indexed class was still being built. Keep the sentinel
+                    // only during resolution so a later alias read can try again.
+                    self.typeCacheRemove(name, scope);
+                    return r;
+                }
                 break :blk r;
             },
             else => {
@@ -21768,7 +21787,12 @@ pub const Checker = struct {
             if (self.ast_ref.nodeTag(sc) == .identifier) {
                 const parent_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(sc));
                 var ta_buf: [8]TypeId = undefined;
-                const ta = self.collectTypeArgsParamAware(heritage.args_node, &ta_buf);
+                const ta = blk: {
+                    const was_resolving = self.resolving_class_heritage_args;
+                    self.resolving_class_heritage_args = true;
+                    defer self.resolving_class_heritage_args = was_resolving;
+                    break :blk self.collectTypeArgsParamAware(heritage.args_node, &ta_buf);
+                };
                 if (self.store.typeRef(parent_name, ta)) |br| {
                     base_buf[0] = br;
                     base_n = 1;
@@ -36121,6 +36145,34 @@ test "generic heritage: class arguments compose across direct superclasses (#65)
         try std.testing.expectEqualStrings("number[] | undefined", try c.typeToString(prop.write_type_id));
         break;
     } else return error.TestUnexpectedResult;
+}
+
+test "generic heritage: indexed aliases recover after class construction (#65)" {
+    const src =
+        \\declare class Component<P> { readonly props: P; }
+        \\type Fields = { onPick: Picker["pick"]; id: Picker["id"] };
+        \\type Props = Fields;
+        \\class Picker extends Component<Props> {
+        \\  id: number = 1;
+        \\  pick(id: number): string { return String(id); }
+        \\}
+        \\declare const picker: Picker, options: Props;
+        \\picker.pick; picker.id; options.onPick; options.id; options.onPick(2);
+    ;
+    const expected = [_][]const u8{ "(id: number) => string", "number", "(id: number) => string", "number" };
+    for ([_][4]usize{ .{ 0, 1, 2, 3 }, .{ 2, 3, 0, 1 } }) |order| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const c = &file.checker;
+        for (order) |i| {
+            try std.testing.expectEqualStrings(expected[i], try c.typeToString(c.typeOf(file.nth(.member_expr, i))));
+        }
+        try std.testing.expectEqual(tymod.ID_STRING, c.typeOf(file.nth(.call_expr, 1)));
+        try std.testing.expect(!c.depthLimitStatus().incomplete());
+    }
 }
 
 test "class chain: an override two levels down wins over the middle one (#56)" {
