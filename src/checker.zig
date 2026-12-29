@@ -4453,9 +4453,9 @@ pub const Checker = struct {
         return !self.known_type_names.contains(self.ast_ref.tokenText(base));
     }
 
-    /// The name in `type F = (…) => T` shows as `F`. tsc shows the signature
-    /// instead for an alias local to a function, and for one written with a
-    /// leading `|` or `&`, whose alias belongs to the discarded union.
+    /// The name in `type F = (…) => T` shows as `F` at file scope, through
+    /// namespace exports, and in ambient declarations. tsc expands aliases
+    /// hidden in a namespace or block, or written with a leading `|` or `&`.
     fn functionTypeAliasName(self: *Checker, node: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
         const ni = node.toInt();
@@ -4467,19 +4467,42 @@ pub const Checker = struct {
         const data = self.ast_ref.nodeData(parent);
         if (data.rhs != node or data.lhs == .none) return null;
         const alias = self.ast_ref.extraData(ast.TypeAliasData, @backingInt(data.lhs));
+        switch (self.ast_ref.nodeTag(alias.type_node)) {
+            .ts_function_type, .ts_constructor_type => {},
+            else => return null,
+        }
+        var member = parent;
+        var exported_path = true;
+        var ambient = false;
         var up = parents[pidx];
         while (up != @backingInt(NodeIndex.none) and up < self.ast_ref.nodes.len) : (up = parents[up]) {
-            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(up))) == .block_stmt) return null;
+            const block: NodeIndex = @fromBackingInt(@intCast(up));
+            if (self.ast_ref.nodeTag(block) != .block_stmt) continue;
+            if (self.isDeclareGlobalBlock(block)) {
+                ambient = true;
+                continue;
+            }
+            const owner = parents[up];
+            if (owner == @backingInt(NodeIndex.none) or owner >= self.ast_ref.nodes.len) return null;
+            const owner_node: NodeIndex = @fromBackingInt(@intCast(owner));
+            switch (self.ast_ref.nodeTag(owner_node)) {
+                .ts_namespace_decl, .ts_module_decl => if (self.ast_ref.nodeData(owner_node).rhs != block) return null,
+                else => return null,
+            }
+            const wrapper = parents[member.toInt()];
+            exported_path = exported_path and wrapper < self.ast_ref.nodes.len and
+                self.ast_ref.nodeTag(@fromBackingInt(@intCast(wrapper))) == .export_named;
+            const tok = self.ast_ref.nodeMainToken(owner_node);
+            ambient = ambient or (tok > 0 and self.ast_ref.tokenTag(tok - 1) == .kw_declare);
+            member = owner_node;
         }
+        if (!exported_path and !ambient) return null;
         const first = self.ast_ref.nodeMainToken(alias.type_node);
         if (first > 0) switch (self.ast_ref.tokens.items(.tag)[first - 1]) {
             .pipe, .ampersand => return null,
             else => {},
         };
-        return switch (self.ast_ref.nodeTag(alias.type_node)) {
-            .ts_function_type, .ts_constructor_type => self.declaredTypeAtBinding(node),
-            else => null,
-        };
+        return self.declaredTypeAtBinding(node);
     }
 
     fn inferIdentifier(self: *Checker, node: NodeIndex) TypeId {
@@ -30569,6 +30592,14 @@ pub const Checker = struct {
         return next < self.ast_ref.tokens.len and std.mem.eql(u8, self.ast_ref.tokenText(next), ":");
     }
 
+    // The parser gives the body of `declare global` as a block with no
+    // module declaration around it.
+    fn isDeclareGlobalBlock(self: *Checker, block: NodeIndex) bool {
+        const brace = self.ast_ref.nodeMainToken(block);
+        return brace > 1 and std.mem.eql(u8, self.ast_ref.tokenText(brace - 1), "global") and
+            std.mem.eql(u8, self.ast_ref.tokenText(brace - 2), "declare");
+    }
+
     /// Directly inside `declare global`, or at the top level of a script.
     fn isGlobalDecl(self: *Checker, decl: NodeIndex) bool {
         const parents = self.semantic.parent_indices;
@@ -30580,13 +30611,9 @@ pub const Checker = struct {
             if (p == NONE or p == 0 or p >= self.ast_ref.nodes.len) break;
             const pn: NodeIndex = @fromBackingInt(@intCast(p));
             switch (self.ast_ref.nodeTag(pn)) {
-                // The parser gives the body of `declare global` as a block
-                // with no module declaration around it.
                 .block_stmt => {
-                    const brace = self.ast_ref.nodeMainToken(pn);
                     // Only a module can augment the global scope this way.
-                    if (brace > 1 and std.mem.eql(u8, self.ast_ref.tokenText(brace - 1), "global") and
-                        std.mem.eql(u8, self.ast_ref.tokenText(brace - 2), "declare"))
+                    if (self.isDeclareGlobalBlock(pn))
                         return top_level and parents[p] == 0 and self.isModuleFile();
                     top_level = false;
                 },
@@ -37622,6 +37649,20 @@ test "default parameters: type-only signatures" {
     try expectNodeDisplay("let f: (a = 3) => number; [f];", .array_literal, 0, "((a?: number) => number)[]");
     try expectNodeDisplay("let f: (a: Map<string, Set<number>> = m, b?: string) => void; [f];", .array_literal, 0, "((a?: Map<string, Set<number>>, b?: string) => void)[]");
     try expectNodeDisplay("let f: (a: Array<Array<number>>, b: () => void) => void; [f];", .array_literal, 0, "((a: number[][], b: () => void) => void)[]");
+}
+
+test "function type alias names in namespace and ambient declarations" {
+    try expectNodeDisplay("type Alias = (x: string) => number;", .identifier, 0, "Alias");
+    try expectNodeDisplay("export type Alias<T> = (x: T) => T;", .identifier, 0, "Alias<T>");
+    try expectNodeDisplay("namespace N { export type Alias = () => number; }", .identifier, 1, "Alias");
+    try expectNodeDisplay("namespace N { export namespace Inner { export type Alias = () => number; } }", .identifier, 2, "Alias");
+    try expectNodeDisplay("namespace N { namespace Inner { export type Hidden = () => number; } }", .identifier, 2, "any");
+    try expectNodeDisplay("declare namespace N { type Alias<T> = (x: T) => T; }", .identifier, 1, "Alias<T>");
+    try expectNodeDisplay("declare namespace N { type Ctor = new () => object; }", .identifier, 1, "Ctor");
+    try expectNodeDisplay("declare module 'pkg' { export type Alias = () => number; }", .identifier, 0, "Alias");
+    try expectNodeDisplay("export {}; declare global { type Alias = () => number; }", .identifier, 0, "Alias");
+    try expectNodeDisplay("namespace N { function f() { type Local = () => number; } }", .identifier, 2, "any");
+    try expectNodeDisplay("type LeadingUnion = | (() => number);", .identifier, 0, "any");
 }
 
 test "default parameters: arguments keep their contextual type" {
