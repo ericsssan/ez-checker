@@ -3205,6 +3205,37 @@ test "oracle: TypeScript corpus conformance (ratchet)" {
     }
 }
 
+test "oracle fails on oversized selected baselines and scores a readable baseline" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // A sparse file exceeds the read limit without depending on permissions.
+    for ([_][]const u8{ "oversized-a.types", "oversized-b.types" }) |name| {
+        const oversized = try tmp.dir.createFile(io, name, .{});
+        defer oversized.close(io);
+        try oversized.setLength(io, MAX_FILE + 1);
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "readable.types",
+        .data = "//// [tests/cases/compiler/t.ts] ////\n\n=== t.ts ===\nconst n = 1;\n>n : 1\n",
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    const ref = Reference{ .name = "test", .format = .tsgo, .dirs = &.{dir}, .ts_root = null };
+    if (run(.{ .ref = ref })) |result| {
+        var res = result;
+        defer res.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.BaselineReadFailed, err);
+
+    var res = try run(.{ .ref = ref, .skip = "oversized-" });
+    defer res.deinit();
+    try std.testing.expectEqual(1, res.stats.files_seen);
+    try std.testing.expectEqual(1, res.stats.sections_eval);
+    try std.testing.expectEqual(1, res.stats.seen);
+    try std.testing.expectEqual(1, res.stats.match);
+}
+
 /// `run` on a 2 MiB thread, whose stack a 1,000-link declaration chain uses
 /// up in Debug.
 fn sweepOnSmallStack(opts: Options, out: *anyerror!Result) void {
