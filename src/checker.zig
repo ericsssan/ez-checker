@@ -15594,7 +15594,7 @@ pub const Checker = struct {
                 const sentinel = self.indexSigSentinel(member);
                 const display = self.indexSigDisplayInfo(member);
                 if (prop_count < props_buf.len) {
-                    props_buf[prop_count] = .{ .name = sentinel, .type_id = value_ty, .index_key_name = display.key_name, .index_key_is_number = display.is_number };
+                    props_buf[prop_count] = .{ .name = sentinel, .type_id = value_ty, .index_key_name = display.key_name, .index_key_is_number = display.is_number, .index_key_is_pattern = display.is_pattern };
                     prop_count += 1;
                 }
                 // Emit generic "[]" for backward compat when key was specific.
@@ -21664,7 +21664,7 @@ pub const Checker = struct {
     /// display purposes.  Returns .{ key_name, is_number } where key_name is
     /// a slice into the source text (valid for the checker's lifetime) and
     /// is_number is true when the key type resolves to `number`.
-    fn indexSigDisplayInfo(self: *Checker, member: NodeIndex) struct { key_name: []const u8, is_number: bool } {
+    fn indexSigDisplayInfo(self: *Checker, member: NodeIndex) struct { key_name: []const u8, is_number: bool, is_pattern: bool } {
         const d = self.ast_ref.nodeData(member);
         const key_param = d.lhs;
         var key_name: []const u8 = "key";
@@ -21672,6 +21672,7 @@ pub const Checker = struct {
             key_name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(key_param));
         }
         var is_number = false;
+        var is_pattern = false;
         if (key_param != .none) {
             const key_ann = self.ast_ref.nodeData(key_param).rhs;
             if (key_ann != .none) {
@@ -21684,9 +21685,10 @@ pub const Checker = struct {
                     const kt_name = self.ast_ref.tokenText(kt_tok);
                     is_number = std.mem.eql(u8, kt_name, "number");
                 }
+                is_pattern = key_ty_node != .none and self.ast_ref.nodeTag(key_ty_node) == .ts_template_literal_type;
             }
         }
-        return .{ .key_name = key_name, .is_number = is_number };
+        return .{ .key_name = key_name, .is_number = is_number, .is_pattern = is_pattern };
     }
 
     /// "[]"  = generic key (string/number/symbol)
@@ -21784,7 +21786,7 @@ pub const Checker = struct {
                 const value_ty = self.resolveTypeNode(value_node);
                 const sentinel = self.indexSigSentinel(member);
                 const display = self.indexSigDisplayInfo(member);
-                return .{ .name = sentinel, .type_id = value_ty, .index_key_name = display.key_name, .index_key_is_number = display.is_number };
+                return .{ .name = sentinel, .type_id = value_ty, .index_key_name = display.key_name, .index_key_is_number = display.is_number, .index_key_is_pattern = display.is_pattern };
             },
             else => return null,
         }
@@ -23578,6 +23580,11 @@ pub const Checker = struct {
         }
         // A callee proven to have no call signature is an invalid call: `any`.
         if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or (self.provenAbsent(lookup_ty, .signature, 0) and self.receiverTypeIsCertain(data.lhs, 0)))) return tymod.ID_ANY;
+        // A call or `new` on a value typed `Function` is untyped: `any`.
+        if (result.eq(tymod.ID_UNKNOWN)) {
+            const ct = self.store.get(lookup_ty);
+            if (ct.kind == .type_ref and std.mem.eql(u8, ct.name, "Function")) return tymod.ID_ANY;
+        }
         // Self-recursive return type expansion: `function f(): typeof f { return f; }`
         // stores an opaque `typeof f` as the return type.  Expand it once when the
         // `typeof X` name matches the callee so `f()` shows `() => typeof f`, not
@@ -27668,6 +27675,14 @@ pub const Checker = struct {
         if (key == .none) return tymod.ID_UNKNOWN;
         const key_tag = self.ast_ref.nodeTag(key);
         if (key_tag != .string_literal and key_tag != .number_literal) return tymod.ID_UNKNOWN;
+        // An object type inherits `Object`'s members, so a literal key naming
+        // one is read the way dot access reads it.
+        // A `string` index signature alone answers the key itself.
+        if (self.store.get(obj_ty).kind == .object_t and !self.onlyStringIndex(obj_ty)) {
+            if (self.stringLiteralKeyName(key)) |name| {
+                if (isObjectPrototypeName(name)) return self.memberOnApparentType(obj_ty, name, obj_node);
+            }
+        }
         var literal = obj_node;
         while (literal != .none and self.ast_ref.nodeTag(literal) == .grouping_expr) literal = self.ast_ref.nodeData(literal).lhs;
         if (self.isEmptyObjectLiteral(literal)) {
@@ -27677,6 +27692,17 @@ pub const Checker = struct {
         // Strings have a numeric index signature.
         if (self.mayBeString(obj_ty) and (name.len == 0 or std.ascii.isDigit(name[0]))) return tymod.ID_UNKNOWN;
         return if (self.provenAbsent(obj_ty, .{ .member = name }, 0) and self.receiverTypeIsCertain(obj_node, 0)) tymod.ID_ANY else tymod.ID_UNKNOWN;
+    }
+
+    /// True when the object type declares a `string` index signature and no
+    /// named property or narrower string key.
+    fn onlyStringIndex(self: *Checker, obj_ty: TypeId) bool {
+        var found = false;
+        for (self.store.propsOf(self.store.get(obj_ty).object_props)) |p| {
+            if (!std.mem.eql(u8, p.name, "[]")) return false;
+            if (!p.index_key_is_number and !p.index_key_is_pattern) found = true;
+        }
+        return found;
     }
 
     fn mayBeString(self: *Checker, ty: TypeId) bool {
@@ -37700,6 +37726,70 @@ test "implicit any: a member, element or signature proven absent is any" {
     try expectNodeDisplay("let n = 1; n();", .call_expr, 0, "any");
     try expectNodeDisplay("({})['zz'];", .computed_member_expr, 0, "any");
     try expectNodeDisplay("declare const x: number | boolean; x.zz;", .member_expr, 0, "any");
+}
+
+test "element access: an Object member name on an object type answers as dot access" {
+    const at = .computed_member_expr;
+    // tsc says `() => string` for `toString`; dot access says `any` so far.
+    try expectNodeDisplay("({})['toString'];", at, 0, "any");
+    try expectNodeDisplay("({ a: 1 })['toString'];", at, 0, "any");
+    try expectNodeDisplay("({})['constructor'];", at, 0, "Function");
+    try expectNodeDisplay("({ a: 1 })['constructor'];", at, 0, "Function");
+    // A declared property shadows the inherited one.
+    try expectNodeDisplay("({ toString: 1 })['toString'];", at, 0, "number");
+    try expectNodeDisplay("({ constructor: 'c' })['constructor'];", at, 0, "string");
+    // Any other missing key keeps its answer.
+    try expectNodeDisplay("({})['zz'];", at, 0, "any");
+    try expectNodeDisplay("({ a: 1 })['zz'];", at, 0, "unknown");
+}
+
+test "a call or new on a Function-typed value is any" {
+    const o = "declare const o: { a: 1 }; declare const f: Function; ";
+    for ([_][]const u8{
+        "o['constructor']();",
+        "o['constructor']?.();",
+        "o.constructor();",
+        "o.constructor?.();",
+        "f();",
+        "f?.();",
+    }) |call| {
+        var buf: [128]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "{s}{s}", .{ o, call });
+        const tag: ast.Node.Tag = if (std.mem.indexOf(u8, call, "?.(") != null) .optional_call_expr else .call_expr;
+        try expectNodeDisplay(src, tag, 0, "any");
+    }
+    try expectNodeDisplay(o ++ "new (o['constructor'])();", .new_expr, 0, "any");
+    try expectNodeDisplay(o ++ "new (o.constructor)();", .new_expr, 0, "any");
+    try expectNodeDisplay(o ++ "new f();", .new_expr, 0, "any");
+    try expectNodeDisplay(o ++ "[o['constructor'](), 1];", .array_literal, 0, "any[]");
+    try expectNodeDisplay(o ++ "({ p: f() });", .object_literal, 0, "{ p: any; }");
+    try expectNodeDisplay(o ++ "(() => o['constructor']());", .arrow_fn, 0, "() => any");
+}
+
+test "element access: a string index signature answers an Object member name" {
+    const at = .computed_member_expr;
+    for ([_][]const u8{
+        "Record<string, unknown>",
+        "{ [k: string]: unknown }",
+        "Readonly<Record<string, unknown>>",
+        "{ [P in string]: unknown }",
+        "{ [k: string]: unknown; [n: number]: unknown }",
+    }) |ty| {
+        var buf: [128]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "declare const o: {s}; o['constructor'];", .{ty});
+        try expectNodeDisplay(src, at, 0, "unknown");
+    }
+    for ([_][]const u8{
+        "{ a: number; [k: string]: unknown }",
+        "{ [k: number]: unknown }",
+        "{ [k: `x${string}`]: unknown }",
+        "Record<number, unknown>",
+        "Record<`x${string}`, unknown>",
+    }) |ty| {
+        var buf: [128]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "declare const o: {s}; o['constructor'];", .{ty});
+        try expectNodeDisplay(src, at, 0, "Function");
+    }
 }
 
 test "implicit any: a declared unknown call result stays unknown" {
