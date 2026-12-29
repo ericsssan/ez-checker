@@ -13,6 +13,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- `new Set([k])` and `new Set(t)` keep a declared literal type (`Set<"a">`), as TypeScript does, where an annotation, a type assertion or the written return type of a non-generic function declaration gives it. Literals written in the call still widen, and so do some declared ones, for example one returned by a method or by a function-typed variable. ([#109](https://github.com/ericsssan/ez-checker/issues/109))
 - Direct function and constructor type alias declarations display their names through namespace exports and in `declare namespace`, `declare module`, and `declare global` blocks. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - Const-asserted defaults retain their literal types in inferred object parameter properties and flat bindings with an empty initializer or a resolved primitive source member. Where applicable, the literal joins the source member's type. Ordinary defaults still widen. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - `import.meta` makes a file a module for global augmentation checks, so its local wrapper interfaces stay scoped to that file. ([#115](https://github.com/ericsssan/ez-checker/issues/115))

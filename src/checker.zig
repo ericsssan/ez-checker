@@ -25061,15 +25061,24 @@ pub const Checker = struct {
                 const inferred = self.inferClassTypeArgs(decl, call_node, &args_buf);
                 if (inferred > 0) return self.classOrLibInstance(c, args_buf[0..inferred]);
             }
-            // A Set or WeakSet takes its argument's element type, widened,
-            // when the argument is an array or tuple.
+            // A Set or WeakSet takes its argument's element type when the
+            // argument is an array or tuple.  A literal written in the call
+            // widens; a declared one stays.
             const nm = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(c));
             if (std.mem.eql(u8, nm, "Set") or std.mem.eql(u8, nm, "WeakSet")) {
                 const arg_nodes = self.callArguments(call_node);
                 if (arg_nodes.len > 0) {
-                    const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_nodes[0])));
+                    const arg: NodeIndex = @fromBackingInt(@intCast(arg_nodes[0]));
+                    const arg_ty = self.typeOf(arg);
                     if (self.elementTypeOf(arg_ty)) |elem_ty| {
-                        args_buf[0] = self.widenLiteralKind(elem_ty);
+                        var inner = arg;
+                        while (self.ast_ref.nodeTag(inner) == .grouping_expr) inner = self.ast_ref.nodeData(inner).lhs;
+                        args_buf[0] = if (self.ast_ref.nodeTag(inner) == .array_literal and self.typeOf(inner).eq(arg_ty))
+                            self.literalElementsType(inner) orelse self.widenLiteralKind(elem_ty)
+                        else if (self.declaredLiteral(arg, elem_ty, 0))
+                            elem_ty
+                        else
+                            self.widenLiteralKind(elem_ty);
                         return self.classOrLibInstance(c, args_buf[0..1]);
                     }
                 }
@@ -25078,6 +25087,125 @@ pub const Checker = struct {
             if (n > 0) return self.classOrLibInstance(c, args_buf[0..n]);
         }
         return self.classOrLibInstance(c, args_buf[0..args_count]);
+    }
+
+    /// The element type of an array literal whose elements all have literal
+    /// types, at least one of them declared: a declared one stays, the others
+    /// widen. Null otherwise.
+    fn literalElementsType(self: *Checker, arr: NodeIndex) ?TypeId {
+        const data = self.ast_ref.nodeData(arr);
+        const elems = self.directRange(data.lhs, data.rhs) orelse return null;
+        var buf: [32]TypeId = undefined;
+        if (elems.len == 0 or elems.len > buf.len) return null;
+        var declared = false;
+        for (elems, 0..) |raw, i| {
+            const el: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (el == .none) return null;
+            if (self.ast_ref.nodeTag(el) == .spread_element) {
+                const source = self.ast_ref.nodeData(el).lhs;
+                buf[i] = self.elementTypeOf(self.typeOf(source)) orelse return null;
+                if (!self.hasLiteralMember(buf[i]) or !self.declaredLiteral(source, buf[i], 0)) return null;
+                declared = true;
+            } else {
+                const ty = self.typeOf(el);
+                if (!self.hasLiteralMember(ty)) return null;
+                if (self.declaredLiteral(el, ty, 0)) {
+                    buf[i] = ty;
+                    declared = true;
+                } else {
+                    buf[i] = self.widenLiteralMembers(ty) orelse return null;
+                }
+            }
+        }
+        if (!declared) return null;
+        if (elems.len == 1) return buf[0];
+        return self.store.unionOf(buf[0..elems.len]) catch null;
+    }
+
+    /// Whether the literal type `lit`, read from `node` or from the elements
+    /// of its value, is one written in a declaration. Only shapes known to
+    /// keep it count: anything else, such as a literal inferred by a generic
+    /// call, is left to widen.
+    fn declaredLiteral(self: *Checker, node: NodeIndex, lit: TypeId, depth: u8) bool {
+        if (depth > 16 or node == .none) return false;
+        const d = self.ast_ref.nodeData(node);
+        switch (self.ast_ref.nodeTag(node)) {
+            .ts_as_expr, .ts_type_assertion => return true,
+            // A JSDoc cast declares the type.
+            .grouping_expr => return !self.typeOf(node).eq(self.typeOf(d.lhs)) or self.declaredLiteral(d.lhs, lit, depth + 1),
+            .ts_satisfies_expr, .ts_non_null_expr, .await_expr => return self.declaredLiteral(d.lhs, lit, depth + 1),
+            .identifier => {
+                if (self.bindingAnnotation(node)) |ann| return self.writesLiteral(self.resolveTypeNode(ann), lit);
+                const declarator = self.simpleDeclaratorOf(node) orelse return false;
+                if (self.hasJsdocType(declarator)) return true;
+                return self.declaredLiteral(self.ast_ref.nodeData(declarator).rhs, lit, depth + 1);
+            },
+            .member_expr, .optional_member_expr => {
+                // A literal narrowed out of a wider property is not written.
+                const object = self.store.get(self.typeOf(d.lhs));
+                if (object.kind == .object_t and d.rhs != .none) {
+                    const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.rhs));
+                    if (tymod.findProp(self.store.propsOf(object.object_props), name)) |prop| {
+                        if (!self.writesLiteral(prop.type_id, lit)) return false;
+                    }
+                }
+                return self.declaredLiteral(d.lhs, lit, depth + 1);
+            },
+            .computed_member_expr => return self.declaredLiteral(d.lhs, lit, depth + 1),
+            .conditional => {
+                const cd = self.ast_ref.extraData(ast.Conditional, @backingInt(d.rhs));
+                return self.declaredLiteral(cd.consequent, self.typeOf(cd.consequent), depth + 1) and
+                    self.declaredLiteral(cd.alternate, self.typeOf(cd.alternate), depth + 1);
+            },
+            // A non-generic function declaration with a written return type.
+            .call_expr, .optional_call_expr => {
+                if (self.ast_ref.nodeTag(d.lhs) != .identifier) return false;
+                const name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(d.lhs));
+                const decls = self.decl_index.valueDecls(name) orelse return false;
+                const fn_decl = self.findCalleeFnDecl(d.lhs) orelse return false;
+                if (decls.items.len != 1 or decls.items[0] != fn_decl) return false;
+                const sym = self.symbolForIdentRef(d.lhs) orelse return false;
+                if (self.semantic.symbols.getBindingKind(sym) != .function_decl) return false;
+                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(fn_decl).lhs));
+                if (fd.type_params < fd.type_params_end or fd.return_type == .none) return false;
+                var ret = fd.return_type;
+                if (self.ast_ref.nodeTag(ret) == .ts_type_annotation) ret = self.ast_ref.nodeData(ret).lhs;
+                return self.writesLiteral(self.resolveTypeNode(ret), lit);
+            },
+            else => return false,
+        }
+    }
+
+    /// Whether every literal member of `lit` appears in the written type `ty`.
+    fn writesLiteral(self: *Checker, ty: TypeId, lit: TypeId) bool {
+        const t = self.store.get(lit);
+        if (t.kind == .union_t and t.enum_name.len == 0) {
+            for (self.store.idsOf(t.list_data)) |m| {
+                if (!self.mentionsType(ty, m, 0)) return false;
+            }
+            return true;
+        }
+        return self.mentionsType(ty, lit, 0);
+    }
+
+    fn mentionsType(self: *Checker, ty: TypeId, wanted: TypeId, depth: u8) bool {
+        if (ty.eq(wanted)) return true;
+        if (depth > 6) return false;
+        const t = self.store.get(ty);
+        switch (t.kind) {
+            .union_t, .array_t, .readonly_array_t, .tuple_t, .rest_t, .type_ref => {
+                for (self.store.idsOf(t.list_data)) |m| {
+                    if (self.mentionsType(m, wanted, depth + 1)) return true;
+                }
+            },
+            .object_t => {
+                for (self.store.propsOf(t.object_props)) |prop| {
+                    if (self.mentionsType(prop.type_id, wanted, depth + 1)) return true;
+                }
+            },
+            else => {},
+        }
+        return false;
     }
 
     /// The constructor member of a class body (a `method_def` keyed
@@ -37810,17 +37938,70 @@ test "collection constructors: a widening literal widens, a declared one stays" 
 test "collection constructors: an array or tuple gives a set its element type, widened" {
     const strings = [_][]const u8{
         "new Set([\"a\"]);",
-        "declare const k: \"a\"; new Set([k]);",
-        "declare function f(): \"a\"; new Set([f()]);",
         "function id<T>(x: T) { return x; } new Set([id(\"a\")]);",
         "function f(x: string) { if (x === \"a\") new Set([x]); }",
         "const s: Set<\"a\" | \"b\"> = new Set([\"a\"]);",
-        "declare const t: [\"a\"]; new Set(t);",
         "export {}; interface Set<T> { extra(): T } new Set([\"a\"]);",
     };
     for (strings) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
     try expectNodeDisplay("new Set([1, \"a\"]);", .new_expr, 0, "Set<string | number>");
     try expectNodeDisplay("new WeakSet([{ a: 1 }]);", .new_expr, 0, "WeakSet<{ a: number; }>");
+}
+
+// Expected types are TypeScript 7.0.2's.
+test "collection constructors: a declared literal keeps its type in a set" {
+    const declared = [_][]const u8{
+        "declare const k: \"a\"; new Set([k]);",
+        "declare const k: \"a\"; new Set([(k)]);",
+        "declare function f(): \"a\"; new Set([f()]);",
+        "declare const o: { p: \"a\" }; new Set([o.p]);",
+        "function f(p: \"a\") { new Set([p]); }",
+        "new Set([\"a\" as const]);",
+        "declare const t: [\"a\"]; new Set(t);",
+        "declare const t: [\"a\"]; new Set([...t]);",
+        "declare const a: \"a\"[]; new Set(a);",
+        "declare const a: \"a\"[]; new Set([a[0]]);",
+        "const k = \"a\" as const; const t = k; new Set([t]);",
+        "declare function f(): \"a\"[]; new Set(f());",
+        "declare const c: boolean; declare const k: \"a\"; new Set([c ? k : k]);",
+    };
+    for (declared) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<\"a\">");
+    const widened = [_][]const u8{
+        "new Set((\"a\"));",
+        "new Set((([\"a\"])));",
+        "const c = \"a\"; new Set([c]);",
+        "declare const k: \"a\"; new Set([k, \"a\"]);",
+        "declare const k: \"a\"; new Set([k, \"b\"]);",
+        "declare const a: \"a\"[]; new Set([...a, \"b\"]);",
+        "declare const c: boolean; new Set(c ? [\"a\"] : [\"b\"]);",
+        "declare const c: boolean; new Set(c ? [\"a\"] : []);",
+        "const o = { p: [\"a\"] }; new Set(o.p);",
+        "new Set([\"a\"].map(x => x));",
+        "declare const o: { p: \"a\"; q: string }; if (o.q === \"a\") new Set([o.q]);",
+    };
+    for (widened) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
+    const generic = "declare function f<T>(x: T): T[]; ";
+    const inferred = [_][]const u8{
+        "new Set(f(\"a\"));",
+        "new Set([...f(\"a\")]);",
+        "const a = f(\"a\"); new Set(a);",
+        "const a = f(\"a\"); new Set([...a]);",
+        "new Set([f(\"a\")[0]]);",
+        "declare const c: boolean; new Set(c ? f(\"a\") : []);",
+        "declare function g<T>(x: T): { p: T }; new Set([g(\"a\").p]);",
+        "declare function r<T>(...x: T[]): T[]; new Set(r(\"a\"));",
+        "function u<T>(x: T) { return [x]; } new Set(u(\"a\"));",
+    };
+    for (inferred) |src| {
+        const full = try std.mem.concat(std.testing.allocator, u8, &.{ generic, src });
+        defer std.testing.allocator.free(full);
+        try expectNodeDisplay(full, .new_expr, 0, "Set<string>");
+    }
+    try expectNodeDisplay(generic ++ "new Set(f(1));", .new_expr, 0, "Set<number>");
+    try expectNodeDisplay(generic ++ "new Set(f(true));", .new_expr, 0, "Set<boolean>");
+    try expectNodeDisplay("declare const u: \"a\" | \"b\"; new Set([u]);", .new_expr, 0, "Set<\"a\" | \"b\">");
+    try expectNodeDisplay("declare const k: \"a\"; new Set([1, k]);", .new_expr, 0, "Set<number | \"a\">");
+    try expectNodeDisplay("declare const n: 1; new Set([n, 2]);", .new_expr, 0, "Set<number>");
 }
 
 test "collection constructors: an interface alone keeps inference" {
