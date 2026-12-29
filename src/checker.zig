@@ -2345,6 +2345,27 @@ pub const Checker = struct {
         };
     }
 
+    fn isConstAssertedLiteral(self: *Checker, expr: NodeIndex, ty: TypeId) bool {
+        if (self.widenLiteralKind(ty).eq(ty)) return false;
+        var node = expr;
+        while (node != .none and self.ast_ref.nodeTag(node) == .grouping_expr) node = self.ast_ref.nodeData(node).lhs;
+        return node != .none and self.nodeIsAsConst(node);
+    }
+
+    fn isDestructuredDefault(self: *Checker, assignment: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        if (assignment.toInt() >= parents.len) return false;
+        var idx = parents[assignment.toInt()];
+        if (idx >= parents.len) return false;
+        const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(idx)));
+        if (tag == .property or tag == .shorthand_property) idx = parents[idx];
+        if (idx >= parents.len) return false;
+        return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(idx)))) {
+            .array_pattern, .object_pattern => true,
+            else => false,
+        };
+    }
+
     fn isEmptyTuple(self: *Checker, id: TypeId) bool {
         const t = self.store.get(id);
         return t.kind == .tuple_t and self.store.idsOf(t.list_data).len == 0;
@@ -2405,6 +2426,7 @@ pub const Checker = struct {
                 // type (`E`, not the widened `number`); literal defaults widen.
                 const rt = self.ast_ref.nodeTag(ad.rhs);
                 if (rt == .member_expr or rt == .optional_member_expr) return dt;
+                if (self.isConstAssertedLiteral(ad.rhs, dt)) return dt;
                 return self.widenLiteralKind(dt);
             },
             .array_pattern, .object_pattern => return self.bindingPatternStructuralType(el, ctx, depth + 1),
@@ -10414,6 +10436,15 @@ pub const Checker = struct {
                     // then widen literal types to their base; pass through base
                     // primitives directly; complex types fall back to unknown.
                     const raw = self.typeOf(data.rhs);
+                    if (self.isConstAssertedLiteral(data.rhs, raw) and self.isDestructuredDefault(parent)) {
+                        if (self.destructuredParamBindingType(binding)) |annotated|
+                            return self.narrowUnion(annotated, .undefined_t, false);
+                        if (self.inferTypeFromDestructuringPattern(binding, parent)) |source| {
+                            const defined = self.narrowUnion(source, .undefined_t, false);
+                            return self.store.unionOf(&.{ defined, raw }) catch source;
+                        }
+                        return raw;
+                    }
                     return switch (self.store.get(raw).kind) {
                         .string_literal, .string => tymod.ID_STRING,
                         .number_literal, .number => tymod.ID_NUMBER,
@@ -10649,7 +10680,7 @@ pub const Checker = struct {
                 // This handles destructuring like `[x, y] = [1, 2]` where `y`'s
                 // parent chain is pattern → pattern → declarator, but we need to
                 // infer from the declarator's RHS.
-                if (self.inferTypeFromDestructuringPattern(binding)) |t| return t;
+                if (self.inferTypeFromDestructuringPattern(binding, .none)) |t| return t;
                 // Annotated destructured parameter: `function f({ a: x }: T)` —
                 // x's type comes from T navigated by the pattern path.
                 if (self.destructuredParamBindingType(binding)) |t| return t;
@@ -11749,7 +11780,9 @@ pub const Checker = struct {
         return false;
     }
 
-    fn inferTypeFromDestructuringPattern(self: *Checker, binding: NodeIndex) ?TypeId {
+    /// When resolving the source of a const-asserted default, skip that
+    /// assignment wrapper to reach the enclosing declaration's initializer.
+    fn inferTypeFromDestructuringPattern(self: *Checker, binding: NodeIndex, ignored_default: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
         const bidx = binding.toInt();
         if (bidx >= parents.len) return null;
@@ -11767,7 +11800,9 @@ pub const Checker = struct {
             cur = parents[cur];
             depth += 1;
         }) {
-            const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)));
+            const node: NodeIndex = @fromBackingInt(@intCast(cur));
+            if (node == ignored_default) continue;
+            const tag = self.ast_ref.nodeTag(node);
             switch (tag) {
                 .declarator => {
                     const data = self.ast_ref.nodeData(@fromBackingInt(@intCast(cur)));
@@ -11827,6 +11862,7 @@ pub const Checker = struct {
                         // Array destructuring: `const [x, y] = tuple_or_array`
                         if (rhs_t.kind == .tuple_t or rhs_t.kind == .array_t or rhs_t.kind == .readonly_array_t) {
                             if (self.findBindingIndexInPattern(binding, @fromBackingInt(@intCast(cur)))) |idx| {
+                                if (ignored_default != .none) return self.tupleOrArrayElement(rhs_type, idx);
                                 var elem_ty: TypeId = tymod.ID_ANY;
                                 if (rhs_t.kind == .tuple_t) {
                                     const elems = self.store.idsOf(rhs_t.list_data);
@@ -11850,6 +11886,7 @@ pub const Checker = struct {
                         if (rhs_t.kind == .object_t) {
                             if (self.findBindingPropertyName(binding, pattern_node)) |key| {
                                 if (self.propertyTypeOfTypeId(rhs_type, key)) |prop_ty| {
+                                    if (ignored_default != .none) return prop_ty;
                                     // Widen literal types for object destructuring too
                                     const base_ty = switch (self.store.get(prop_ty).kind) {
                                         .number_literal => tymod.ID_NUMBER,
@@ -11875,6 +11912,7 @@ pub const Checker = struct {
                     return null;
                 },
                 .assignment_pattern => {
+                    if (ignored_default != .none) return null;
                     // Function parameter with default: `[x] = default`.
                     const data = self.ast_ref.nodeData(@fromBackingInt(@intCast(cur)));
                     if (data.lhs == pattern_node and data.rhs != .none) {
@@ -15094,7 +15132,8 @@ pub const Checker = struct {
     /// from the default when it has one.
     fn impliedProp(self: *Checker, name: []const u8, value: NodeIndex, ty: TypeId) tymod.ObjectProp {
         if (value == .none) return .{ .name = name, .type_id = ty };
-        const default_ty = self.widenForParamDefault(self.typeOf(value), 0);
+        const raw = self.typeOf(value);
+        const default_ty = if (self.isConstAssertedLiteral(value, raw)) raw else self.widenForParamDefault(raw, 0);
         return .{ .name = name, .type_id = self.padWithPattern(default_ty, ty), .optional = true };
     }
 
@@ -37550,6 +37589,32 @@ test "default parameters: arguments keep their contextual type" {
 test "default parameters: nested binding pattern with a default" {
     try expectNodeDisplay("function g({ a: { b = 1 } = {} }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b?: number; }; }) => void)[]");
     try expectNodeDisplay("function g({ a: { b } = { b: 1 } }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b: number; }; }) => void)[]");
+}
+
+test "destructuring defaults: const assertions preserve literal types" {
+    try expectNodeDisplay(
+        "function f({ s = \"x\" as const, number: n = (<const>42), t = \"y\", m = 43 }) {} [f];",
+        .array_literal,
+        0,
+        "(({ s, number: n, t, m }: { s?: \"x\"; number?: 42; t?: string; m?: number; }) => void)[]",
+    );
+    const array = "function f([s = \"x\" as const, n = 42 as const, t = \"y\", m = 43]) {}";
+    for ([_][]const u8{ "\"x\"", "42", "string", "number" }, 1..) |expected, index|
+        try expectNodeDisplay(array, .identifier, index, expected);
+    try expectNodeDisplay(
+        "const [s = \"x\" as const, n = 42 as const, t = \"y\", m = 43] = [];",
+        .array_pattern,
+        0,
+        "[\"x\", 42, string, number]",
+    );
+    try expectNodeDisplay(
+        "const { a = 2 as const } = { a: 0 as 0 | 1 | undefined };",
+        .identifier,
+        0,
+        "0 | 1 | 2",
+    );
+    try expectNodeDisplay("const { s = \"x\" as const } = { s: \"y\" as string };", .identifier, 0, "string");
+    try expectNodeDisplay("const { s = \"x\" as const } = {} as any;", .identifier, 0, "any");
 }
 
 test "collection constructors: type arguments come from the argument" {
