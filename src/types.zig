@@ -116,6 +116,9 @@ pub const ObjectProp = struct {
     index_key_name: []const u8 = "",
     /// True when the index signature key type is `number` (vs string/symbol).
     index_key_is_number: bool = false,
+    /// True when the index signature key is written as a template literal type,
+    /// so it does not accept every string.
+    index_key_is_pattern: bool = false,
     /// True when this property's key came from a SINGLE-quoted string literal
     /// in source (`{ 'a-b': 1 }`). tsc preserves the source quote character when
     /// rendering a quoted key, so the renderer emits `'…'` instead of `"…"`.
@@ -372,6 +375,7 @@ pub const InternContext = struct {
                 @intFromBool(p.is_static),
                 @intFromBool(p.index_key_is_number),
                 @intFromBool(p.key_single_quoted),
+                @intFromBool(p.index_key_is_pattern),
             };
             h.update(&flags);
             h.update(p.index_key_name);
@@ -440,6 +444,7 @@ pub const InternContext = struct {
                 x.is_static != y.is_static) return false;
             if (!std.mem.eql(u8, x.index_key_name, y.index_key_name)) return false;
             if (x.index_key_is_number != y.index_key_is_number) return false;
+            if (x.index_key_is_pattern != y.index_key_is_pattern) return false;
             if (x.key_single_quoted != y.key_single_quoted) return false;
             if (x.has_write_type != y.has_write_type) return false;
             if (x.has_write_type and !x.write_type_id.eq(y.write_type_id)) return false;
@@ -1299,6 +1304,7 @@ pub const TypeStore = struct {
                 x.is_static != y.is_static) return false;
             if (!std.mem.eql(u8, x.index_key_name, y.index_key_name)) return false;
             if (x.index_key_is_number != y.index_key_is_number) return false;
+            if (x.index_key_is_pattern != y.index_key_is_pattern) return false;
             if (x.key_single_quoted != y.key_single_quoted) return false;
             if (x.has_write_type != y.has_write_type) return false;
             if (x.has_write_type and !self.eqlIgnoringOwner(x.write_type_id, y.write_type_id, depth + 1)) return false;
