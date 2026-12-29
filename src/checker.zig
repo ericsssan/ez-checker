@@ -23578,6 +23578,11 @@ pub const Checker = struct {
         }
         // A callee proven to have no call signature is an invalid call: `any`.
         if (result.eq(tymod.ID_UNKNOWN) and (callee_unresolved or (self.provenAbsent(lookup_ty, .signature, 0) and self.receiverTypeIsCertain(data.lhs, 0)))) return tymod.ID_ANY;
+        // A call or `new` on a value typed `Function` is untyped: `any`.
+        if (result.eq(tymod.ID_UNKNOWN)) {
+            const ct = self.store.get(lookup_ty);
+            if (ct.kind == .type_ref and std.mem.eql(u8, ct.name, "Function")) return tymod.ID_ANY;
+        }
         // Self-recursive return type expansion: `function f(): typeof f { return f; }`
         // stores an opaque `typeof f` as the return type.  Expand it once when the
         // `typeof X` name matches the callee so `f()` shows `() => typeof f`, not
@@ -37722,6 +37727,29 @@ test "element access: an Object member name on an object type answers as dot acc
     // Any other missing key keeps its answer.
     try expectNodeDisplay("({})['zz'];", at, 0, "any");
     try expectNodeDisplay("({ a: 1 })['zz'];", at, 0, "unknown");
+}
+
+test "a call or new on a Function-typed value is any" {
+    const o = "declare const o: { a: 1 }; declare const f: Function; ";
+    for ([_][]const u8{
+        "o['constructor']();",
+        "o['constructor']?.();",
+        "o.constructor();",
+        "o.constructor?.();",
+        "f();",
+        "f?.();",
+    }) |call| {
+        var buf: [128]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "{s}{s}", .{ o, call });
+        const tag: ast.Node.Tag = if (std.mem.indexOf(u8, call, "?.(") != null) .optional_call_expr else .call_expr;
+        try expectNodeDisplay(src, tag, 0, "any");
+    }
+    try expectNodeDisplay(o ++ "new (o['constructor'])();", .new_expr, 0, "any");
+    try expectNodeDisplay(o ++ "new (o.constructor)();", .new_expr, 0, "any");
+    try expectNodeDisplay(o ++ "new f();", .new_expr, 0, "any");
+    try expectNodeDisplay(o ++ "[o['constructor'](), 1];", .array_literal, 0, "any[]");
+    try expectNodeDisplay(o ++ "({ p: f() });", .object_literal, 0, "{ p: any; }");
+    try expectNodeDisplay(o ++ "(() => o['constructor']());", .arrow_fn, 0, "() => any");
 }
 
 test "implicit any: a declared unknown call result stays unknown" {
