@@ -2352,18 +2352,61 @@ pub const Checker = struct {
         return node != .none and self.nodeIsAsConst(node);
     }
 
-    fn isDestructuredDefault(self: *Checker, assignment: NodeIndex) bool {
+    fn defaultBindingPattern(self: *Checker, assignment: NodeIndex) ?NodeIndex {
         const parents = self.semantic.parent_indices;
-        if (assignment.toInt() >= parents.len) return false;
+        if (assignment.toInt() >= parents.len) return null;
         var idx = parents[assignment.toInt()];
-        if (idx >= parents.len) return false;
+        if (idx >= parents.len) return null;
         const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(idx)));
         if (tag == .property or tag == .shorthand_property) idx = parents[idx];
-        if (idx >= parents.len) return false;
-        return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(idx)))) {
-            .array_pattern, .object_pattern => true,
+        if (idx >= parents.len) return null;
+        const pattern: NodeIndex = @fromBackingInt(@intCast(idx));
+        return switch (self.ast_ref.nodeTag(pattern)) {
+            .array_pattern, .object_pattern => pattern,
+            else => null,
+        };
+    }
+
+    fn isPrimitiveDefaultSource(self: *Checker, ty: TypeId) bool {
+        return switch (self.store.get(ty).kind) {
+            .string, .number, .boolean, .bigint, .string_literal, .number_literal, .boolean_literal, .bigint_literal, .null_t, .undefined_t => true,
             else => false,
         };
+    }
+
+    fn constBindingDefaultType(self: *Checker, binding: NodeIndex, assignment: NodeIndex, raw: TypeId) ?TypeId {
+        const pattern = self.defaultBindingPattern(assignment) orelse return null;
+        const parents = self.semantic.parent_indices;
+        if (pattern.toInt() >= parents.len) return null;
+        const owner = parents[pattern.toInt()];
+        if (owner >= parents.len) return null;
+        switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(owner)))) {
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl => {
+                // A bare declaration parameter infers its type from the pattern.
+                if (self.checker_opts.is_js_file) return null;
+                if (!self.pattern_annotations_built) self.buildPatternAnnotations();
+                return if (self.pattern_annotations.contains(pattern.toInt())) null else raw;
+            },
+            .declarator => {
+                // The parser can leave a declaration's annotation detached.
+                // Require the initializer token immediately after the pattern.
+                const ends = self.ast_ref.node_end_toks;
+                if (pattern.toInt() >= ends.len) return null;
+                const after_pattern = @as(usize, ends[pattern.toInt()]) + 1;
+                const tags = self.ast_ref.tokens.items(.tag);
+                if (after_pattern >= tags.len or tags[after_pattern] != .equal) return null;
+            },
+            else => return null,
+        }
+        const source = self.inferTypeFromDestructuringPattern(binding, pattern) orelse return null;
+        const source_type = self.store.get(source);
+        if (source_type.kind == .union_t) {
+            const members = self.store.idsOf(source_type.list_data);
+            if (members.len > 16) return null;
+            for (members) |member| if (!self.isPrimitiveDefaultSource(member)) return null;
+        } else if (!self.isPrimitiveDefaultSource(source)) return null;
+        const defined = self.narrowUnion(source, .undefined_t, false);
+        return self.store.unionOf(&.{ defined, raw }) catch null;
     }
 
     fn isEmptyTuple(self: *Checker, id: TypeId) bool {
@@ -2426,7 +2469,6 @@ pub const Checker = struct {
                 // type (`E`, not the widened `number`); literal defaults widen.
                 const rt = self.ast_ref.nodeTag(ad.rhs);
                 if (rt == .member_expr or rt == .optional_member_expr) return dt;
-                if (self.isConstAssertedLiteral(ad.rhs, dt)) return dt;
                 return self.widenLiteralKind(dt);
             },
             .array_pattern, .object_pattern => return self.bindingPatternStructuralType(el, ctx, depth + 1),
@@ -10436,14 +10478,8 @@ pub const Checker = struct {
                     // then widen literal types to their base; pass through base
                     // primitives directly; complex types fall back to unknown.
                     const raw = self.typeOf(data.rhs);
-                    if (self.isConstAssertedLiteral(data.rhs, raw) and self.isDestructuredDefault(parent)) {
-                        if (self.destructuredParamBindingType(binding)) |annotated|
-                            return self.narrowUnion(annotated, .undefined_t, false);
-                        if (self.inferTypeFromDestructuringPattern(binding, parent)) |source| {
-                            const defined = self.narrowUnion(source, .undefined_t, false);
-                            return self.store.unionOf(&.{ defined, raw }) catch source;
-                        }
-                        return raw;
+                    if (self.isConstAssertedLiteral(data.rhs, raw)) {
+                        if (self.constBindingDefaultType(binding, parent, raw)) |ty| return ty;
                     }
                     return switch (self.store.get(raw).kind) {
                         .string_literal, .string => tymod.ID_STRING,
@@ -11780,9 +11816,9 @@ pub const Checker = struct {
         return false;
     }
 
-    /// When resolving the source of a const-asserted default, skip that
-    /// assignment wrapper to reach the enclosing declaration's initializer.
-    fn inferTypeFromDestructuringPattern(self: *Checker, binding: NodeIndex, ignored_default: NodeIndex) ?TypeId {
+    /// With a source pattern, look through the binding's default for a known
+    /// source member of that flat pattern. Null means the source is unresolved.
+    fn inferTypeFromDestructuringPattern(self: *Checker, binding: NodeIndex, source_pattern: NodeIndex) ?TypeId {
         const parents = self.semantic.parent_indices;
         const bidx = binding.toInt();
         if (bidx >= parents.len) return null;
@@ -11800,15 +11836,14 @@ pub const Checker = struct {
             cur = parents[cur];
             depth += 1;
         }) {
-            const node: NodeIndex = @fromBackingInt(@intCast(cur));
-            if (node == ignored_default) continue;
-            const tag = self.ast_ref.nodeTag(node);
+            const tag = self.ast_ref.nodeTag(@fromBackingInt(@intCast(cur)));
             switch (tag) {
                 .declarator => {
                     const data = self.ast_ref.nodeData(@fromBackingInt(@intCast(cur)));
                     // If the pattern we came from is the LHS of this declarator
                     // and there's an RHS, infer the binding's type from the RHS.
                     if (data.lhs == pattern_node and data.rhs != .none) {
+                        if (source_pattern != .none and pattern_node != source_pattern) return null;
                         // When the pattern has an explicit type annotation (e.g. `let [a, b]: ["a", number] = ...`),
                         // use the annotation type: it preserves literal types unlike the widened initializer type.
                         // For function params, buildPatternAnnotations links annotation to pattern via parent_fixup.
@@ -11836,6 +11871,7 @@ pub const Checker = struct {
                             }
                         }
                         if (found_ann) |ann| {
+                            if (source_pattern != .none) return null;
                             const ann_ty_node = self.ast_ref.nodeData(ann).lhs;
                             if (ann_ty_node != .none) {
                                 const ann_ty = self.resolveTypeNode(ann_ty_node);
@@ -11859,10 +11895,18 @@ pub const Checker = struct {
                         const rhs_type = self.typeOf(data.rhs);
                         const rhs_t = self.store.get(rhs_type);
 
+                        if (source_pattern != .none) {
+                            const rhs_tag = self.ast_ref.nodeTag(data.rhs);
+                            if (rhs_tag == .array_literal or rhs_tag == .object_literal) {
+                                const rhs_data = self.ast_ref.nodeData(data.rhs);
+                                if (rhs_data.lhs == rhs_data.rhs) return tymod.ID_UNDEFINED;
+                            }
+                        }
+
                         // Array destructuring: `const [x, y] = tuple_or_array`
                         if (rhs_t.kind == .tuple_t or rhs_t.kind == .array_t or rhs_t.kind == .readonly_array_t) {
                             if (self.findBindingIndexInPattern(binding, @fromBackingInt(@intCast(cur)))) |idx| {
-                                if (ignored_default != .none) return self.tupleOrArrayElement(rhs_type, idx);
+                                if (source_pattern != .none) return self.tupleOrArrayElement(rhs_type, idx);
                                 var elem_ty: TypeId = tymod.ID_ANY;
                                 if (rhs_t.kind == .tuple_t) {
                                     const elems = self.store.idsOf(rhs_t.list_data);
@@ -11886,7 +11930,7 @@ pub const Checker = struct {
                         if (rhs_t.kind == .object_t) {
                             if (self.findBindingPropertyName(binding, pattern_node)) |key| {
                                 if (self.propertyTypeOfTypeId(rhs_type, key)) |prop_ty| {
-                                    if (ignored_default != .none) return prop_ty;
+                                    if (source_pattern != .none) return prop_ty;
                                     // Widen literal types for object destructuring too
                                     const base_ty = switch (self.store.get(prop_ty).kind) {
                                         .number_literal => tymod.ID_NUMBER,
@@ -11912,7 +11956,10 @@ pub const Checker = struct {
                     return null;
                 },
                 .assignment_pattern => {
-                    if (ignored_default != .none) return null;
+                    if (source_pattern != .none) {
+                        if (depth == 0) continue;
+                        return null;
+                    }
                     // Function parameter with default: `[x] = default`.
                     const data = self.ast_ref.nodeData(@fromBackingInt(@intCast(cur)));
                     if (data.lhs == pattern_node and data.rhs != .none) {
@@ -37601,12 +37648,10 @@ test "destructuring defaults: const assertions preserve literal types" {
     const array = "function f([s = \"x\" as const, n = 42 as const, t = \"y\", m = 43]) {}";
     for ([_][]const u8{ "\"x\"", "42", "string", "number" }, 1..) |expected, index|
         try expectNodeDisplay(array, .identifier, index, expected);
-    try expectNodeDisplay(
-        "const [s = \"x\" as const, n = 42 as const, t = \"y\", m = 43] = [];",
-        .array_pattern,
-        0,
-        "[\"x\", 42, string, number]",
-    );
+    const empty_array = "const [s = \"x\" as const, n = 42 as const, t = \"y\", m = 43] = [];";
+    for ([_][]const u8{ "\"x\"", "42", "string", "number" }, 0..) |expected, index|
+        try expectNodeDisplay(empty_array, .identifier, index, expected);
+    try expectNodeDisplay("const { s = \"x\" as const } = {};", .identifier, 0, "\"x\"");
     try expectNodeDisplay(
         "const { a = 2 as const } = { a: 0 as 0 | 1 | undefined };",
         .identifier,
@@ -37615,6 +37660,44 @@ test "destructuring defaults: const assertions preserve literal types" {
     );
     try expectNodeDisplay("const { s = \"x\" as const } = { s: \"y\" as string };", .identifier, 0, "string");
     try expectNodeDisplay("const { s = \"x\" as const } = {} as any;", .identifier, 0, "any");
+}
+
+test "destructuring defaults: unresolved sources keep the widened type" {
+    const source =
+        \\interface Input { s?: string }
+        \\declare const input: Input;
+        \\const { s: fromInterface = "x" as const } = input;
+        \\declare const nested: { inner: { n?: number } };
+        \\const { inner: { n: fromNested = 42 as const } } = nested;
+        \\declare const rows: { s?: string }[];
+        \\for (const { s: fromLoop = "x" as const } of rows) {}
+        \\declare const union: { n?: number } | { n: number };
+        \\const { n: fromUnion = 42 as const } = union;
+        \\const { n: fromAnnotation = 42 as const }: { n?: number } = {};
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), source, null);
+    defer file.deinit();
+    const expected = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "fromInterface", "string" },
+        .{ "fromNested", "number" },
+        .{ "fromLoop", "string" },
+        .{ "fromUnion", "number" },
+        .{ "fromAnnotation", "number" },
+    });
+    var checked: usize = 0;
+    for (0..file.tree.nodes.len) |i| {
+        const node: NodeIndex = @fromBackingInt(@intCast(i));
+        if (file.tree.nodeTag(node) != .identifier) continue;
+        const name = file.tree.tokenText(file.tree.nodeMainToken(node));
+        if (expected.get(name)) |ty| {
+            try std.testing.expectEqualStrings(ty, try file.checker.typeToString(file.checker.typeOf(node)));
+            checked += 1;
+        }
+    }
+    try std.testing.expectEqual(expected.keys().len, checked);
 }
 
 test "collection constructors: type arguments come from the argument" {
