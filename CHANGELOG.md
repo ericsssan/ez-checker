@@ -13,6 +13,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- `import.meta` makes a file a module for global augmentation checks, so its local wrapper interfaces stay scoped to that file. ([#115](https://github.com/ericsssan/ez-checker/issues/115))
 - The Oracle reports the path and read error for each unreadable selected `.types` baseline, then fails the sweep with a count of failed reads. ([#43](https://github.com/ericsssan/ez-checker/issues/43))
 - Explicit type arguments now carry through local interface inheritance chains. Local class chains also carry through primitive keywords, literals, and the derived class's own unconstrained type parameters, including array and parenthesized forms. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
 - Interfaces with more than eight direct bases retain their bases and inherited named members. Class chains retain inherited members beyond the old 32-class limit in either query order. The checker still reports cuts when inheritance resolution reaches the stack budget. Interface diamonds list a shared named member once. ([#65](https://github.com/ericsssan/ez-checker/issues/65))

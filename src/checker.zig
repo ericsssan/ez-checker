@@ -30526,15 +30526,18 @@ pub const Checker = struct {
         const parents = self.semantic.parent_indices;
         var i: u32 = 1;
         while (i < self.ast_ref.nodes.len and i < parents.len) : (i += 1) {
-            if (parents[i] != 0) continue;
             const ni: NodeIndex = @fromBackingInt(@intCast(i));
-            switch (self.ast_ref.nodeTag(ni)) {
+            const tag = self.ast_ref.nodeTag(ni);
+            // Unlike import and export declarations, `import.meta` can be nested.
+            if (tag == .import_meta) return true;
+            if (parents[i] != 0) continue;
+            switch (tag) {
                 // `import A = B.C` alone leaves a file a script.
                 .import_decl => {
                     const d = self.ast_ref.nodeData(ni);
                     if (d.lhs != .none or (d.rhs != .none and self.ast_ref.nodeTag(d.rhs) == .call_expr)) return true;
                 },
-                else => |tag| if (std.mem.startsWith(u8, @tagName(tag), "export") or
+                else => if (std.mem.startsWith(u8, @tagName(tag), "export") or
                     std.mem.startsWith(u8, @tagName(tag), "ts_export")) return true,
             }
         }
