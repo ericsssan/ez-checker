@@ -144,6 +144,21 @@ test "types: exported var widens, exported const keeps its literal" {
     , r.out);
 }
 
+test "types: import.meta keeps wrapper declarations local" {
+    const files = [_]File{
+        .{ .name = "/p/import-meta-module.ts", .source = @embedFile("fixtures/import-meta-module.ts") },
+        .{ .name = "/p/import-meta-script.ts", .source = @embedFile("fixtures/import-meta-script.ts") },
+    };
+    var r = try render(&files, &.{ 0, 1 }, .list);
+    defer r.deinit();
+    try testing.expect(!r.had_errors);
+    try testing.expect(std.mem.indexOf(u8, r.out, "import.meta : ImportMeta\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "moduleWrapper.moduleOnly : 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "moduleText.moduleOnly : unknown\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "scriptText.scriptMember : 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "scriptText.moduleOnly : unknown\n") != null);
+}
+
 test "types: import cycle terminates" {
     const files = [_]File{
         .{ .name = "/p/a.ts", .source = "import { b } from \"./b\";\nexport const a = 1;\nconst x = b;\n" },
