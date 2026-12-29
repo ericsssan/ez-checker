@@ -25061,15 +25061,21 @@ pub const Checker = struct {
                 const inferred = self.inferClassTypeArgs(decl, call_node, &args_buf);
                 if (inferred > 0) return self.classOrLibInstance(c, args_buf[0..inferred]);
             }
-            // A Set or WeakSet takes its argument's element type, widened,
-            // when the argument is an array or tuple.
+            // A Set or WeakSet takes its argument's element type when the
+            // argument is an array or tuple.  A literal written in the call
+            // widens; a declared one stays.
             const nm = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(c));
             if (std.mem.eql(u8, nm, "Set") or std.mem.eql(u8, nm, "WeakSet")) {
                 const arg_nodes = self.callArguments(call_node);
                 if (arg_nodes.len > 0) {
-                    const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_nodes[0])));
+                    var arg: NodeIndex = @fromBackingInt(@intCast(arg_nodes[0]));
+                    while (self.ast_ref.nodeTag(arg) == .grouping_expr) arg = self.ast_ref.nodeData(arg).lhs;
+                    const arg_ty = self.typeOf(arg);
                     if (self.elementTypeOf(arg_ty)) |elem_ty| {
-                        args_buf[0] = self.widenLiteralKind(elem_ty);
+                        args_buf[0] = if (self.ast_ref.nodeTag(arg) == .array_literal)
+                            self.literalElementsType(arg) orelse self.widenLiteralKind(elem_ty)
+                        else
+                            elem_ty;
                         return self.classOrLibInstance(c, args_buf[0..1]);
                     }
                 }
@@ -25078,6 +25084,36 @@ pub const Checker = struct {
             if (n > 0) return self.classOrLibInstance(c, args_buf[0..n]);
         }
         return self.classOrLibInstance(c, args_buf[0..args_count]);
+    }
+
+    /// The element type of an array literal whose elements all have literal
+    /// types, at least one of them declared: a declared one stays, the others
+    /// widen. Null otherwise, or when an element's origin can't be told.
+    fn literalElementsType(self: *Checker, arr: NodeIndex) ?TypeId {
+        const data = self.ast_ref.nodeData(arr);
+        const elems = self.directRange(data.lhs, data.rhs) orelse return null;
+        var buf: [32]TypeId = undefined;
+        if (elems.len == 0 or elems.len > buf.len) return null;
+        var declared = false;
+        for (elems, 0..) |raw, i| {
+            const el: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (el == .none) return null;
+            if (self.ast_ref.nodeTag(el) == .spread_element) {
+                // A spread's element type is already widened or declared.
+                const spread_ty = self.typeOf(self.ast_ref.nodeData(el).lhs);
+                buf[i] = self.elementTypeOf(spread_ty) orelse return null;
+                if (!self.hasLiteralMember(buf[i])) return null;
+                declared = true;
+            } else {
+                const ty = self.typeOf(el);
+                if (!self.hasLiteralMember(ty)) return null;
+                buf[i] = self.freshLiteralType(el, TypeId.none) orelse return null;
+                declared = declared or buf[i].eq(ty);
+            }
+        }
+        if (!declared) return null;
+        if (elems.len == 1) return buf[0];
+        return self.store.unionOf(buf[0..elems.len]) catch null;
     }
 
     /// The constructor member of a class body (a `method_def` keyed
@@ -37810,17 +37846,46 @@ test "collection constructors: a widening literal widens, a declared one stays" 
 test "collection constructors: an array or tuple gives a set its element type, widened" {
     const strings = [_][]const u8{
         "new Set([\"a\"]);",
-        "declare const k: \"a\"; new Set([k]);",
-        "declare function f(): \"a\"; new Set([f()]);",
         "function id<T>(x: T) { return x; } new Set([id(\"a\")]);",
         "function f(x: string) { if (x === \"a\") new Set([x]); }",
         "const s: Set<\"a\" | \"b\"> = new Set([\"a\"]);",
-        "declare const t: [\"a\"]; new Set(t);",
         "export {}; interface Set<T> { extra(): T } new Set([\"a\"]);",
     };
     for (strings) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
     try expectNodeDisplay("new Set([1, \"a\"]);", .new_expr, 0, "Set<string | number>");
     try expectNodeDisplay("new WeakSet([{ a: 1 }]);", .new_expr, 0, "WeakSet<{ a: number; }>");
+}
+
+// Expected types are TypeScript 7.0.2's.
+test "collection constructors: a declared literal keeps its type in a set" {
+    const declared = [_][]const u8{
+        "declare const k: \"a\"; new Set([k]);",
+        "declare const k: \"a\"; new Set([(k)]);",
+        "declare function f(): \"a\"; new Set([f()]);",
+        "declare const o: { p: \"a\" }; new Set([o.p]);",
+        "function f(p: \"a\") { new Set([p]); }",
+        "new Set([\"a\" as const]);",
+        "declare const t: [\"a\"]; new Set(t);",
+        "declare const t: [\"a\"]; new Set([...t]);",
+        "declare const a: \"a\"[]; new Set(a);",
+    };
+    for (declared) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<\"a\">");
+    const widened = [_][]const u8{
+        "new Set((\"a\"));",
+        "new Set((([\"a\"])));",
+        "const c = \"a\"; new Set([c]);",
+        "declare const k: \"a\"; new Set([k, \"a\"]);",
+        "declare const k: \"a\"; new Set([k, \"b\"]);",
+        "declare const a: \"a\"[]; new Set([...a, \"b\"]);",
+        "declare const c: boolean; new Set(c ? [\"a\"] : [\"b\"]);",
+        "declare const c: boolean; new Set(c ? [\"a\"] : []);",
+        "const o = { p: [\"a\"] }; new Set(o.p);",
+        "new Set([\"a\"].map(x => x));",
+    };
+    for (widened) |src| try expectNodeDisplay(src, .new_expr, 0, "Set<string>");
+    try expectNodeDisplay("declare const u: \"a\" | \"b\"; new Set([u]);", .new_expr, 0, "Set<\"a\" | \"b\">");
+    try expectNodeDisplay("declare const k: \"a\"; new Set([1, k]);", .new_expr, 0, "Set<number | \"a\">");
+    try expectNodeDisplay("declare const n: 1; new Set([n, 2]);", .new_expr, 0, "Set<number>");
 }
 
 test "collection constructors: an interface alone keeps inference" {
