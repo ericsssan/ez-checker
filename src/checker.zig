@@ -27668,6 +27668,13 @@ pub const Checker = struct {
         if (key == .none) return tymod.ID_UNKNOWN;
         const key_tag = self.ast_ref.nodeTag(key);
         if (key_tag != .string_literal and key_tag != .number_literal) return tymod.ID_UNKNOWN;
+        // An object type inherits `Object`'s members, so a literal key naming
+        // one is read the way dot access reads it.
+        if (self.store.get(obj_ty).kind == .object_t) {
+            if (self.stringLiteralKeyName(key)) |name| {
+                if (isObjectPrototypeName(name)) return self.memberOnApparentType(obj_ty, name, obj_node);
+            }
+        }
         var literal = obj_node;
         while (literal != .none and self.ast_ref.nodeTag(literal) == .grouping_expr) literal = self.ast_ref.nodeData(literal).lhs;
         if (self.isEmptyObjectLiteral(literal)) {
@@ -37700,6 +37707,21 @@ test "implicit any: a member, element or signature proven absent is any" {
     try expectNodeDisplay("let n = 1; n();", .call_expr, 0, "any");
     try expectNodeDisplay("({})['zz'];", .computed_member_expr, 0, "any");
     try expectNodeDisplay("declare const x: number | boolean; x.zz;", .member_expr, 0, "any");
+}
+
+test "element access: an Object member name on an object type answers as dot access" {
+    const at = .computed_member_expr;
+    // tsc says `() => string` for `toString`; dot access says `any` so far.
+    try expectNodeDisplay("({})['toString'];", at, 0, "any");
+    try expectNodeDisplay("({ a: 1 })['toString'];", at, 0, "any");
+    try expectNodeDisplay("({})['constructor'];", at, 0, "Function");
+    try expectNodeDisplay("({ a: 1 })['constructor'];", at, 0, "Function");
+    // A declared property shadows the inherited one.
+    try expectNodeDisplay("({ toString: 1 })['toString'];", at, 0, "number");
+    try expectNodeDisplay("({ constructor: 'c' })['constructor'];", at, 0, "string");
+    // Any other missing key keeps its answer.
+    try expectNodeDisplay("({})['zz'];", at, 0, "any");
+    try expectNodeDisplay("({ a: 1 })['zz'];", at, 0, "unknown");
 }
 
 test "implicit any: a declared unknown call result stays unknown" {
