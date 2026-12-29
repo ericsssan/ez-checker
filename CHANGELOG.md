@@ -13,6 +13,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ### Fixed
 
+- Const-asserted destructuring defaults retain their literal types and are unioned with the source type where applicable. Ordinary literal defaults still widen. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - `import.meta` makes a file a module for global augmentation checks, so its local wrapper interfaces stay scoped to that file. ([#115](https://github.com/ericsssan/ez-checker/issues/115))
 - The Oracle reports the path and read error for each unreadable selected `.types` baseline, then fails the sweep with a count of failed reads. ([#43](https://github.com/ericsssan/ez-checker/issues/43))
 - Explicit type arguments now carry through local interface inheritance chains. Local class chains also carry through primitive keywords, literals, and the derived class's own unconstrained type parameters, including array and parenthesized forms. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
