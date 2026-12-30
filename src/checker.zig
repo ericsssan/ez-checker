@@ -15011,7 +15011,9 @@ pub const Checker = struct {
         };
         const c = self.store.get(ctx);
         if (c.kind != .function_t or c.signatures.end - c.signatures.start != 1) return null;
-        const r = self.store.get(self.store.signaturesOf(c.signatures)[0].return_type);
+        const sig = self.store.signaturesOf(c.signatures)[0];
+        if (!self.jsdocBefore(parent, body) and self.requiresMoreParams(fn_node, sig)) return null;
+        const r = self.store.get(sig.return_type);
         if (r.kind != .type_ref) return null;
         if (!eqAny(r.name, &.{ "Generator", "AsyncGenerator", "Iterable", "AsyncIterable", "Iterator", "AsyncIterator", "IterableIterator", "AsyncIterableIterator" })) return null;
         // A sync generator doesn't match an async context, or the reverse.
@@ -15023,6 +15025,37 @@ pub const Checker = struct {
         // parameter there is not yet a type.
         if (parent_tag != .declarator and self.typeMentionsTypeParam(args[2])) return null;
         return args[2];
+    }
+
+    /// Whether `fn_node` requires more parameters than `sig` declares, in which
+    /// case tsc gives it no contextual signature.  Its required parameters are
+    /// those before the first optional, defaulted or rest one, `this` aside.
+    fn requiresMoreParams(self: *Checker, fn_node: NodeIndex, sig: tymod.Signature) bool {
+        if (sig.rest_param_index != 0xFFFF) return false;
+        const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(fn_node).lhs));
+        if (fd.params > fd.params_end or fd.params_end > self.ast_ref.extra_data.len) return false;
+        var required: usize = 0;
+        for (self.ast_ref.extra_data[fd.params..fd.params_end]) |raw| {
+            const param: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (std.mem.eql(u8, self.paramName(param), "this")) continue;
+            const binding = self.paramBinding(param);
+            if (self.ast_ref.nodeTag(binding) == .rest_element) break;
+            if (self.paramHasQuestion(binding) or self.paramHasDefault(param)) break;
+            required += 1;
+        }
+        var declared: usize = sig.params_end - sig.params_start;
+        const names = self.store.signatureParamNamesOf(sig);
+        if (names.len > 0 and std.mem.eql(u8, names[0], "this")) declared -= 1;
+        return required > declared;
+    }
+
+    /// Whether a JS file has a `/**` between the start of `node` and `body`.
+    /// JSDoc there can make a parameter optional.
+    fn jsdocBefore(self: *Checker, node: NodeIndex, body: NodeIndex) bool {
+        if (!self.checker_opts.is_js_file) return false;
+        const start = self.ast_ref.nodeSpan(node).start;
+        const end = self.ast_ref.nodeSpan(body).start;
+        return start < end and std.mem.indexOf(u8, self.ast_ref.source[start..end], "/**") != null;
     }
 
     /// Whether `body` has a `yield*`: tsc then takes TNext from the delegated
@@ -37847,12 +37880,51 @@ test "implicit any: TNext of a contextually typed generator" {
         const shown = try file.checker.typeToString(file.checker.typeOf(file.nth(.generator_fn_expr, 0)));
         try std.testing.expect(std.mem.endsWith(u8, shown, ", void, unknown>"));
     }
+    // Requiring more parameters than the context declares rules it out.
+    try expectNodeDisplay("const g: () => Generator<number, void, string> = function* (x: number) { yield 1; };", .generator_fn_expr, 0, "(x: number) => Generator<number, void, unknown>");
+    try expectNodeDisplay("const g: (a: number) => Generator<number, void, string> = function* (x: number) { yield 1; };", .generator_fn_expr, 0, "(x: number) => Generator<number, void, string>");
+    try expectNodeDisplay("declare function f(g: (this: Date) => Generator<number, void, string>): void; f(function* (x: number) { yield 1; });", .generator_fn_expr, 0, "(x: number) => Generator<number, void, unknown>");
+    try expectNodeDisplay("const g: () => Generator<number, void, string> = function* (x?: number) { yield 1; };", .generator_fn_expr, 0, "(x?: number) => Generator<number, void, string>");
+    try expectNodeDisplay("const g: () => Generator<number, void, string> = function* (x = 1, y: number) { yield 1; };", .generator_fn_expr, 0, "(x: number | undefined, y: number) => Generator<number, void, string>");
+    try expectNodeDisplay("const g: () => Generator<number, void, string> = function* (...x: number[]) { yield 1; };", .generator_fn_expr, 0, "(...x: number[]) => Generator<number, void, string>");
+    try expectNodeDisplay("const g: (...a: any[]) => Generator<number, void, string> = function* (x: number) { yield 1; };", .generator_fn_expr, 0, "(x: number) => Generator<number, void, string>");
     // A sync generator doesn't match an async context.
     try expectNodeDisplay("const g: () => Generator<number, void, string> = async function* () { yield 1; };", .async_generator_fn_expr, 0, "() => AsyncGenerator<number, void, unknown>");
     // The call infers T, so it is neither `any` nor leaked into the generator.
     const generic = "declare function take<T>(f: () => Generator<T, void, T>): T; const t = take(function* () { yield 1; });";
     try expectNodeDisplay(generic, .call_expr, 0, "number");
     try expectNodeDisplay(generic, .generator_fn_expr, 0, "() => Generator<number, void, unknown>");
+}
+
+test "implicit any: a generator's arity in a JS file" {
+    // A `/**` comment leaves the context in place, whatever it says.
+    const calls = [_][]const u8{
+        "f(function* (x) { yield 1; });",
+        "f(/** @param {number=} x */ function* (x) { yield 1; });",
+        "f(/** @param {number} [x] */ function* (x) { yield 1; });",
+        "f(/** @param [x] */ function* (x) { yield 1; });",
+        "f(/** @param [x=1] */ function* (x) { yield 1; });",
+        "f(/** @this {Date} @param {number=} x */ function* (x) { yield 1; });",
+        "f(/**\n * @arg x {number=}\n */\n// note\nfunction* (x) { yield 1; });",
+        "f(/** @param {number} x */ function* (x) { yield 1; });",
+        "f(/** @param {number=} z */ function* (x) { yield 1; });",
+        "f(/** @param {number=} x */ /** other */ function* (x) { yield 1; });",
+        "f(/** @param {number=} y */ function* (x, y) { yield 1; });",
+        "f((function* (/** @type {number} */ x) { yield 1; }));",
+    };
+    for (calls, 0..) |call, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.fmt.allocPrint(a, "declare function f(g: () => Generator<number, void, string>): void; {s}", .{call});
+        var file: StackTestFile = undefined;
+        try file.init(a, src, null);
+        defer file.deinit();
+        file.checker.checker_opts.is_js_file = true;
+        const shown = try file.checker.typeToString(file.checker.typeOf(file.nth(.generator_fn_expr, 0)));
+        const next: []const u8 = if (i == 0) ", void, unknown>" else ", void, string>";
+        try std.testing.expect(std.mem.endsWith(u8, shown, next));
+    }
 }
 
 test "default parameters: optional unless a required parameter follows" {
