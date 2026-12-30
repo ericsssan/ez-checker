@@ -228,6 +228,9 @@ pub const Type = struct {
     /// the print location (`getAccessibleSymbolChain`). Part of interning identity
     /// so the same name from different scopes stays distinct.
     symbol_scope: []const u8 = "",
+    /// How many trailing elements of a `.tuple_t`, not counting a rest element,
+    /// are optional (`[A, B?]` → 1). Part of interning identity.
+    optional_elems: u32 = 0,
 };
 
 pub const LiteralValue = union(enum) {
@@ -361,6 +364,7 @@ pub const InternContext = struct {
         h.update(t.enum_name);
         const ovl: u8 = @intFromBool(t.is_overload_set);
         h.update(std.mem.asBytes(&ovl));
+        if (t.optional_elems != 0) h.update(std.mem.asBytes(&t.optional_elems));
         for (self.store.idsOf(t.list_data)) |c| {
             const v = c.toInt();
             h.update(std.mem.asBytes(&v));
@@ -429,6 +433,7 @@ pub const InternContext = struct {
         }
         if (!std.mem.eql(u8, ta.enum_name, tb.enum_name)) return false;
         if (ta.is_overload_set != tb.is_overload_set) return false;
+        if (ta.optional_elems != tb.optional_elems) return false;
         const la = self.store.idsOf(ta.list_data);
         const lb = self.store.idsOf(tb.list_data);
         if (la.len != lb.len) return false;
@@ -774,7 +779,7 @@ pub const TypeStore = struct {
         if (depth > 40) return ID_UNKNOWN;
         const t = src.get(src_id);
 
-        var nt = Type{ .kind = t.kind, .is_overload_set = t.is_overload_set };
+        var nt = Type{ .kind = t.kind, .is_overload_set = t.is_overload_set, .optional_elems = t.optional_elems };
         nt.literal_value = switch (t.literal_value) {
             .string => |s| .{ .string = try self.gpa.dupe(u8, s) },
             .bigint => |s| .{ .bigint = try self.gpa.dupe(u8, s) },
@@ -1428,8 +1433,9 @@ pub fn isAssignableTo(store: *const TypeStore, source: TypeId, target: TypeId) b
     if (s.kind == .tuple_t and t.kind == .tuple_t) {
         const se = store.idsOf(s.list_data);
         const te = store.idsOf(t.list_data);
-        if (se.len != te.len) return false;
-        for (se, te) |a, b| if (!isAssignableTo(store, a, b)) return false;
+        // Only optional target elements may be absent from the source.
+        if (se.len > te.len or se.len - s.optional_elems < te.len - t.optional_elems) return false;
+        for (se, te[0..se.len]) |a, b| if (!isAssignableTo(store, a, b)) return false;
         return true;
     }
     // Tuple → array: tuple T1, T2, ... assignable to (T1 | T2 | ...)[].
@@ -1702,6 +1708,11 @@ test "cloneTypeInto deep-copies across stores" {
     try std.testing.expectEqual(TypeKind.string_literal, tagv.kind);
     try std.testing.expectEqualStrings("go", tagv.literal_value.string);
 
+    // A tuple keeps its optional elements.
+    const list = try a.appendTypeIds(&.{ID_NUMBER});
+    const tuple = try a.add(.{ .kind = .tuple_t, .list_data = list, .optional_elems = 1 });
+    try std.testing.expectEqual(@as(u32, 1), b.get(try b.cloneTypeInto(&a, tuple, 0)).optional_elems);
+
     // The clone is independent: store A can be mutated/freed without affecting B.
     // (names were duped into B's allocator.)
 }
@@ -1713,6 +1724,21 @@ test "TypeStore union flattens and collapses any" {
     try std.testing.expect(!containsAny(&store, num_or_str));
     const with_any = try store.unionOf(&.{ ID_NUMBER, ID_ANY });
     try std.testing.expect(with_any.eq(ID_ANY));
+}
+
+test "tuple assignability: only optional elements may be absent" {
+    var store = try TypeStore.init(std.testing.allocator);
+    defer store.deinit();
+    const empty = try store.tupleOf(&.{});
+    const one = try store.tupleOf(&.{ID_NUMBER});
+    const list = try store.appendTypeIds(&.{ID_NUMBER});
+    const optional = try store.add(.{ .kind = .tuple_t, .list_data = list, .optional_elems = 1 });
+    try std.testing.expect(!one.eq(optional));
+    try std.testing.expect(isAssignableTo(&store, empty, optional));
+    try std.testing.expect(isAssignableTo(&store, one, optional));
+    try std.testing.expect(!isAssignableTo(&store, optional, one));
+    try std.testing.expect(!isAssignableTo(&store, empty, one));
+    try std.testing.expect(!isAssignableTo(&store, one, empty));
 }
 
 test "TypeStore array of any flagged by containsAny" {
