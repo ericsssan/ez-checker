@@ -16,13 +16,13 @@ pub const TypeId = enum(u32) {
     _,
 
     pub fn toInt(self: TypeId) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
     pub fn fromInt(i: u32) TypeId {
-        return @enumFromInt(i);
+        return @fromBackingInt(@intCast(i));
     }
     pub fn eq(a: TypeId, b: TypeId) bool {
-        return @intFromEnum(a) == @intFromEnum(b);
+        return @backingInt(a) == @backingInt(b);
     }
 };
 
@@ -260,24 +260,24 @@ pub const SignatureList = struct {
 };
 
 // ── Singleton slots (must match the order in TypeStore.init) ──
-pub const ID_ANY: TypeId = @enumFromInt(0);
-pub const ID_UNKNOWN: TypeId = @enumFromInt(1);
-pub const ID_NEVER: TypeId = @enumFromInt(2);
-pub const ID_NULL: TypeId = @enumFromInt(3);
-pub const ID_UNDEFINED: TypeId = @enumFromInt(4);
-pub const ID_VOID: TypeId = @enumFromInt(5);
-pub const ID_NUMBER: TypeId = @enumFromInt(6);
-pub const ID_STRING: TypeId = @enumFromInt(7);
-pub const ID_BOOLEAN: TypeId = @enumFromInt(8);
-pub const ID_BIGINT: TypeId = @enumFromInt(9);
-pub const ID_SYMBOL: TypeId = @enumFromInt(10);
-pub const ID_OBJECT_KW: TypeId = @enumFromInt(11);
+pub const ID_ANY: TypeId = @fromBackingInt(@intCast(0));
+pub const ID_UNKNOWN: TypeId = @fromBackingInt(@intCast(1));
+pub const ID_NEVER: TypeId = @fromBackingInt(@intCast(2));
+pub const ID_NULL: TypeId = @fromBackingInt(@intCast(3));
+pub const ID_UNDEFINED: TypeId = @fromBackingInt(@intCast(4));
+pub const ID_VOID: TypeId = @fromBackingInt(@intCast(5));
+pub const ID_NUMBER: TypeId = @fromBackingInt(@intCast(6));
+pub const ID_STRING: TypeId = @fromBackingInt(@intCast(7));
+pub const ID_BOOLEAN: TypeId = @fromBackingInt(@intCast(8));
+pub const ID_BIGINT: TypeId = @fromBackingInt(@intCast(9));
+pub const ID_SYMBOL: TypeId = @fromBackingInt(@intCast(10));
+pub const ID_OBJECT_KW: TypeId = @fromBackingInt(@intCast(11));
 /// "error type" — TS's representation of an unresolved or
 /// uncomputable type (e.g. `let v: NotKnown` where `NotKnown` isn't
 /// declared anywhere).  TSe's rules fire with `error*` messageIds
 /// (`errorMemberExpression`, `errorComputedMemberAccess`, `errorCall`,
 /// etc.) on these types in addition to firing on `any`.
-pub const ID_ERROR: TypeId = @enumFromInt(12);
+pub const ID_ERROR: TypeId = @fromBackingInt(@intCast(12));
 
 pub const SINGLETON_COUNT: u32 = 13;
 
@@ -341,7 +341,7 @@ pub const InternContext = struct {
 
     pub fn hash(self: InternContext, id: TypeId) u64 {
         const t = &self.store.types.items[id.toInt()];
-        var h = std.hash.Wyhash.init(@intFromEnum(t.kind));
+        var h = std.hash.Wyhash.init(@backingInt(t.kind));
         switch (t.literal_value) {
             .none => {},
             .string => |s| h.update(s),
@@ -374,12 +374,10 @@ pub const InternContext = struct {
             const v = p.type_id.toInt();
             h.update(std.mem.asBytes(&v));
             const flags = [_]u8{
-                @intFromBool(p.optional), @intFromBool(p.readonly),
-                @intFromBool(p.is_method), @intFromBool(p.is_fn_property),
-                @intFromBool(p.is_static),
-                @intFromBool(p.index_key_is_number),
-                @intFromBool(p.key_single_quoted),
-                @intFromBool(p.index_key_is_pattern),
+                @intFromBool(p.optional),          @intFromBool(p.readonly),
+                @intFromBool(p.is_method),         @intFromBool(p.is_fn_property),
+                @intFromBool(p.is_static),         @intFromBool(p.index_key_is_number),
+                @intFromBool(p.key_single_quoted), @intFromBool(p.index_key_is_pattern),
             };
             h.update(&flags);
             h.update(p.index_key_name);
@@ -402,7 +400,7 @@ pub const InternContext = struct {
             const rv = s.return_type.toInt();
             h.update(std.mem.asBytes(&rv));
             const flags = [_]u8{
-                @intFromBool(s.is_async), @intFromBool(s.is_generator), @intFromBool(s.is_assertion),
+                @intFromBool(s.is_async),     @intFromBool(s.is_generator), @intFromBool(s.is_assertion),
                 @intFromBool(s.is_construct),
             };
             h.update(&flags);
@@ -957,10 +955,7 @@ pub const TypeStore = struct {
             var has_boolean = false;
             var has_bigint = false;
             for (buf.items) |m| {
-                if (m.eq(ID_STRING)) has_string = true
-                else if (m.eq(ID_NUMBER)) has_number = true
-                else if (m.eq(ID_BOOLEAN)) has_boolean = true
-                else if (m.eq(ID_BIGINT)) has_bigint = true;
+                if (m.eq(ID_STRING)) has_string = true else if (m.eq(ID_NUMBER)) has_number = true else if (m.eq(ID_BOOLEAN)) has_boolean = true else if (m.eq(ID_BIGINT)) has_bigint = true;
             }
             if (has_string or has_number or has_boolean or has_bigint) {
                 var w: usize = 0;
@@ -1027,6 +1022,22 @@ pub const TypeStore = struct {
     pub fn restOf(self: *TypeStore, inner: TypeId) !TypeId {
         const list = try self.appendTypeIds(&.{inner});
         return try self.add(.{ .kind = .rest_t, .list_data = list });
+    }
+
+    pub fn tupleShape(self: *const TypeStore, tuple: *const Type) TupleShape {
+        const elems = self.idsOf(tuple.list_data);
+        var rest: ?TypeId = null;
+        if (elems.len > 0 and self.get(elems[elems.len - 1]).kind == .rest_t) {
+            rest = elems[elems.len - 1];
+            const inner = self.idsOf(self.get(rest.?).list_data);
+            if (inner.len > 0) {
+                const t = self.get(inner[0]);
+                const is_array = t.kind == .array_t or t.kind == .readonly_array_t;
+                rest = if (is_array and t.list_data.len() > 0) self.idsOf(t.list_data)[0] else inner[0];
+            }
+        }
+        const fixed = elems[0 .. elems.len - @intFromBool(rest != null)];
+        return .{ .fixed = fixed, .required = fixed.len - @min(fixed.len, tuple.optional_elems), .rest = rest };
     }
 
     pub fn tupleOf(self: *TypeStore, elems: []const TypeId) !TypeId {
@@ -1284,6 +1295,7 @@ pub const TypeStore = struct {
         if (!std.mem.eql(u8, ta.symbol_scope, tb.symbol_scope)) return false;
         if (!std.mem.eql(u8, ta.enum_name, tb.enum_name)) return false;
         if (ta.is_overload_set != tb.is_overload_set) return false;
+        if (ta.optional_elems != tb.optional_elems) return false;
         {
             const aa = self.idsOf(ta.alias_args);
             const ba = self.idsOf(tb.alias_args);
@@ -1346,6 +1358,34 @@ pub const TypeStore = struct {
 };
 
 // ── Assignability ────────────────────────────────────────────
+
+/// The elements of a tuple: the leading `required` of `fixed` must be present,
+/// and any number of `rest` may follow.
+pub const TupleShape = struct {
+    fixed: []const TypeId,
+    required: usize,
+    rest: ?TypeId,
+
+    /// The type at position `i`, or null past the end.
+    pub fn at(self: TupleShape, i: usize) ?TypeId {
+        return if (i < self.fixed.len) self.fixed[i] else self.rest;
+    }
+
+    /// Whether every length `self` can have is a length `target` can have.
+    pub fn fitsIn(self: TupleShape, target: TupleShape) bool {
+        if (self.required < target.required) return false;
+        return target.rest != null or (self.rest == null and self.fixed.len <= target.fixed.len);
+    }
+};
+
+/// `isAssignableTo` for an optional element, which also accepts `undefined`.
+fn isAssignableToOptional(store: *const TypeStore, source: TypeId, target: TypeId) bool {
+    const s = store.get(source);
+    if (s.kind == .undefined_t) return true;
+    if (s.kind != .union_t) return isAssignableTo(store, source, target);
+    for (store.idsOf(s.list_data)) |m| if (!isAssignableToOptional(store, m, target)) return false;
+    return true;
+}
 
 /// Is `source` assignable to `target`?  Approximates TS's `isAssignableTo`
 /// to the depth needed for the type-aware rule family.
@@ -1431,11 +1471,15 @@ pub fn isAssignableTo(store: *const TypeStore, source: TypeId, target: TypeId) b
     }
     // Tuple ↔ tuple: element-wise covariant.
     if (s.kind == .tuple_t and t.kind == .tuple_t) {
-        const se = store.idsOf(s.list_data);
-        const te = store.idsOf(t.list_data);
-        // Only optional target elements may be absent from the source.
-        if (se.len > te.len or se.len - s.optional_elems < te.len - t.optional_elems) return false;
-        for (se, te[0..se.len]) |a, b| if (!isAssignableTo(store, a, b)) return false;
+        const from = store.tupleShape(s);
+        const to = store.tupleShape(t);
+        if (!from.fitsIn(to)) return false;
+        for (0..@max(from.fixed.len, to.fixed.len) + 1) |i| {
+            const a = from.at(i) orelse continue;
+            const b = to.at(i) orelse continue;
+            const optional = i < to.fixed.len and i >= to.required;
+            if (!(if (optional) isAssignableToOptional(store, a, b) else isAssignableTo(store, a, b))) return false;
+        }
         return true;
     }
     // Tuple → array: tuple T1, T2, ... assignable to (T1 | T2 | ...)[].
@@ -1650,9 +1694,7 @@ pub fn containsError(store: *const TypeStore, id: TypeId) bool {
     if (isError(store, id)) return true;
     const t = store.get(id);
     return switch (t.kind) {
-        .union_t, .intersection_t,
-        .array_t, .readonly_array_t, .tuple_t,
-        .type_ref => for (store.idsOf(t.list_data)) |m| {
+        .union_t, .intersection_t, .array_t, .readonly_array_t, .tuple_t, .type_ref => for (store.idsOf(t.list_data)) |m| {
             if (containsError(store, m)) break true;
         } else false,
         .object_t => for (store.propsOf(t.object_props)) |p| {
