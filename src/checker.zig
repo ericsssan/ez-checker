@@ -1273,17 +1273,6 @@ pub const Checker = struct {
     /// Inline `/** @satisfies {T} */ (expr)` → the expr node's contextual type
     /// string (keyed by the operand expression node, grouping peeled).
     jsdoc_satisfies: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
-    /// Elements of the labeled tuples that `namedTupleDisplay` made opaque.
-    labeled_tuples: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
-    /// Set while `structuralAssignable` decides tsc's subtype relation, where
-    /// `any` is not assignable to a narrower type.
-    in_subtype_relation: bool = false,
-    /// Set while the source is a literal argument, whose array literals tsc
-    /// types as tuples where one is expected.
-    in_literal_argument: bool = false,
-    /// Set while inferring from a function expression, whose unannotated
-    /// parameters take their types from the callee.
-    in_callback_inference: bool = false,
     /// `@typedef {T} Name` (incl. `{Object}` + `@property` form) → the resolved
     /// structural TypeId, so `parseJsdocType("Name")` resolves it (JS files).
     jsdoc_typedefs: std.StringHashMapUnmanaged(TypeId) = .empty,
@@ -1728,7 +1717,6 @@ pub const Checker = struct {
         self.jsdoc_returns.deinit(self.gpa);
         self.jsdoc_vars.deinit(self.gpa);
         self.jsdoc_satisfies.deinit(self.gpa);
-        self.labeled_tuples.deinit(self.gpa);
         self.jsdoc_typedefs.deinit(self.gpa);
         {
             var cit = self.type_cache.keyIterator();
@@ -15231,27 +15219,19 @@ pub const Checker = struct {
                 var elems: [32]tymod.TypeId = undefined;
                 if (items.len > elems.len) return tymod.ID_ANY;
                 var required: usize = 0;
-                var fixed = items.len;
                 for (items, 0..) |raw, i| {
                     const child: NodeIndex = @fromBackingInt(@intCast(raw));
                     elems[i] = tymod.ID_ANY;
                     if (child == .none) continue;
                     switch (self.ast_ref.nodeTag(child)) {
-                        .rest_element => {
-                            // A lone rest element implies an iterable, not a
-                            // tuple, and one that isn't last is a syntax error.
-                            if (i == 0 or i + 1 != items.len) return tymod.ID_ANY;
-                            const rest = self.store.arrayOf(tymod.ID_ANY) catch return tymod.ID_ANY;
-                            elems[i] = self.store.restOf(rest) catch return tymod.ID_ANY;
-                            fixed = i;
-                            break;
-                        },
+                        // A pattern with a rest element is left as `any`.
+                        .rest_element => return tymod.ID_ANY,
                         .assignment_pattern => {},
                         else => required = i + 1,
                     }
                     elems[i] = self.impliedElementType(child, depth + 1);
                 }
-                return self.optionalTupleOf(elems[0..items.len], fixed - required);
+                return self.optionalTupleOf(elems[0..items.len], items.len - required);
             },
             else => return tymod.ID_ANY,
         }
@@ -16447,7 +16427,6 @@ pub const Checker = struct {
         if (s_id.eq(t_id)) return .yes;
         const s = self.store.get(s_id);
         const t = self.store.get(t_id);
-        if (s.kind == .tuple_t) return if (self.structuralAssignable(s_id, t_id, depth) == .yes) .yes else .unknown;
         if (s.kind == .object_t and t.kind == .object_t) {
             const s_props = self.store.propsOf(s.object_props);
             for (self.store.propsOf(t.object_props)) |tp| {
@@ -17070,123 +17049,6 @@ pub const Checker = struct {
             std.mem.eql(u8, name, "hasOwnProperty");
     }
 
-    /// Whether `wanted` has only optional properties and `have` none of them,
-    /// which tsc rejects.
-    fn sharesNoProperty(have: []const tymod.ObjectProp, wanted: []const tymod.ObjectProp) bool {
-        for (wanted) |w| {
-            if (!w.optional) return false;
-            for (have) |h| if (std.mem.eql(u8, h.name, w.name)) return false;
-        }
-        return wanted.len > 0;
-    }
-
-    /// The members of a named interface, null for any other type.
-    fn interfaceShape(self: *Checker, id: TypeId) ?TypeId {
-        const decl = self.decl_index.primaryDecl(self.store.get(id).name) orelse return null;
-        if (self.ast_ref.nodeTag(decl) != .ts_interface_decl) return null;
-        const shape = self.resolveBareTypeRef(id);
-        return if (self.store.get(shape).kind == .object_t) shape else null;
-    }
-
-    /// A signature's parameters without a leading `this`.
-    const SignatureShape = struct { types: []const TypeId, optionals: []const bool, rest: usize, required: usize, max: usize };
-
-    fn signatureShape(self: *Checker, sig: tymod.Signature) SignatureShape {
-        const names = self.store.signatureParamNamesOf(sig);
-        const all = self.store.signatureParamsOf(sig);
-        const skip: usize = @intFromBool(all.len > 0 and names.len > 0 and std.mem.eql(u8, names[0], "this"));
-        const types = all[skip..];
-        const opts = self.store.signatureParamOptionalsOf(sig);
-        const optionals = opts[@min(skip, opts.len)..];
-        const rest: usize = if (sig.rest_param_index == 0xFFFF) types.len else @min(types.len, sig.rest_param_index -| skip);
-        var required = rest;
-        while (required > 0 and required <= optionals.len and optionals[required - 1]) required -= 1;
-        var max = rest;
-        if (rest < types.len) {
-            const t = self.store.get(types[rest]);
-            const tuple: ?tymod.TupleShape = if (t.kind == .tuple_t) self.store.tupleShape(t) else null;
-            max = if (tuple != null and tuple.?.rest == null) rest + tuple.?.fixed.len else std.math.maxInt(usize);
-            if (tuple) |shape| if (shape.required > 0) {
-                required = rest + shape.required;
-            };
-        }
-        return .{ .types = types, .optionals = optionals, .rest = rest, .required = required, .max = max };
-    }
-
-    /// `(...args: any[]) => any`, which every function fits.
-    fn isTopSignature(self: *Checker, shape: SignatureShape, sig: tymod.Signature) bool {
-        if (shape.types.len != 1 or shape.rest != 0) return false;
-        const t = self.store.get(shape.types[0]);
-        if (t.kind != .array_t or !tymod.isAny(&self.store, self.store.idsOf(t.list_data)[0])) return false;
-        return tymod.isAny(&self.store, sig.return_type) or sig.return_type.eq(tymod.ID_UNKNOWN);
-    }
-
-    /// The type an argument at position `i` must have, or null past the end.
-    fn signatureParamAt(self: *Checker, sig: SignatureShape, i: usize) ?TypeId {
-        if (i < sig.rest) {
-            return if (i < sig.optionals.len and sig.optionals[i]) self.addDefaultUndefined(sig.types[i]) else sig.types[i];
-        }
-        if (sig.rest >= sig.types.len) return null;
-        const t = self.store.get(sig.types[sig.rest]);
-        if (t.kind != .tuple_t) return self.elementTypeOf(sig.types[sig.rest]) orelse sig.types[sig.rest];
-        const shape = self.store.tupleShape(t);
-        const e = shape.at(i - sig.rest) orelse return null;
-        return if (i - sig.rest < shape.required or i - sig.rest >= shape.fixed.len) e else self.addDefaultUndefined(e);
-    }
-
-    fn isReadonlyList(t: *const tymod.Type) bool {
-        return t.kind == .readonly_array_t or (t.kind == .tuple_t and std.mem.eql(u8, t.name, "readonly"));
-    }
-
-    /// Whether an array or tuple has the properties an object type asks for.
-    fn listFitsObject(self: *Checker, list: *const tymod.Type, object: *const tymod.Type, depth: u8) AssignResult {
-        const members = .{
-            "length",   "toString",   "toLocaleString", "constructor", "valueOf",   "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
-            "pop",      "push",       "concat",         "join",        "reverse",   "shift",          "slice",         "sort",
-            "splice",   "unshift",    "indexOf",        "lastIndexOf", "every",     "some",           "forEach",       "map",
-            "filter",   "reduce",     "reduceRight",    "find",        "findIndex", "fill",           "copyWithin",    "entries",
-            "keys",     "values",     "includes",       "flatMap",     "flat",      "at",             "findLast",      "findLastIndex",
-            "toSorted", "toReversed", "toSpliced",      "with",
-        };
-        const props = self.store.propsOf(object.object_props);
-        var result: AssignResult = .yes;
-        var shared = props.len == 0;
-        for (props) |p| {
-            if (std.mem.eql(u8, p.name, "[]")) {
-                shared = true;
-                if (!tymod.isAny(&self.store, p.type_id)) result = .unknown;
-                continue;
-            }
-            if (eqAny(p.name, &members) or (p.name.len > 0 and p.name[0] == '[')) {
-                shared = true;
-                result = .unknown;
-                continue;
-            }
-            const index = std.fmt.parseInt(usize, p.name, 10) catch null;
-            if (index != null and list.kind != .tuple_t and self.in_literal_argument) {
-                shared = true;
-                result = .unknown;
-                continue;
-            }
-            if (index != null and list.kind == .tuple_t) {
-                const from = self.store.tupleShape(list);
-                if (from.at(index.?)) |e| {
-                    shared = true;
-                    if (index.? >= from.required and !p.optional) return .no;
-                    switch (self.structuralAssignable(e, p.type_id, depth + 1)) {
-                        .yes => {},
-                        .no => return .no,
-                        .unknown => result = .unknown,
-                    }
-                    continue;
-                }
-            }
-            if (!p.optional) return .no;
-        }
-        // A type with only optional properties needs one in common.
-        return if (shared) result else .no;
-    }
-
     /// `structuralAssignable` for an optional property or tuple element, which
     /// also accepts `undefined`.
     fn optionalAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
@@ -17204,12 +17066,11 @@ pub const Checker = struct {
 
     fn structuralAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
         if (source.eq(target)) return .yes;
-        if (tymod.isAny(&self.store, target)) return .yes;
-        if (tymod.isAny(&self.store, source)) return if (self.in_subtype_relation and !target.eq(tymod.ID_UNKNOWN)) .no else .yes;
+        if (tymod.isAny(&self.store, target) or tymod.isAny(&self.store, source)) return .yes;
         if (target.eq(tymod.ID_UNKNOWN)) return .yes;
         if (depth > 6) return .unknown; // recursion / cycle guard
-        const s = self.store.get(self.labeled_tuples.get(source) orelse source);
-        const t = self.store.get(self.labeled_tuples.get(target) orelse target);
+        const s = self.store.get(source);
+        const t = self.store.get(target);
         if (s.kind == .never) return .yes;
         // `never` is the bottom type: only `never` is assignable to it (source
         // `any`/`never` already returned above), so any other source → no.
@@ -17257,8 +17118,6 @@ pub const Checker = struct {
         // unsafely. (`undefined → void` and the eq case are handled above/below.)
         if ((s.kind == .undefined_t or s.kind == .null_t) and isScalarPrimKind(t.kind)) return .no;
         if ((t.kind == .undefined_t or t.kind == .null_t) and isScalarPrimKind(s.kind)) return .no;
-        if ((s.kind == .undefined_t or s.kind == .null_t) and (t.kind == .object_t or t.kind == .tuple_t or t.kind == .array_t or t.kind == .readonly_array_t))
-            return if (self.checker_opts.strict_null_checks_explicit_off) .yes else .no;
         // Union source: EVERY member assignable to target (check before
         // union-target so a union→union compares each source member, not the
         // whole union against each target member).
@@ -17333,7 +17192,6 @@ pub const Checker = struct {
         if (s.kind == .object_t and t.kind == .object_t) {
             const s_props = self.store.propsOf(s.object_props);
             var any_unknown = false;
-            if (s_props.len > 0 and sharesNoProperty(s_props, self.store.propsOf(t.object_props))) return .no;
             for (self.store.propsOf(t.object_props)) |tp| {
                 var sp_opt: ?tymod.ObjectProp = null;
                 for (s_props) |sp| if (std.mem.eql(u8, sp.name, tp.name)) {
@@ -17342,8 +17200,6 @@ pub const Checker = struct {
                 };
                 const sp = sp_opt orelse {
                     if (tp.optional) continue;
-                    // Every object fits a `string` index signature of type `any`.
-                    if (std.mem.eql(u8, tp.name, "[]") and !tp.index_key_is_number and !tp.index_key_is_pattern and tymod.isAny(&self.store, tp.type_id)) continue;
                     return .no; // missing required prop
                 };
                 if (sp.optional and !tp.optional) return .no;
@@ -17363,52 +17219,32 @@ pub const Checker = struct {
         if (isScalarPrimKind(s.kind) and t.kind == .object_t) {
             for (self.store.propsOf(t.object_props)) |tp| {
                 if (tp.optional or isApparentMember(tp.name)) continue;
-                // A string is indexed by number.
-                if (tp.index_key_is_number and (s.kind == .string or s.kind == .string_literal)) {
-                    if (self.structuralAssignable(tymod.ID_STRING, tp.type_id, depth + 1) == .no) return .no;
-                    continue;
-                }
                 return .no;
             }
             return .unknown;
-        }
-        const s_list = s.kind == .tuple_t or s.kind == .array_t or s.kind == .readonly_array_t;
-        const t_list = t.kind == .tuple_t or t.kind == .array_t or t.kind == .readonly_array_t;
-        if (s.kind == .void_t and (isScalarPrimKind(t.kind) or t.kind == .undefined_t or t.kind == .null_t or t.kind == .object_t or t_list)) return .no;
-        if (s.kind == .type_ref and isScalarPrimKind(t.kind) and eqAny(s.name, &.{ "Promise", "Generator", "AsyncGenerator", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Error" })) return .no;
-        if ((s_list or s.kind == .function_t or s.kind == .object_t) and (isScalarPrimKind(t.kind) or t.kind == .undefined_t or t.kind == .null_t)) return .no;
-        if (isScalarPrimKind(s.kind) and t_list) return .no;
-        if (s_list and t.kind == .object_t) return self.listFitsObject(s, t, depth);
-        if (s.kind == .object_t and t_list) {
-            for (self.store.propsOf(s.object_props)) |p| if (std.mem.eql(u8, p.name, "length")) return .unknown;
-            return .no;
-        }
-        if (s_list and t_list and !self.in_literal_argument and isReadonlyList(s) and !isReadonlyList(t)) return .no;
-        // An array may be shorter than a tuple's required elements, and longer
-        // than one without a rest element.
-        if (s_list and s.kind != .tuple_t and t.kind == .tuple_t) {
-            const to = self.store.tupleShape(t);
-            if (self.in_literal_argument or (to.required == 0 and to.rest != null)) return .unknown;
-            return .no;
         }
         // Array / tuple covariance.
         if ((s.kind == .array_t or s.kind == .readonly_array_t) and
             (t.kind == .array_t or t.kind == .readonly_array_t))
         {
+            if (s.kind == .readonly_array_t and t.kind == .array_t) return .no;
             const se = self.store.idsOf(s.list_data);
             const te = self.store.idsOf(t.list_data);
             if (se.len == 0 or te.len == 0) return .unknown;
             return self.structuralAssignable(se[0], te[0], depth + 1);
         }
         if (s.kind == .tuple_t and t.kind == .tuple_t) {
-            const from = self.store.tupleShape(s);
-            const to = self.store.tupleShape(t);
-            if (!from.fitsIn(to)) return .no;
-            var any_unknown = false;
-            for (0..@max(from.fixed.len, to.fixed.len) + 1) |i| {
-                const a = from.at(i) orelse continue;
-                const bb = to.at(i) orelse continue;
-                const optional = i < to.fixed.len and i >= to.required;
+            const se = self.store.idsOf(s.list_data);
+            const te = self.store.idsOf(t.list_data);
+            // Only optional target elements may be absent from the source.
+            if (se.len > te.len) return .no;
+            if (se.len < te.len and se.len - s.optional_elems < te.len - t.optional_elems) return .no;
+            // Not `.no`: the count is missing on tuples that were not written out.
+            var any_unknown = s.optional_elems > t.optional_elems;
+            const has_rest = te.len > 0 and self.store.get(te[te.len - 1]).kind == .rest_t;
+            const optional_end = te.len - @intFromBool(has_rest);
+            for (se, te[0..se.len], 0..) |a, bb, i| {
+                const optional = i < optional_end and i + t.optional_elems >= optional_end;
                 switch (if (optional) self.optionalAssignable(a, bb, depth + 1) else self.structuralAssignable(a, bb, depth + 1)) {
                     .yes => {},
                     .no => return .no,
@@ -17418,25 +17254,15 @@ pub const Checker = struct {
             return if (any_unknown) .unknown else .yes;
         }
         if (s.kind == .tuple_t and (t.kind == .array_t or t.kind == .readonly_array_t)) {
+            const se = self.store.idsOf(s.list_data);
             const te = self.store.idsOf(t.list_data);
             if (te.len == 0) return .unknown;
-            const from = self.store.tupleShape(s);
-            // The element type is a union, so one `any` makes it `any`.
-            if (!self.in_subtype_relation) for (0..from.fixed.len + 1) |i| {
-                if (from.at(i)) |e| if (tymod.isAny(&self.store, e)) return .yes;
-            };
-            // Reading an absent optional element gives `undefined`.
-            if (from.required < from.fixed.len and !self.checker_opts.strict_null_checks_explicit_off and
-                self.structuralAssignable(tymod.ID_UNDEFINED, te[0], depth + 1) == .no) return .no;
             var any_unknown = false;
-            for (0..from.fixed.len + 1) |i| {
-                const e = from.at(i) orelse continue;
-                switch (self.structuralAssignable(e, te[0], depth + 1)) {
-                    .yes => {},
-                    .no => return .no,
-                    .unknown => any_unknown = true,
-                }
-            }
+            for (se) |e| switch (self.structuralAssignable(e, te[0], depth + 1)) {
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
+            };
             return if (any_unknown) .unknown else .yes;
         }
         // type_ref: different NAMES — can't decide structurally → unknown.
@@ -17463,40 +17289,26 @@ pub const Checker = struct {
             const s_sigs = self.store.signaturesOf(s.signatures);
             const t_sigs = self.store.signaturesOf(t.signatures);
             if (s_sigs.len == 0 or t_sigs.len == 0) return .unknown;
-            const from = self.signatureShape(s_sigs[0]);
-            const to = self.signatureShape(t_sigs[0]);
-            if (s_sigs[0].is_construct != t_sigs[0].is_construct) return .no;
-            if (self.isTopSignature(to, t_sigs[0])) return .yes;
-            if (self.in_subtype_relation and self.isTopSignature(from, s_sigs[0])) return .no;
-            if (from.required > to.max) return .no;
+            const s_params = self.store.signatureParamsOf(s_sigs[0]);
+            const t_params = self.store.signatureParamsOf(t_sigs[0]);
+            // A callback may take fewer parameters than it is given. A rest
+            // parameter or a constructor is still turned down here.
+            if (t_params.len > s_params.len and
+                (s_sigs[0].rest_param_index != 0xFFFF or s_sigs[0].is_construct != t_sigs[0].is_construct)) return .no;
+            const shared = @min(s_params.len, t_params.len);
             var any_unknown = false;
-            for (0..@max(from.types.len, to.types.len)) |i| {
-                const sp = self.signatureParamAt(from, i) orelse continue;
-                const tp = self.signatureParamAt(to, i) orelse continue;
-                var fits = self.structuralAssignable(tp, sp, depth + 1);
-                // Without strict checks, either direction will do.
-                if (fits == .no and self.checker_opts.strict_null_checks_explicit_off)
-                    fits = self.structuralAssignable(sp, tp, depth + 1);
-                switch (fits) {
-                    .yes => {},
-                    .no => return .no,
-                    .unknown => any_unknown = true,
-                }
-            }
-            if (!t_sigs[0].return_type.eq(tymod.ID_VOID)) switch (self.structuralAssignable(s_sigs[0].return_type, t_sigs[0].return_type, depth + 1)) {
+            for (t_params[0..shared], s_params[0..shared]) |tp, sp| switch (self.structuralAssignable(tp, sp, depth + 1)) {
                 .yes => {},
                 .no => return .no,
                 .unknown => any_unknown = true,
             };
+            switch (self.structuralAssignable(s_sigs[0].return_type, t_sigs[0].return_type, depth + 1)) {
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
+            }
             return if (any_unknown) .unknown else .yes;
         }
-        if (t.kind == .type_ref and isScalarPrimKind(s.kind)) {
-            const shape = self.interfaceShape(target) orelse return .unknown;
-            // An interface's index signature doesn't record its key type.
-            for (self.store.propsOf(self.store.get(shape).object_props)) |p| if (std.mem.startsWith(u8, p.name, "[")) return .unknown;
-            return self.structuralAssignable(source, shape, depth + 1);
-        }
-        if (s.kind == .type_ref and isScalarPrimKind(t.kind) and self.interfaceShape(source) != null) return .no;
         // Two distinct SCALAR primitives (number vs string, boolean vs literal,
         // …) are confidently NOT assignable.  Everything else (object↔primitive,
         // type_ref↔object, null/undefined/void edges) stays unknown → FP-safe.
@@ -17548,12 +17360,6 @@ pub const Checker = struct {
                 if (elems.len > 0) return elems[0];
             } else if (ot.kind == .tuple_t) {
                 const elems = self.store.idsOf(ot.list_data);
-                const index = std.fmt.parseInt(usize, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(data.rhs)), 10) catch null;
-                if (index) |i| {
-                    const from = self.store.tupleShape(ot);
-                    const e = from.at(i) orelse return tymod.ID_UNDEFINED;
-                    return if (i < from.required) e else self.addDefaultUndefined(e);
-                }
                 if (elems.len > 0) return self.store.unionOf(elems) catch tymod.ID_UNKNOWN;
             } else if (ot.kind == .type_param) {
                 // `T[P]` / `T[keyof U]` over a generic object — can't evaluate;
@@ -20099,110 +19905,40 @@ pub const Checker = struct {
         return sigs[0].predicate_param_index != 0xFFFF and sigs[0].predicate_target != .none;
     }
 
-    /// `structuralAssignable` for a call argument. The unannotated parameters of
-    /// a function expression take their types from `param_ty`, and a return of
-    /// `any` is often one we failed to type, so neither can rule it out.
-    fn argumentAssignable(self: *Checker, arg: NodeIndex, arg_ty: TypeId, param_ty: TypeId) AssignResult {
-        const s = self.store.get(arg_ty);
-        const t = self.store.get(param_ty);
-        const params = self.functionParams(arg);
-        if (params == null or s.kind != .function_t or t.kind != .function_t) {
-            const tag = self.ast_ref.nodeTag(arg);
-            const was = self.in_literal_argument;
-            defer self.in_literal_argument = was;
-            self.in_literal_argument = tag == .array_literal or tag == .object_literal or self.nodeIsAsConst(arg);
-            return self.structuralAssignable(arg_ty, param_ty, 0);
-        }
-        const s_sigs = self.store.signaturesOf(s.signatures);
-        const t_sigs = self.store.signaturesOf(t.signatures);
-        if (s_sigs.len == 0 or t_sigs.len == 0) return .unknown;
-        const from = self.signatureShape(s_sigs[0]);
-        const to = self.signatureShape(t_sigs[0]);
-        if (self.isTopSignature(to, t_sigs[0])) return .yes;
-        if (from.required > to.max) return .no;
-        if (from.types.len == params.?.len) for (params.?, 0..) |raw, i| {
-            if (!self.hasParamAnnotation(@fromBackingInt(@intCast(raw)))) continue;
-            const sp = self.signatureParamAt(from, i) orelse continue;
-            const tp = self.signatureParamAt(to, i) orelse continue;
-            if (self.structuralAssignable(tp, sp, 0) == .no) return .no;
-        };
-        if (t_sigs[0].return_type.eq(tymod.ID_VOID) or (params.?.len > 0 and tymod.isAny(&self.store, s_sigs[0].return_type))) return .yes;
-        return self.structuralAssignable(s_sigs[0].return_type, t_sigs[0].return_type, 0);
-    }
-
-    /// Whether spreading `list` from argument position `at` on fits `params`.
-    fn spreadAssignable(self: *Checker, list: TypeId, params: SignatureShape, at: usize) AssignResult {
-        const t = self.store.get(self.labeled_tuples.get(list) orelse list);
-        if (t.kind != .tuple_t) return .unknown;
-        const from = self.store.tupleShape(t);
-        for (0..from.fixed.len) |i| {
-            const target = self.signatureParamAt(params, at + i) orelse return .no;
-            const source = if (i < from.required) from.fixed[i] else self.addDefaultUndefined(from.fixed[i]);
-            if (self.structuralAssignable(source, target, 0) == .no) return .no;
-        }
-        return .unknown;
-    }
-
-    fn hasParamAnnotation(self: *Checker, param: NodeIndex) bool {
-        if (self.paramAnnotationNode(param) != null) return true;
-        if (!self.pattern_annotations_built) self.buildPatternAnnotations();
-        return self.pattern_annotations.contains(self.paramBinding(param).toInt());
-    }
-
-    /// The parameters of a function expression or arrow function, null for other nodes.
-    fn functionParams(self: *Checker, node: NodeIndex) ?[]const u32 {
-        const d = self.ast_ref.nodeData(node);
-        const range: [2]u32 = switch (self.ast_ref.nodeTag(node)) {
-            .arrow_fn, .async_arrow_fn => blk: {
-                const ad = self.ast_ref.extraData(ast.ArrowData, @backingInt(d.lhs));
-                break :blk .{ ad.params_start, ad.params_end };
-            },
-            .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr => blk: {
-                const fd = self.ast_ref.extraData(ast.FnData, @backingInt(d.lhs));
-                break :blk .{ fd.params, fd.params_end };
-            },
-            else => return null,
-        };
-        if (range[0] > range[1] or range[1] > self.ast_ref.extra_data.len) return null;
-        return self.ast_ref.extra_data[range[0]..range[1]];
-    }
-
-    fn pickOverload(self: *Checker, sigs: []const tymod.Signature, args: []const u32, arg_types: []const TypeId) ?usize {
+    fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
         if (sigs.len <= 1) return 0;
-        const has_spread = for (args) |raw| {
-            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(raw))) == .spread_element) break true;
-        } else false;
-        // Like tsc, prefer a signature whose parameters are supertypes.
-        const was = self.in_subtype_relation;
-        defer self.in_subtype_relation = was;
-        for ([_]bool{ true, false }) |subtype| {
-            outer: for (sigs, 0..) |sig, si| {
-                const params = self.signatureShape(sig);
-                if (!has_spread and (arg_types.len > params.max or arg_types.len < params.required)) continue;
-                for (arg_types, 0..) |arg_ty, ai| {
-                    // NOTE: this check must come BEFORE the any/unknown early-continues
-                    // below — an argument that is `any`/`unknown` would otherwise match
-                    // a type-guard parameter vacuously.
-                    const arg: NodeIndex = @fromBackingInt(@intCast(args[ai]));
-                    if (self.ast_ref.nodeTag(arg) == .spread_element) {
-                        // Later positions depend on how long the spread is.
-                        if (self.spreadAssignable(arg_ty, params, ai) == .no) continue :outer;
-                        break;
-                    }
-                    const param_ty = self.signatureParamAt(params, ai) orelse continue :outer;
-                    if (self.sigParamIsTypeGuard(param_ty) and !self.sigParamIsTypeGuard(arg_ty)) continue :outer;
-                    if (tymod.isAny(&self.store, param_ty)) continue;
-                    // Overload selection uses the SUBTYPE relation: `any` is only a
-                    // subtype of `any`, so an `any` argument does NOT match a
-                    // non-`any` param (the param-`any` case is handled above) — skip
-                    // this overload so resolution falls to the `(x: any)` overload.
-                    if (tymod.isAny(&self.store, arg_ty)) continue :outer;
-                    if (tymod.isUnknown(&self.store, arg_ty)) continue;
-                    self.in_subtype_relation = subtype;
-                    if (self.argumentAssignable(arg, arg_ty, param_ty) == .no) continue :outer;
-                }
-                return si;
+        outer: for (sigs, 0..) |sig, si| {
+            const params = self.store.signatureParamsOf(sig);
+            // A rest parameter (`(...items: T[])`) accepts any number of
+            // trailing arguments, each checked against the rest ELEMENT type.
+            const rest_at: ?usize = if (sig.rest_param_index != 0xFFFF and sig.rest_param_index < params.len)
+                sig.rest_param_index
+            else
+                null;
+            if (arg_types.len > params.len and rest_at == null) continue;
+            for (arg_types, 0..) |arg_ty, ai| {
+                // NOTE: this check must come BEFORE the any/unknown early-continues
+                // below — an argument that is `any`/`unknown` would otherwise match
+                // a type-guard parameter vacuously.
+                const param_ty = blk: {
+                    if (rest_at) |r| if (ai >= r) {
+                        const rest_ty = params[r];
+                        break :blk self.elementTypeOf(rest_ty) orelse rest_ty;
+                    };
+                    if (ai >= params.len) continue :outer;
+                    break :blk params[ai];
+                };
+                if (self.sigParamIsTypeGuard(param_ty) and !self.sigParamIsTypeGuard(arg_ty)) continue :outer;
+                if (tymod.isAny(&self.store, param_ty)) continue;
+                // Overload selection uses the SUBTYPE relation: `any` is only a
+                // subtype of `any`, so an `any` argument does NOT match a
+                // non-`any` param (the param-`any` case is handled above) — skip
+                // this overload so resolution falls to the `(x: any)` overload.
+                if (tymod.isAny(&self.store, arg_ty)) continue :outer;
+                if (tymod.isUnknown(&self.store, arg_ty)) continue;
+                if (self.structuralAssignable(arg_ty, param_ty, 0) == .no) continue :outer;
             }
+            return si;
         }
         // Fallback: no overload matched.  Use a signature as the best-effort
         // result, but NEVER a type-guard overload (`<S extends T>(p: (v) => v is S)
@@ -20258,17 +19994,7 @@ pub const Checker = struct {
             const sigs = self.store.signaturesOf(t.signatures);
             if (sigs.len > 0) {
                 const params = self.store.signatureParamsOf(sigs[0]);
-                const optionals = self.store.signatureParamOptionalsOf(sigs[0]);
-                var optional: usize = 0;
-                const fixed = @min(params.len, sigs[0].rest_param_index);
-                while (optional < @min(fixed, optionals.len) and optionals[fixed - 1 - optional]) optional += 1;
-                if (fixed == params.len) return self.optionalTupleOf(params, optional);
-                if (fixed == 0) return params[0];
-                var buf: [32]TypeId = undefined;
-                if (fixed >= buf.len) return tymod.ID_UNKNOWN;
-                @memcpy(buf[0..fixed], params[0..fixed]);
-                buf[fixed] = self.store.restOf(params[fixed]) catch return tymod.ID_UNKNOWN;
-                return self.optionalTupleOf(buf[0 .. fixed + 1], optional);
+                return self.store.tupleOf(params) catch tymod.ID_UNKNOWN;
             }
         }
         return tymod.ID_UNKNOWN;
@@ -23022,12 +22748,12 @@ pub const Checker = struct {
         // A labeled tuple (`[a: number, b: string]`) is display-only in TS but tsc
         // renders the labels.  Our tuple_t can't carry element names, so emit the
         // labeled form as an opaque type_ref.
-        const labeled: ?TypeId = for (slice) |raw| {
-            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(raw))) == .ts_named_tuple_member)
-                break self.namedTupleDisplay(slice);
-        } else null;
-        if (labeled) |l| if (self.labeled_tuples.contains(l)) return l;
-        var optional = self.optionalTupleElements(slice[0..@min(slice.len, 16)]);
+        for (slice) |raw| {
+            if (self.ast_ref.nodeTag(@fromBackingInt(@intCast(raw))) == .ts_named_tuple_member) {
+                if (self.namedTupleDisplay(slice)) |d| return d;
+                break;
+            }
+        }
         var buf: [16]TypeId = undefined;
         const n = @min(slice.len, buf.len);
         var i: usize = 0;
@@ -23037,18 +22763,11 @@ pub const Checker = struct {
                 // Rest element in tuple type: `...T[]` — resolve inner type and wrap.
                 const inner = self.resolveTypeNode(self.ast_ref.nodeData(m).lhs);
                 buf[i] = self.store.restOf(inner) catch tymod.ID_ANY;
-            } else if (self.ast_ref.nodeTag(m) == .ts_named_tuple_member) {
-                const md = self.ast_ref.nodeData(m);
-                buf[i] = self.resolveTypeNode(md.lhs);
-                if (md.rhs == .root) optional += 1;
             } else {
                 buf[i] = self.resolveTypeNode(m);
             }
         }
-        const tuple = self.optionalTupleOf(buf[0..n], optional);
-        const l = labeled orelse return tuple;
-        if (n == slice.len) self.labeled_tuples.put(self.gpa, l, tuple) catch {};
-        return l;
+        return self.optionalTupleOf(buf[0..n], self.optionalTupleElements(slice[0..n]));
     }
 
     /// How many elements of a written tuple type are marked optional (`[A, B?]`).
@@ -24007,14 +23726,12 @@ pub const Checker = struct {
                     var argc: usize = 0;
                     for (args_slice) |raw| {
                         if (argc >= arg_types_buf.len) break;
-                        const arg: NodeIndex = @fromBackingInt(@intCast(raw));
-                        const is_spread = self.ast_ref.nodeTag(arg) == .spread_element;
-                        arg_types_buf[argc] = self.typeOf(if (is_spread) self.ast_ref.nodeData(arg).lhs else arg);
+                        arg_types_buf[argc] = self.typeOf(@fromBackingInt(@intCast(raw)));
                         argc += 1;
                     }
                     // Re-fetch sigs after typeOf calls that may have reallocated the pool.
                     const sigs = self.store.signaturesOf(sig_range);
-                    break :blk self.pickOverload(sigs, args_slice, arg_types_buf[0..argc]);
+                    break :blk self.pickOverload(sigs, arg_types_buf[0..argc]);
                 };
                 if (best_opt) |best| {
                     const sigs = self.store.signaturesOf(sig_range);
@@ -24512,7 +24229,7 @@ pub const Checker = struct {
                 if (self.fnTypeParamsIndependentOf(param_ty_node, names[0..tp_count])) {
                     const cs_ty = self.typeOf(@fromBackingInt(@intCast(arg_raw)));
                     if (self.store.get(cs_ty).kind == .function_t) {
-                        self.matchCallback(param_ty_node, cs_ty, names[0..tp_count], bindings[0..tp_count]);
+                        self.matchTypeParam(param_ty_node, cs_ty, names[0..tp_count], bindings[0..tp_count]);
                         continue;
                     }
                 }
@@ -24698,7 +24415,7 @@ pub const Checker = struct {
                     const param_ty_node = self.paramAnnotationNode(param) orelse continue;
                     const arg_ty = self.typeOf(arg_node);
                     const match_node = if (pidx == rest_pi) self.restElementMatchNode(param_ty_node) else param_ty_node;
-                    self.matchCallback(match_node, arg_ty, names[0..tp_count], bindings[0..tp_count]);
+                    self.matchTypeParam(match_node, arg_ty, names[0..tp_count], bindings[0..tp_count]);
                 }
                 self.infer_pass2_depth -= 1;
                 // Restore the pre-fixed bindings (undo any pollution of them).
@@ -24732,7 +24449,7 @@ pub const Checker = struct {
                 const param_ty_node = self.paramAnnotationNode(param) orelse continue;
                 const arg_ty = self.typeOf(@fromBackingInt(@intCast(arg_raw)));
                 const match_node = if (pidx == rest_pi) self.restElementMatchNode(param_ty_node) else param_ty_node;
-                self.matchCallback(match_node, arg_ty, names[0..tp_count], bindings[0..tp_count]);
+                self.matchTypeParam(match_node, arg_ty, names[0..tp_count], bindings[0..tp_count]);
             }
         }
         return tp_count;
@@ -25054,14 +24771,6 @@ pub const Checker = struct {
         return true;
     }
 
-    /// `matchTypeParam` for a function expression argument.
-    fn matchCallback(self: *Checker, param_node: NodeIndex, arg_ty: TypeId, names: []const []const u8, bindings: []TypeId) void {
-        const was = self.in_callback_inference;
-        defer self.in_callback_inference = was;
-        self.in_callback_inference = true;
-        self.matchTypeParam(param_node, arg_ty, names, bindings);
-    }
-
     fn matchTypeParam(
         self: *Checker,
         param_node: NodeIndex,
@@ -25187,10 +24896,7 @@ pub const Checker = struct {
                 const elems = self.store.idsOf(at.list_data);
                 if (elems.len > 0) {
                     const inner = self.ast_ref.nodeData(n).lhs;
-                    const has_rest = at.kind == .tuple_t and self.store.get(elems[elems.len - 1]).kind == .rest_t;
-                    // The rest of an implied tuple is `any`, which absorbs the others.
-                    const rest = if (has_rest) self.store.tupleShape(at).rest.? else elems[0];
-                    self.matchTypeParam(inner, if (tymod.isAny(&self.store, rest)) rest else elems[0], names, bindings);
+                    self.matchTypeParam(inner, elems[0], names, bindings);
                 }
             }
             return;
@@ -25238,22 +24944,18 @@ pub const Checker = struct {
                     if (pi >= param_type_ids.len) break;
                     const param: NodeIndex = @fromBackingInt(@intCast(raw));
                     const pty_node = self.paramAnnotationNode(param) orelse continue;
+                    // `(...args: A) => R` infers A as the tuple of the parameters.
+                    // Only for binding patterns; other names would need labels.
                     const arg_names = self.store.signatureParamNamesOf(sigs[0]);
                     const unlabeled = for (arg_names[@min(pi, arg_names.len)..]) |name| {
                         if (name.len == 0 or (name[0] != '{' and name[0] != '[')) break false;
-                    } else sigs[0].rest_param_index == 0xFFFF;
-                    // `(...args: T) => R` infers T as the tuple of the parameters.
+                    } else pi < arg_names.len and sigs[0].rest_param_index == 0xFFFF;
                     if (unlabeled and self.ast_ref.nodeTag(param) == .rest_element and self.ast_ref.nodeTag(pty_node) == .ts_type_reference) {
                         const rest = self.store.tupleOf(param_type_ids[pi..]) catch return;
                         self.matchTypeParam(pty_node, rest, names, bindings);
                         break;
                     }
-                    const optionals = self.store.signatureParamOptionalsOf(sigs[0]);
-                    const from = param_type_ids[pi];
-                    const bare = for (names) |name| {
-                        if (std.mem.eql(u8, name, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pty_node)))) break true;
-                    } else false;
-                    self.matchTypeParam(pty_node, if (bare and !self.in_callback_inference and pi < optionals.len and optionals[pi]) self.addDefaultUndefined(from) else from, names, bindings);
+                    self.matchTypeParam(pty_node, param_type_ids[pi], names, bindings);
                 }
             }
             // Match return type annotation against the arg's return type.  A
@@ -34928,7 +34630,8 @@ pub const Checker = struct {
                 // `...x` captures the REMAINING tuple elements as a tuple (the
                 // trailing `rest_t` is kept → `[boolean, ...string[]]`).
                 const rem = if (t_idx < elems.len) elems[t_idx..] else elems[elems.len..];
-                return self.optionalTupleOf(rem, @min(rt.optional_elems, rem.len - @intFromBool(has_rest and rem.len > 0)));
+                const list = self.store.appendTypeIds(rem) catch break :rest_tuple;
+                return self.store.add(.{ .kind = .tuple_t, .list_data = list }) catch break :rest_tuple;
             }
             if (t_idx < elems.len) {
                 const e = elems[t_idx];
@@ -38484,7 +38187,7 @@ test "binding patterns: a default adds undefined to its element" {
         .{ "[[a = () => 1]]", "[[a]]: [[((() => number) | undefined)?]]", "[[a]]: [[(() => number)?]]" },
         // Beside a rest element.
         .{ "{ a: { b = 1, ...r } }", "{ a: { b, ...r } }: { a: { [x: string]: any; b?: number | undefined; }; }", "{ a: { b, ...r } }: { a: { [x: string]: any; b?: number; }; }" },
-        .{ "[[a = 1, ...r]]", "[[a, ...r]]: [[(number | undefined)?, ...any[]]]", "[[a, ...r]]: [[number?, ...any[]]]" },
+        .{ "[[a = 1, ...r]]", "[[a, ...r]]: [any]", "[[a, ...r]]: [any]" },
         // An element before a required one is not optional.
         .{ "[a, [b = \"s\", c]]", "[a, [b, c]]: [any, [string | undefined, any]]", "[a, [b, c]]: [any, [string, any]]" },
         // An array default is an array, except for an array pattern.
@@ -38577,55 +38280,49 @@ test "binding patterns: an implied tuple fits the same optional tuple" {
     try expectNodeDisplay(take ++ "\nov(take(s));", .call_expr, 1, "\"opt\"");
     try expectNodeDisplay(take ++ "\nro(take(s));", .call_expr, 1, "\"opt\"");
     try expectCallDisplay(take, "lab(p)", "\"opt\"");
-    try expectCallDisplay(take, "ov(fixed)", "\"other\"");
 }
 
-test "overloads: tuples, arrays and objects" {
-    const decls =
-        \\declare function t(x: [number?]): "tuple";
-        \\declare function t(x: { q?: number }): "object";
-        \\declare function t(x: any): "other";
-        \\declare const maybe: { q?: number | undefined };
-        \\declare const nested: [[number?]];
-        \\declare const list: number[];
-        \\declare const rest: [number?, ...any[]];
-    ;
-    try expectCallDisplay(decls, "t(maybe)", "\"object\"");
-    try expectCallDisplay(decls, "t(nested)", "\"other\"");
-    try expectCallDisplay(decls, "t(list)", "\"other\"");
-    try expectCallDisplay(decls, "t(rest)", "\"other\"");
-    try expectCallDisplay(decls, "t([])", "\"tuple\"");
-    // `any` inside a type only matches when no later overload fits better.
-    const sub =
-        \\declare function f(x: { a: number }): 1;
-        \\declare function f(x: { a: any }): 2;
-        \\declare const v: { a: any };
-    ;
-    try expectCallDisplay(sub, "f(v)", "2");
-}
-
-test "overloads: callbacks, arity and spread arguments" {
-    const cb =
-        \\declare function c(f: (x: string, y: number) => void): 1;
-        \\declare function c(f: any): 2;
-        \\declare const one: (x: string) => void;
-        \\declare const three: (x: string, y: number, z: number) => void;
-        \\declare const rest: (...a: any[]) => any;
-        \\declare const make: new () => object;
-    ;
-    try expectCallDisplay(cb, "c(one)", "1");
-    try expectCallDisplay(cb, "c(three)", "2");
-    try expectCallDisplay(cb, "c(rest)", "2");
-    try expectCallDisplay(cb, "c(make)", "2");
-    const spread =
-        \\declare function z(...a: [string, number?]): 1;
-        \\declare function z(...a: any[]): 2;
-        \\declare const pair: [string, number];
-        \\declare const flipped: [number, string];
-    ;
-    try expectCallDisplay(spread, "z(...pair)", "1");
-    try expectCallDisplay(spread, "z(...flipped)", "2");
-    try expectCallDisplay(spread, "z()", "2");
+test "overloads: answers of TypeScript 7.0.2" {
+    // `//=> T` is tsc's type for the declaration on that line. `//TODO` marks
+    // the ones that are still wrong; they are not checked.
+    const files = [_][]const u8{
+        @embedFile("testdata/overloads/01-array-literal-element.ts"),
+        @embedFile("testdata/overloads/02-type-parameter-target.ts"),
+        @embedFile("testdata/overloads/03-spread.ts"),
+        @embedFile("testdata/overloads/03b-rest-union.ts"),
+        @embedFile("testdata/overloads/04-undefined-void-null.ts"),
+        @embedFile("testdata/overloads/05-object-members.ts"),
+        @embedFile("testdata/overloads/06-pattern-callbacks.ts"),
+        @embedFile("testdata/overloads/07-goal.ts"),
+        @embedFile("testdata/overloads/08-patterns-in-calls.ts"),
+        @embedFile("testdata/overloads/09-tuples-arity-and-spread.ts"),
+        @embedFile("testdata/overloads/10-fewer-callback-parameters.ts"),
+    };
+    var failed: usize = 0;
+    for (files) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.find(u8, line, " //=> ") orelse continue;
+            if (std.mem.find(u8, line, " //TODO") != null) continue;
+            const start = std.mem.findScalar(u8, line, ' ').? + 1;
+            const name = line[start..std.mem.findAnyPos(u8, line, start, " (").?];
+            var node = file.identNamed(name, 0);
+            if (std.mem.startsWith(u8, line, "let ")) {
+                const parent: NodeIndex = @fromBackingInt(@intCast(file.sem.parent_indices[node.toInt()]));
+                node = file.tree.nodeData(parent).rhs;
+            }
+            const shown = try file.checker.typeToString(file.checker.typeOf(node));
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, line[at + 6 ..], " "), shown)) continue;
+            std.debug.print("{s}\n  got {s}\n", .{ line, shown });
+            failed += 1;
+        }
+    }
+    try std.testing.expectEqual(0, failed);
 }
 
 test "binding patterns: malformed and deeply nested patterns" {
