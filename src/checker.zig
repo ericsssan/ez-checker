@@ -15012,7 +15012,7 @@ pub const Checker = struct {
         const c = self.store.get(ctx);
         if (c.kind != .function_t or c.signatures.end - c.signatures.start != 1) return null;
         const sig = self.store.signaturesOf(c.signatures)[0];
-        if (self.requiresMoreParams(fn_node, sig)) return null;
+        if (!self.jsdocBefore(parent, body) and self.requiresMoreParams(fn_node, sig)) return null;
         const r = self.store.get(sig.return_type);
         if (r.kind != .type_ref) return null;
         if (!eqAny(r.name, &.{ "Generator", "AsyncGenerator", "Iterable", "AsyncIterable", "Iterator", "AsyncIterator", "IterableIterator", "AsyncIterableIterator" })) return null;
@@ -15034,7 +15034,6 @@ pub const Checker = struct {
         if (sig.rest_param_index != 0xFFFF) return false;
         const fd = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(fn_node).lhs));
         if (fd.params > fd.params_end or fd.params_end > self.ast_ref.extra_data.len) return false;
-        const jsdoc = self.leadingJsdoc(fn_node);
         var required: usize = 0;
         for (self.ast_ref.extra_data[fd.params..fd.params_end]) |raw| {
             const param: NodeIndex = @fromBackingInt(@intCast(raw));
@@ -15042,9 +15041,6 @@ pub const Checker = struct {
             const binding = self.paramBinding(param);
             if (self.ast_ref.nodeTag(binding) == .rest_element) break;
             if (self.paramHasQuestion(binding) or self.paramHasDefault(param)) break;
-            if (jsdoc) |block| {
-                if (jsdocMarksOptional(block, self.paramName(param), required)) break;
-            }
             required += 1;
         }
         var declared: usize = sig.params_end - sig.params_start;
@@ -15053,57 +15049,13 @@ pub const Checker = struct {
         return required > declared;
     }
 
-    /// The JSDoc comment directly before `node` in a JS file, the last one if
-    /// there are several.
-    fn leadingJsdoc(self: *Checker, node: NodeIndex) ?[]const u8 {
-        if (!self.checker_opts.is_js_file) return null;
-        const src = self.ast_ref.source;
+    /// Whether a JS file has a `/**` between the start of `node` and `body`.
+    /// JSDoc there can make a parameter optional.
+    fn jsdocBefore(self: *Checker, node: NodeIndex, body: NodeIndex) bool {
+        if (!self.checker_opts.is_js_file) return false;
         const start = self.ast_ref.nodeSpan(node).start;
-        // Back to the preceding token, then forward over the trivia.
-        const tok = self.ast_ref.nodeMainToken(node);
-        var first = tok;
-        const starts = self.ast_ref.tokens.items(.start);
-        while (first > 0 and starts[first] > start) first -= 1;
-        var i: usize = if (first > 0) self.ast_ref.tokenStart(first - 1) + self.ast_ref.tokens.items(.len)[first - 1] else 0;
-        var found: ?[]const u8 = null;
-        while (i + 1 < start) {
-            if (std.mem.startsWith(u8, src[i..], "//")) {
-                i = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse break;
-            } else if (std.mem.startsWith(u8, src[i..], "/*")) {
-                const close = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse break;
-                if (close > i + 2 and src[i + 2] == '*') found = src[i + 3 .. close];
-                i = close + 2;
-            } else i += 1;
-        }
-        return found;
-    }
-
-    /// Whether the `@param` tag of `block` for `name` marks it optional, as
-    /// `[name]` or a `{T=}` type.  A tag without a name goes by position.
-    fn jsdocMarksOptional(block: []const u8, name: []const u8, ordinal: usize) bool {
-        var tags = std.mem.splitScalar(u8, block, '@');
-        _ = tags.next();
-        var index: usize = 0;
-        while (tags.next()) |tag| {
-            const keyword = tag[0 .. std.mem.indexOfAny(u8, tag, " \t\r\n{") orelse tag.len];
-            if (!eqAny(keyword, &.{ "param", "arg", "argument" })) continue;
-            defer index += 1;
-            var rest = std.mem.trimStart(u8, tag[keyword.len..], " \t");
-            var ty = jsdocTagType(rest);
-            if (ty) |t| {
-                const close = std.mem.indexOfScalarPos(u8, rest, @intFromPtr(t.ptr) - @intFromPtr(rest.ptr) + t.len, '}') orelse continue;
-                rest = std.mem.trimStart(u8, rest[close + 1 ..], " \t");
-            }
-            const bracketed = std.mem.startsWith(u8, rest, "[");
-            const tag_name = jsdocParamName(rest);
-            if (if (tag_name.len == 0) index != ordinal else !std.mem.eql(u8, tag_name, name)) continue;
-            if (ty == null) {
-                const after = @intFromPtr(tag_name.ptr) - @intFromPtr(rest.ptr) + tag_name.len;
-                ty = jsdocTagType(std.mem.trimStart(u8, rest[after..], " \t]"));
-            }
-            return bracketed or (ty != null and std.mem.endsWith(u8, ty.?, "="));
-        }
-        return false;
+        const end = self.ast_ref.nodeSpan(body).start;
+        return start < end and std.mem.indexOf(u8, self.ast_ref.source[start..end], "/**") != null;
     }
 
     /// Whether `body` has a `yield*`: tsc then takes TNext from the delegated
@@ -37944,22 +37896,23 @@ test "implicit any: TNext of a contextually typed generator" {
     try expectNodeDisplay(generic, .generator_fn_expr, 0, "() => Generator<number, void, unknown>");
 }
 
-test "implicit any: JSDoc optional parameters don't count toward a generator's arity" {
-    const taken = [_][]const u8{
+test "implicit any: a generator's arity in a JS file" {
+    // A `/**` comment leaves the context in place, whatever it says.
+    const calls = [_][]const u8{
+        "f(function* (x) { yield 1; });",
         "f(/** @param {number=} x */ function* (x) { yield 1; });",
         "f(/** @param {number} [x] */ function* (x) { yield 1; });",
         "f(/** @param [x] */ function* (x) { yield 1; });",
         "f(/** @param [x=1] */ function* (x) { yield 1; });",
         "f(/** @this {Date} @param {number=} x */ function* (x) { yield 1; });",
         "f(/**\n * @arg x {number=}\n */\n// note\nfunction* (x) { yield 1; });",
-    };
-    const not_taken = [_][]const u8{
         "f(/** @param {number} x */ function* (x) { yield 1; });",
         "f(/** @param {number=} z */ function* (x) { yield 1; });",
         "f(/** @param {number=} x */ /** other */ function* (x) { yield 1; });",
         "f(/** @param {number=} y */ function* (x, y) { yield 1; });",
+        "f((function* (/** @type {number} */ x) { yield 1; }));",
     };
-    for (taken ++ not_taken, 0..) |call, i| {
+    for (calls, 0..) |call, i| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -37969,7 +37922,7 @@ test "implicit any: JSDoc optional parameters don't count toward a generator's a
         defer file.deinit();
         file.checker.checker_opts.is_js_file = true;
         const shown = try file.checker.typeToString(file.checker.typeOf(file.nth(.generator_fn_expr, 0)));
-        const next: []const u8 = if (i < taken.len) ", void, string>" else ", void, unknown>";
+        const next: []const u8 = if (i == 0) ", void, unknown>" else ", void, string>";
         try std.testing.expect(std.mem.endsWith(u8, shown, next));
     }
 }
