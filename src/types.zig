@@ -170,6 +170,10 @@ pub const Signature = struct {
     /// keeps generic and non-generic (and differently-parameterized) signatures
     /// distinct.  Set by the checker before interning.
     type_param_fp: u64 = 0,
+    /// True when the return type was inferred as `void` from a body whose end
+    /// TypeScript may find unreachable, which would make it `never`. Part of
+    /// interning identity, but not observable: `eqlIgnoringOwner` ignores it.
+    void_may_be_never: bool = false,
 };
 
 pub const Type = struct {
@@ -403,7 +407,7 @@ pub const InternContext = struct {
             h.update(std.mem.asBytes(&rv));
             const flags = [_]u8{
                 @intFromBool(s.is_async), @intFromBool(s.is_generator), @intFromBool(s.is_assertion),
-                @intFromBool(s.is_construct),
+                @intFromBool(s.is_construct), @intFromBool(s.void_may_be_never),
             };
             h.update(&flags);
             h.update(std.mem.asBytes(&s.predicate_param_index));
@@ -460,6 +464,7 @@ pub const InternContext = struct {
         if (sa.len != sb.len) return false;
         for (sa, sb) |x, y| {
             if (!x.return_type.eq(y.return_type)) return false;
+            if (x.void_may_be_never != y.void_may_be_never) return false;
             if (x.is_async != y.is_async or x.is_generator != y.is_generator or
                 x.is_assertion != y.is_assertion or x.is_construct != y.is_construct) return false;
             if (x.rest_param_index != y.rest_param_index) return false;
@@ -1280,7 +1285,8 @@ pub const TypeStore = struct {
         // import("…")`) is display-only: it stays in intern identity so the
         // tagged type keeps its own slot, but composites that differ only in
         // it are the same type for union dedup.
-        if (ta.kind != .any and !std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
+        // So is the tag of a `void` that may be `never`.
+        if (ta.kind != .any and ta.kind != .void_t and !std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
         if (!std.mem.eql(u8, ta.symbol_scope, tb.symbol_scope)) return false;
         if (!std.mem.eql(u8, ta.enum_name, tb.enum_name)) return false;
         if (ta.is_overload_set != tb.is_overload_set) return false;
@@ -1356,6 +1362,8 @@ pub fn isAssignableTo(store: *const TypeStore, source: TypeId, target: TypeId) b
     if (isAny(store, source) or isAny(store, target)) return true;
     const s = store.get(source);
     if (s.kind == .never) return true;
+    // A `void` that may be `never` has its own id.
+    if (s.kind == .void_t and store.get(target).kind == .void_t) return true;
     // Union source: every member must be assignable to target.
     if (s.kind == .union_t) {
         for (store.idsOf(s.list_data)) |m| {
