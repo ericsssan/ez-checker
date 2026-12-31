@@ -46,3 +46,38 @@ declare function rs(f: (...a: string[]) => void): 1;
 declare function rs(f: any): 0;
 let k23 = rs(ts); //=> 1
 let k24 = rs(tn); //=> 0
+declare function p(x: string): 1;
+declare function p(x: any): 0;
+declare function pa(x: string[]): 1;
+declare function pa(x: any): 0;
+declare let sa: string | string[];
+if (Array.isArray(sa)) throw 0;
+let k25 = p(sa); //=> 1
+declare const pair: [string, Win];
+let k26 = p(pair[0]); //=> 1
+type Wrap<T> = T extends object ? { v: T } : T;
+declare const ws: Wrap<string>;
+let k27 = p(ws); //=> 1
+let k28 = pa([ws]); //=> 1
+type Both<T> = T extends object ? { v: T } : { w: T };
+declare const bs: Both<string>;
+let k29 = p(bs); //=> 0
+type Prim<T> = Exclude<T, object>;
+declare const np: Prim<{ n: 1 }>;
+let k30 = p(np); //=> 1
+declare const ob: { o: 1 };
+let k31 = typeof ob === "object" ? 1 : p(ob); //=> 1
+let k32 = p({ a: 1 }); //=> 0
+declare const box: { fail(): never };
+let k33 = vs(() => { fail?.(); }); //=> 1
+let k34 = vs(() => { box.fail?.(); }); //=> 1
+let k35 = vs(() => { (box?.fail)(); }); //=> 1
+declare function run<T>(f: () => T): T;
+let k36 = p(run(() => { while (true) {} })); //=> 1
+let k37 = p(run(() => {})); //=> 0
+const halt = () => { fail(); };
+declare const rt: () => ReturnType<typeof halt>;
+let k38 = vs(rt); //=> 1
+declare function un(f: (this: Win, a: undefined) => void): 1;
+declare function un(f: any): 0;
+let k39 = un((a?: string) => {}); //=> 1

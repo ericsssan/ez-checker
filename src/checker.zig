@@ -1492,11 +1492,19 @@ pub const Checker = struct {
     alias_expansion_depth: u8 = 0,
     /// Recursive instantiations made since `alias_expansions` was last empty.
     alias_expansion_count: u16 = 0,
-    /// Set by `parameterAssignable` and `pickOverload`: a non-primitive source
-    /// against a primitive target is undecided.
-    non_primitives_undecided: bool = false,
-    /// Set by `parameterAssignable`: `undefined` and `null` against a primitive
-    /// are undecided. Without `strictNullChecks` they fit any type.
+    /// Answers of `structuralFit` for pairs of function types.
+    function_fits: std.AutoHashMapUnmanaged(FitKey, Fit) = .empty,
+    /// Types that may be `never` in TypeScript: from an undecided conditional type
+    /// with a `never` branch, or of a variable that a type guard tests.
+    maybe_never_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+    /// What each variable is tested by or passed to. Built by `buildTestedVars`.
+    tested_vars: std.AutoHashMapUnmanaged(u32, std.ArrayList(NodeIndex)) = .empty,
+    tested_vars_built: bool = false,
+    /// The variables in `tested_vars` that had a given non-primitive type somewhere.
+    /// `mayBeNever` looks at them when it is asked about the type.
+    vars_of_type: std.AutoHashMapUnmanaged(TypeId, std.ArrayList(symbol_mod.SymbolId)) = .empty,
+    /// Set by `parameterFit`: `undefined` and `null` against a primitive are
+    /// undecided. Without `strictNullChecks` they fit any type.
     nullish_undecided: bool = false,
 
     /// When > 0, resolveTypeRef returns type_param TypeIds for in-scope type parameters
@@ -1713,6 +1721,18 @@ pub const Checker = struct {
         self.expando_objs.deinit(self.gpa);
         self.pattern_annotations.deinit(self.gpa);
         self.param_ctx_types.deinit(self.gpa);
+        self.function_fits.deinit(self.gpa);
+        self.maybe_never_types.deinit(self.gpa);
+        {
+            var it = self.tested_vars.valueIterator();
+            while (it.next()) |callees| callees.deinit(self.gpa);
+        }
+        self.tested_vars.deinit(self.gpa);
+        {
+            var it = self.vars_of_type.valueIterator();
+            while (it.next()) |vars| vars.deinit(self.gpa);
+        }
+        self.vars_of_type.deinit(self.gpa);
         self.infer_ctx_names.deinit(self.gpa);
         self.infer_ctx_vals.deinit(self.gpa);
         {
@@ -5015,7 +5035,7 @@ pub const Checker = struct {
                 // conditions). Same applies to compound assignments (`a ^= b`).
                 if (self.isAnyAssignLhs(node))
                     return flow;
-                return self.narrowAtUse(node, sym, flow);
+                return self.markIfTested(node, self.narrowAtUse(node, sym, flow));
             }
             // Symbol resolves but has no declared type — distinguish between
             // explicit declarations (return any) and implicit globals (try lib).
@@ -8053,13 +8073,12 @@ pub const Checker = struct {
         if (self.stackExhausted()) return ty;
         var t = test_node;
         var neg = negate;
-        // Peel `!cond`.
-        while (self.ast_ref.nodeTag(t) == .logical_not) {
-            t = self.ast_ref.nodeData(t).lhs;
-            neg = !neg;
-        }
-        // Peel grouping.
-        while (self.ast_ref.nodeTag(t) == .grouping_expr) t = self.ast_ref.nodeData(t).lhs;
+        // Peel `!cond` and grouping.
+        while (true) : (t = self.ast_ref.nodeData(t).lhs) switch (self.ast_ref.nodeTag(t)) {
+            .logical_not => neg = !neg,
+            .grouping_expr => {},
+            else => break,
+        };
         const tag = self.ast_ref.nodeTag(t);
         switch (tag) {
             .strict_not_equal, .not_equal, .strict_equal, .equal => {
@@ -8334,7 +8353,11 @@ pub const Checker = struct {
             }
             return ty;
         }
-        if (t.kind != .union_t) return ty;
+        if (t.kind != .union_t) {
+            // `never` in TypeScript.
+            if (negate) self.markMaybeNever(ty);
+            return if (!negate and t.kind == .void_t) self.maybeNeverVoid() else ty;
+        }
         var buf: [16]TypeId = undefined;
         var n: usize = 0;
         for (self.store.idsOf(t.list_data)) |m| {
@@ -15183,11 +15206,18 @@ pub const Checker = struct {
     fn callMayNotReturn(self: *Checker, expr: NodeIndex) bool {
         var node = expr;
         while (self.ast_ref.nodeTag(node) == .grouping_expr) node = self.ast_ref.nodeData(node).lhs;
-        if (self.ast_ref.nodeTag(node) == .sequence_expr) return true;
-        if (self.ast_ref.nodeTag(node) != .call_expr) return false;
-        const callee = self.ast_ref.nodeData(node).lhs;
-        var root = callee;
-        while (self.ast_ref.nodeTag(root) == .member_expr) root = self.ast_ref.nodeData(root).lhs;
+        switch (self.ast_ref.nodeTag(node)) {
+            .sequence_expr => return true,
+            .call_expr, .optional_call_expr => {},
+            else => return false,
+        }
+        var root = self.ast_ref.nodeData(node).lhs;
+        var is_member = false;
+        while (true) : (root = self.ast_ref.nodeData(root).lhs) switch (self.ast_ref.nodeTag(root)) {
+            .grouping_expr => {},
+            .member_expr, .optional_member_expr => is_member = true,
+            else => break,
+        };
         if (self.ast_ref.nodeTag(root) != .identifier) return true;
         const sym = self.symbolForIdentRef(root) orelse
             return !std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(root)), "console");
@@ -15204,7 +15234,7 @@ pub const Checker = struct {
             .fn_decl, .async_fn_decl => {
                 const data = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(owner).lhs));
                 if (data.name != decl) return annotation != .none;
-                return callee != root or data.body == .none or data.return_type != .none;
+                return is_member or data.body == .none or data.return_type != .none;
             },
             else => true,
         };
@@ -16194,7 +16224,153 @@ pub const Checker = struct {
             .unknown => {
                 const a = self.resolveTypeNode(true_node);
                 const b = self.resolveTypeNode(false_node);
-                return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+                return self.undecidedConditional(a, b);
+            },
+        }
+    }
+
+    /// The type of a conditional that may have picked either branch.
+    fn undecidedConditional(self: *Checker, a: TypeId, b: TypeId) TypeId {
+        if (a.eq(b)) return a;
+        // `never` is lost in the union, and it fits every type.
+        if (a.eq(tymod.ID_NEVER) or b.eq(tymod.ID_NEVER)) {
+            const other = if (a.eq(tymod.ID_NEVER)) b else a;
+            if (other.eq(tymod.ID_VOID)) return self.maybeNeverVoid();
+            self.markMaybeNever(other);
+        }
+        return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+    }
+
+    /// `ty`, the type of the reference `node`. If a type guard tests the variable,
+    /// TypeScript may have narrowed it to `never` where this checker did not.
+    fn markIfTested(self: *Checker, node: NodeIndex, ty: TypeId) TypeId {
+        switch (self.store.get(ty).kind) {
+            .union_t, .object_t, .array_t, .readonly_array_t, .tuple_t, .function_t, .void_t => {},
+            else => return ty,
+        }
+        var root = node;
+        while (true) : (root = self.ast_ref.nodeData(root).lhs) switch (self.ast_ref.nodeTag(root)) {
+            .grouping_expr, .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr, .ts_non_null_expr => {},
+            else => break,
+        };
+        if (self.ast_ref.nodeTag(root) != .identifier) return ty;
+        const sym = self.symbolForIdentRef(root) orelse return ty;
+        if (!self.tested_vars_built) self.buildTestedVars();
+        const tests = self.tested_vars.get(sym.toInt()) orelse return ty;
+        if (ty.eq(tymod.ID_VOID)) {
+            for (tests.items) |by| if (by == .none or self.isNullishNode(by)) return self.maybeNeverVoid();
+            return ty;
+        }
+        self.addVarOfType(ty, sym);
+        return ty;
+    }
+
+    fn addVarOfType(self: *Checker, ty: TypeId, sym: symbol_mod.SymbolId) void {
+        const t = self.store.get(ty);
+        switch (t.kind) {
+            .union_t => for (self.store.idsOf(t.list_data)) |m| self.addVarOfType(m, sym),
+            .object_t, .array_t, .readonly_array_t, .tuple_t, .function_t => {
+                if (self.maybe_never_types.contains(ty)) return;
+                const entry = self.vars_of_type.getOrPut(self.gpa, ty) catch return;
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                const vars = entry.value_ptr;
+                if (std.mem.findScalar(symbol_mod.SymbolId, vars.items, sym) != null) return;
+                vars.append(self.gpa, sym) catch return;
+                self.function_fits.clearRetainingCapacity();
+            },
+            else => {},
+        }
+    }
+
+    /// Whether TypeScript may see `never` where this checker has the type `ty`.
+    fn mayBeNever(self: *Checker, ty: TypeId) bool {
+        if (self.maybe_never_types.contains(ty)) return true;
+        const entry = self.vars_of_type.fetchRemove(ty) orelse return false;
+        var vars = entry.value;
+        defer vars.deinit(self.gpa);
+        for (vars.items) |sym| if (self.isTestedVar(sym)) {
+            self.markMaybeNever(ty);
+            return true;
+        };
+        return false;
+    }
+
+    fn isTestedVar(self: *Checker, sym: symbol_mod.SymbolId) bool {
+        const tests = self.tested_vars.get(sym.toInt()) orelse return false;
+        for (tests.items) |by| {
+            if (by == .none) return true;
+            const t = self.store.get(self.typeOf(by));
+            for (self.store.signaturesOf(t.signatures)) |sig| {
+                if (sig.predicate_param_index != 0xFFFF) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Collect the variables that, or whose members, are an operand of `typeof`,
+    /// `instanceof`, `in`, an equality or a `switch`, or an argument of a call.
+    fn buildTestedVars(self: *Checker) void {
+        self.tested_vars_built = true;
+        const refs = &self.semantic.references;
+        const parents = self.semantic.parent_indices;
+        for (refs.list.items(.node_id), refs.list.items(.symbol_id)) |ref, sym| {
+            if (sym == symbol_mod.SymbolId.none) continue;
+            var child = ref;
+            while (child.toInt() < parents.len and parents[child.toInt()] != @backingInt(NodeIndex.none)) {
+                const parent: NodeIndex = @fromBackingInt(@intCast(parents[child.toInt()]));
+                const data = self.ast_ref.nodeData(parent);
+                // `.none` stands for a test. Otherwise it is a callee, which may be
+                // a type predicate, or `null` or `undefined`, which only tests a
+                // `void`.
+                const test_by: NodeIndex = switch (self.ast_ref.nodeTag(parent)) {
+                    .grouping_expr, .ts_non_null_expr, .ts_as_expr, .ts_type_assertion, .ts_satisfies_expr => {
+                        child = parent;
+                        continue;
+                    },
+                    .member_expr, .optional_member_expr, .computed_member_expr, .optional_computed_member_expr => {
+                        if (data.lhs != child) break;
+                        child = parent;
+                        continue;
+                    },
+                    .assign => {
+                        if (data.lhs != child) break;
+                        child = parent;
+                        continue;
+                    },
+                    .typeof_expr, .in_expr => .none,
+                    .instanceof_expr => if (data.lhs == child) .none else break,
+                    .strict_equal, .strict_not_equal, .equal, .not_equal => blk: {
+                        const other = if (data.lhs == child) data.rhs else data.lhs;
+                        break :blk if (self.isNullishNode(other)) other else .none;
+                    },
+                    .switch_stmt => if (data.lhs == child) .none else break,
+                    .call_expr, .optional_call_expr => data.lhs,
+                    else => break,
+                };
+                const entry = self.tested_vars.getOrPut(self.gpa, sym.toInt()) catch break;
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                entry.value_ptr.append(self.gpa, test_by) catch {};
+                break;
+            }
+        }
+    }
+
+    fn isNullishNode(self: *Checker, node: NodeIndex) bool {
+        return switch (self.ast_ref.nodeTag(node)) {
+            .null_literal => true,
+            .identifier => std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(node)), "undefined"),
+            else => false,
+        };
+    }
+
+    fn markMaybeNever(self: *Checker, ty: TypeId) void {
+        const t = self.store.get(ty);
+        switch (t.kind) {
+            .union_t => for (self.store.idsOf(t.list_data)) |m| self.markMaybeNever(m),
+            // A type parameter passes the mark on to its argument.
+            else => {
+                const entry = self.maybe_never_types.getOrPut(self.gpa, ty) catch return;
+                if (!entry.found_existing) self.function_fits.clearRetainingCapacity();
             },
         }
     }
@@ -16516,8 +16692,7 @@ pub const Checker = struct {
                     break :blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                 };
                 const b = self.resolveTypeNodeWithSubst(false_node, keys, vals);
-                if (a.eq(b)) return a;
-                return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+                return self.undecidedConditional(a, b);
             },
         }
     }
@@ -16812,8 +16987,7 @@ pub const Checker = struct {
                     };
                     if (false_once == null) false_once = self.resolveTypeNodeWithSubst(false_node, keys, vals);
                     const b = false_once.?;
-                    if (a.eq(b)) break :blk a;
-                    break :blk self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+                    break :blk self.undecidedConditional(a, b);
                 },
             };
             result_buf[n_results] = branch_ty;
@@ -17170,35 +17344,79 @@ pub const Checker = struct {
             std.mem.eql(u8, name, "hasOwnProperty");
     }
 
-    /// `structuralAssignable` for an optional property or tuple element, which
+    const FitKey = struct { source: TypeId, target: TypeId, depth: u8, nullish: bool };
+    const max_function_fits = 4096;
+
+    /// How well a source fits a target, from best to worst. `likely_no` is a
+    /// refusal that rests on a non-primitive given to a primitive. It counts as a
+    /// `no`, except where the source may not be the type TypeScript compares.
+    const Fit = enum(u2) {
+        yes,
+        unknown,
+        likely_no,
+        no,
+
+        /// Everything has to fit.
+        fn both(a: Fit, b: Fit) Fit {
+            return @fromBackingInt(@max(@backingInt(a), @backingInt(b)));
+        }
+
+        /// One of them is enough.
+        fn either(a: Fit, b: Fit) Fit {
+            return @fromBackingInt(@min(@backingInt(a), @backingInt(b)));
+        }
+
+        fn refused(self: Fit) bool {
+            return self == .likely_no or self == .no;
+        }
+    };
+
+    fn structuralAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
+        return switch (self.structuralFit(source, target, depth)) {
+            .yes => .yes,
+            .unknown => .unknown,
+            .likely_no, .no => .no,
+        };
+    }
+
+    /// `structuralFit` for an optional property, tuple element or parameter, which
     /// also accepts `undefined`.
-    fn optionalAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
+    fn optionalFit(self: *Checker, source: TypeId, target: TypeId, depth: u8) Fit {
         const s = self.store.get(source);
         if (s.kind == .undefined_t) return .yes;
-        if (s.kind != .union_t) return self.structuralAssignable(source, target, depth);
-        var result: AssignResult = .yes;
-        for (self.store.idsOf(s.list_data)) |m| switch (self.optionalAssignable(m, target, depth)) {
-            .yes => {},
-            .no => return .no,
-            .unknown => result = .unknown,
-        };
-        return result;
+        if (s.kind != .union_t) return self.structuralFit(source, target, depth);
+        return self.unionSourceFit(self.store.idsOf(s.list_data), target, true, depth);
+    }
+
+    /// Every member of a union has to fit. TypeScript may have narrowed or
+    /// reduced the union to the members that do, so a `likely_no` only counts
+    /// when it is the answer for all of them.
+    fn unionSourceFit(self: *Checker, members: []const TypeId, target: TypeId, optional: bool, depth: u8) Fit {
+        var worst: Fit = .yes;
+        var best: Fit = .no;
+        for (members) |m| {
+            const fit = if (optional) self.optionalFit(m, target, depth) else self.structuralFit(m, target, depth);
+            if (fit == .no) return .no;
+            worst = worst.both(fit);
+            best = best.either(fit);
+        }
+        return if (worst == .likely_no and best != .likely_no) .unknown else worst;
     }
 
     /// Whether `source` is `void` or an object, array, tuple or function type and
     /// `target` a primitive or a literal, but not an enum member.
     fn isNonPrimitiveToPrimitive(self: *Checker, source: TypeId, target: TypeId) bool {
-        if (self.non_primitives_undecided) return false;
         const t = self.store.get(target);
         if (!isScalarPrimKind(t.kind) or t.enum_name.len > 0) return false;
         return switch (self.store.get(source).kind) {
-            .void_t, .object_t, .array_t, .readonly_array_t, .tuple_t, .function_t => true,
+            .void_t => self.store.get(source).display_name.len == 0, // not `maybeNeverVoid`
+            .object_t, .array_t, .readonly_array_t, .tuple_t, .function_t => true,
             else => false,
         };
     }
 
     /// Parameters are compared contravariantly, the return type covariantly.
-    fn signatureAssignable(self: *Checker, s_sig: tymod.Signature, t_sig: tymod.Signature, depth: u8) AssignResult {
+    fn signatureFit(self: *Checker, s_sig: tymod.Signature, t_sig: tymod.Signature, depth: u8) Fit {
         // `this` is not a parameter the caller passes.
         const s_this = self.hasThisParam(s_sig);
         const t_this = self.hasThisParam(t_sig);
@@ -17213,71 +17431,57 @@ pub const Checker = struct {
         const past_rest = s_rest != null and t_params.len > s_params.len;
         if (t_all.len > s_all.len and
             (past_rest or s_sig.is_construct != t_sig.is_construct)) return .no;
-        var any_unknown = past_rest;
-        if (s_this and t_this) switch (self.thisAssignable(s_all[0], t_all[0], depth + 1)) {
-            .yes => {},
-            .no => return .no,
-            .unknown => any_unknown = true,
-        };
+        var result: Fit = if (past_rest) .unknown else .yes;
+        if (s_this and t_this) result = result.both(self.thisFit(s_all[0], t_all[0], depth + 1));
+        const s_optional = self.store.signatureParamOptionalsOf(s_sig);
         const shared = @min(s_params.len, t_params.len);
-        for (t_params[0..shared], s_params[0..shared], 0..) |tp, sp, i| {
+        for (t_params[0..shared], s_params[0..shared], @intFromBool(s_this).., 0..) |tp, sp, at, i| {
+            if (result == .no) return .no;
             const t_is_rest = t_rest == i;
             const s_is_rest = s_rest == i;
             // A rest parameter against an ordinary one: compare one element.
             const from = if (t_is_rest and !s_is_rest) self.restElement(tp) else tp;
             const to = if (s_is_rest and !t_is_rest) self.restElement(sp) else sp;
-            if (from == null or to == null) {
-                any_unknown = true;
-                continue;
-            }
             const aligned = s_this == t_this and s_is_rest == t_is_rest;
-            switch (self.parameterAssignable(from.?, to.?, aligned, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            }
+            const fit = if (from == null or to == null)
+                .unknown
+            else
+                self.parameterFit(from.?, to.?, aligned, at < s_optional.len and s_optional[at], depth + 1);
+            const maybe_never = s_this != t_this and self.maybe_never_types.contains(from orelse tp);
+            result = result.both(if (fit.refused() and maybe_never) .unknown else fit);
         }
-        switch (self.structuralAssignable(s_sig.return_type, t_sig.return_type, depth + 1)) {
-            .yes => {},
-            .no => if (s_sig.void_may_be_never and !t_sig.return_type.eq(tymod.ID_NEVER)) {
-                any_unknown = true;
-            } else return .no,
-            .unknown => any_unknown = true,
-        }
-        return if (any_unknown) .unknown else .yes;
+        const returned = self.structuralFit(s_sig.return_type, t_sig.return_type, depth + 1);
+        const maybe_never = s_sig.void_may_be_never and !t_sig.return_type.eq(tymod.ID_NEVER);
+        return result.both(if (returned.refused() and maybe_never) .unknown else returned);
     }
 
-    /// Whether an argument of type `from` fits a parameter of type `to`. A method
-    /// also accepts the reverse, and a signature does not record that it is one.
-    /// So where only the reverse fits, neither a non-primitive given to a
-    /// primitive nor a pair that is not `aligned` (one side has a `this` or a
-    /// rest parameter) is a `.no`.
-    fn parameterAssignable(self: *Checker, from: TypeId, to: TypeId, aligned: bool, depth: u8) AssignResult {
+    /// Whether an argument of type `from` fits a parameter of type `to`, which may
+    /// be `optional`. A method also accepts the reverse, and a signature does not
+    /// record that it is one. So where only the reverse fits, neither a `likely_no`
+    /// nor a pair that is not `aligned` (one side has a `this` or a rest
+    /// parameter) is refused.
+    fn parameterFit(self: *Checker, from: TypeId, to: TypeId, aligned: bool, optional: bool, depth: u8) Fit {
         const outer_nullish = self.nullish_undecided;
         defer self.nullish_undecided = outer_nullish;
         if (!aligned and !self.checker_opts.strict_null_checks) self.nullish_undecided = true;
-        const result = self.structuralAssignable(from, to, depth);
-        if (result != .no) return result;
-        if (self.structuralAssignable(to, from, depth) == .no) return .no;
-        if (!aligned) return .unknown;
-        const outer = self.non_primitives_undecided;
-        defer self.non_primitives_undecided = outer;
-        self.non_primitives_undecided = true;
-        return self.structuralAssignable(from, to, depth);
+        const fit = if (optional) self.optionalFit(from, to, depth) else self.structuralFit(from, to, depth);
+        if (!fit.refused() or (aligned and fit == .no)) return fit;
+        return if (self.structuralFit(to, from, depth).refused()) fit else .unknown;
     }
 
     /// The `this` types of two signatures. Methods compare them in either
     /// direction, function types only from target to source, and a signature does
-    /// not record which it is. So only a mismatch in both directions is a `.no`.
-    fn thisAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
+    /// not record which it is. So only a mismatch in both directions is refused.
+    fn thisFit(self: *Checker, source: TypeId, target: TypeId, depth: u8) Fit {
         if (self.store.get(source).kind == .void_t) return .yes;
         if (self.containsTypeParam(source) or self.containsTypeParam(target)) return .unknown;
-        const down = self.structuralAssignable(target, source, depth);
-        if (down != .no) return down;
-        return if (self.structuralAssignable(source, target, depth) == .no) .no else .unknown;
+        const down = self.structuralFit(target, source, depth);
+        if (!down.refused()) return down;
+        return if (self.structuralFit(source, target, depth).refused()) down else .unknown;
     }
 
     fn hasThisParam(self: *Checker, sig: tymod.Signature) bool {
+        if (sig.rest_param_index == 0) return false; // `...this`, a syntax error
         const names = self.store.signatureParamNamesOf(sig);
         return names.len > 0 and std.mem.eql(u8, names[0], "this");
     }
@@ -17298,7 +17502,12 @@ pub const Checker = struct {
         };
     }
 
-    fn structuralAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
+    fn structuralFit(self: *Checker, source: TypeId, target: TypeId, depth: u8) Fit {
+        const fit = self.unmarkedFit(source, target, depth);
+        return if (fit == .likely_no and self.mayBeNever(source)) .unknown else fit;
+    }
+
+    fn unmarkedFit(self: *Checker, source: TypeId, target: TypeId, depth: u8) Fit {
         if (source.eq(target)) return .yes;
         if (tymod.isAny(&self.store, target) or tymod.isAny(&self.store, source)) return .yes;
         if (target.eq(tymod.ID_UNKNOWN)) return .yes;
@@ -17346,7 +17555,7 @@ pub const Checker = struct {
             const cs = self.store.idsOf(s.list_data);
             if (cs.len == 0) return .no; // unconstrained
             if (self.isNonPrimitiveToPrimitive(cs[0], target)) return .unknown;
-            return self.structuralAssignable(cs[0], target, depth + 1);
+            return self.structuralFit(cs[0], target, depth + 1);
         }
         // Strict-null: `undefined`/`null` are not assignable to a scalar
         // primitive (and vice versa) — `string | undefined as string` narrows
@@ -17357,54 +17566,40 @@ pub const Checker = struct {
         // Union source: EVERY member assignable to target (check before
         // union-target so a union→union compares each source member, not the
         // whole union against each target member).
-        if (s.kind == .union_t) {
-            var any_unknown = false;
-            for (self.store.idsOf(s.list_data)) |m| switch (self.structuralAssignable(m, target, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            };
-            return if (any_unknown) .unknown else .yes;
-        }
+        if (s.kind == .union_t) return self.unionSourceFit(self.store.idsOf(s.list_data), target, false, depth + 1);
         // Union target: assignable to ANY member.
         if (t.kind == .union_t) {
-            var any_unknown = false;
-            var primitive_no = false;
-            var other_no = false;
-            for (self.store.idsOf(t.list_data)) |m| switch (self.structuralAssignable(source, m, depth + 1)) {
-                .yes => return .yes,
-                .unknown => any_unknown = true,
-                .no => if (self.isNonPrimitiveToPrimitive(source, m)) {
-                    primitive_no = true;
-                } else {
-                    other_no = true;
-                },
-            };
+            var best: Fit = .no;
+            var worst: Fit = .yes;
+            for (self.store.idsOf(t.list_data)) |m| {
+                const fit = self.structuralFit(source, m, depth + 1);
+                if (fit == .yes) return .yes;
+                best = best.either(fit);
+                worst = worst.both(fit);
+            }
             // `["a"]` is a `string[]` here, but TypeScript types it from the
             // target, so it fits `string | "a"[]`.
-            if (primitive_no and other_no and s.kind != .void_t) return .unknown;
-            return if (any_unknown) .unknown else .no;
+            if (best == .likely_no and worst == .no and s.kind != .void_t) return .unknown;
+            return best;
         }
         // Intersection target: assignable to EVERY member. A primitive member may
         // be a brand's base (`string & { b: 1 }`), which decides nothing here.
         if (t.kind == .intersection_t) {
-            var any_unknown = false;
-            for (self.store.idsOf(t.list_data)) |m| switch (if (self.isNonPrimitiveToPrimitive(source, m)) .unknown else self.structuralAssignable(source, m, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            };
-            return if (any_unknown) .unknown else .yes;
+            var result: Fit = .yes;
+            for (self.store.idsOf(t.list_data)) |m| {
+                result = result.both(if (self.isNonPrimitiveToPrimitive(source, m)) .unknown else self.structuralFit(source, m, depth + 1));
+                if (result == .no) return .no;
+            }
+            return result;
         }
         // Intersection source: ANY member assignable is enough.
         if (s.kind == .intersection_t) {
-            var any_unknown = false;
-            for (self.store.idsOf(s.list_data)) |m| switch (if (self.isNonPrimitiveToPrimitive(m, target)) .unknown else self.structuralAssignable(m, target, depth + 1)) {
-                .yes => return .yes,
-                .unknown => any_unknown = true,
-                .no => {},
-            };
-            return if (any_unknown) .unknown else .no;
+            var result: Fit = .no;
+            for (self.store.idsOf(s.list_data)) |m| {
+                result = result.either(if (self.isNonPrimitiveToPrimitive(m, target)) .unknown else self.structuralFit(m, target, depth + 1));
+                if (result == .yes) return .yes;
+            }
+            return result;
         }
         // Same-kind primitives.
         if (s.kind == t.kind) switch (s.kind) {
@@ -17437,7 +17632,7 @@ pub const Checker = struct {
         // Structural object: target's every prop present + assignable in source.
         if (s.kind == .object_t and t.kind == .object_t) {
             const s_props = self.store.propsOf(s.object_props);
-            var any_unknown = false;
+            var result: Fit = .yes;
             for (self.store.propsOf(t.object_props)) |tp| {
                 var sp_opt: ?tymod.ObjectProp = null;
                 for (s_props) |sp| if (std.mem.eql(u8, sp.name, tp.name)) {
@@ -17449,13 +17644,10 @@ pub const Checker = struct {
                     return .no; // missing required prop
                 };
                 if (sp.optional and !tp.optional) return .no;
-                switch (if (tp.optional) self.optionalAssignable(sp.type_id, tp.type_id, depth + 1) else self.structuralAssignable(sp.type_id, tp.type_id, depth + 1)) {
-                    .yes => {},
-                    .no => return .no,
-                    .unknown => any_unknown = true,
-                }
+                result = result.both(if (tp.optional) self.optionalFit(sp.type_id, tp.type_id, depth + 1) else self.structuralFit(sp.type_id, tp.type_id, depth + 1));
+                if (result == .no) return .no;
             }
-            return if (any_unknown) .unknown else .yes;
+            return result;
         }
         // Scalar primitive → object literal: not assignable when the object
         // requires a "data" property the primitive lacks (`string as { hello:
@@ -17477,7 +17669,7 @@ pub const Checker = struct {
             const se = self.store.idsOf(s.list_data);
             const te = self.store.idsOf(t.list_data);
             if (se.len == 0 or te.len == 0) return .unknown;
-            return self.structuralAssignable(se[0], te[0], depth + 1);
+            return self.structuralFit(se[0], te[0], depth + 1);
         }
         if (s.kind == .tuple_t and t.kind == .tuple_t) {
             const se = self.store.idsOf(s.list_data);
@@ -17486,30 +17678,26 @@ pub const Checker = struct {
             if (se.len > te.len) return .no;
             if (se.len < te.len and se.len - s.optional_elems < te.len - t.optional_elems) return .no;
             // Not `.no`: the count is missing on tuples that were not written out.
-            var any_unknown = s.optional_elems > t.optional_elems;
+            var result: Fit = if (s.optional_elems > t.optional_elems) .unknown else .yes;
             const has_rest = te.len > 0 and self.store.get(te[te.len - 1]).kind == .rest_t;
             const optional_end = te.len - @intFromBool(has_rest);
             for (se, te[0..se.len], 0..) |a, bb, i| {
                 const optional = i < optional_end and i + t.optional_elems >= optional_end;
-                switch (if (optional) self.optionalAssignable(a, bb, depth + 1) else self.structuralAssignable(a, bb, depth + 1)) {
-                    .yes => {},
-                    .no => return .no,
-                    .unknown => any_unknown = true,
-                }
+                result = result.both(if (optional) self.optionalFit(a, bb, depth + 1) else self.structuralFit(a, bb, depth + 1));
+                if (result == .no) return .no;
             }
-            return if (any_unknown) .unknown else .yes;
+            return result;
         }
         if (s.kind == .tuple_t and (t.kind == .array_t or t.kind == .readonly_array_t)) {
             const se = self.store.idsOf(s.list_data);
             const te = self.store.idsOf(t.list_data);
             if (te.len == 0) return .unknown;
-            var any_unknown = false;
-            for (se) |e| switch (self.structuralAssignable(e, te[0], depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            };
-            return if (any_unknown) .unknown else .yes;
+            var result: Fit = .yes;
+            for (se) |e| {
+                result = result.both(self.structuralFit(e, te[0], depth + 1));
+                if (result == .no) return .no;
+            }
+            return result;
         }
         // type_ref: different NAMES — can't decide structurally → unknown.
         if (s.kind == .type_ref and t.kind == .type_ref) {
@@ -17517,13 +17705,12 @@ pub const Checker = struct {
             const sa = self.store.idsOf(s.list_data);
             const ta = self.store.idsOf(t.list_data);
             if (sa.len != ta.len) return .unknown;
-            var any_unknown = false;
-            for (sa, ta) |a, bb| switch (self.structuralAssignable(a, bb, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            };
-            return if (any_unknown) .unknown else .yes;
+            var result: Fit = .yes;
+            for (sa, ta) |a, bb| {
+                result = result.both(self.structuralFit(a, bb, depth + 1));
+                if (result == .no) return .no;
+            }
+            return result;
         }
         // The global `Function` type carries no specific call signature, so it
         // is NOT assignable to a concrete function type (`Function as () => void`
@@ -17534,16 +17721,20 @@ pub const Checker = struct {
             const s_sigs = self.store.signaturesOf(s.signatures);
             const t_sigs = self.store.signaturesOf(t.signatures);
             if (s_sigs.len == 0 or t_sigs.len == 0) return .unknown;
+            // Callback types nest, and each level compares its parameters again.
+            const key: FitKey = .{ .source = source, .target = target, .depth = depth, .nullish = self.nullish_undecided };
+            if (self.function_fits.get(key)) |fit| return fit;
             // Any overload of the source may be the one that fits.
-            var result: AssignResult = .no;
-            for (s_sigs) |s_sig| switch (self.signatureAssignable(s_sig, t_sigs[0], depth)) {
-                .yes => return .yes,
-                .unknown => result = .unknown,
-                .no => {},
-            };
+            var result: Fit = .no;
+            for (s_sigs) |s_sig| {
+                result = result.either(self.signatureFit(s_sig, t_sigs[0], depth));
+                if (result == .yes) break;
+            }
+            if (self.function_fits.count() >= max_function_fits) self.function_fits.clearRetainingCapacity();
+            self.function_fits.put(self.gpa, key, result) catch {};
             return result;
         }
-        if (self.isNonPrimitiveToPrimitive(source, target)) return .no;
+        if (self.isNonPrimitiveToPrimitive(source, target)) return .likely_no;
         // Two distinct SCALAR primitives (number vs string, boolean vs literal,
         // …) are confidently NOT assignable.  Everything else (type_ref↔object,
         // null/undefined edges) stays unknown → FP-safe.
@@ -18937,7 +19128,7 @@ pub const Checker = struct {
         }
         var copy = t.*;
         copy.alias_name = name;
-        return self.store.add(copy) catch id;
+        return self.addTagged(id, copy);
     }
 
     /// Like tagAliasName, but also records the alias's generic arguments
@@ -18952,7 +19143,14 @@ pub const Checker = struct {
         var copy = t.*;
         copy.alias_name = display;
         copy.alias_args = self.store.appendTypeIds(args) catch return self.tagAliasName(id, display);
-        return self.store.add(copy) catch id;
+        return self.addTagged(id, copy);
+    }
+
+    /// Add `copy`, which is `id` under an alias name.
+    fn addTagged(self: *Checker, id: TypeId, copy: tymod.Type) TypeId {
+        const tagged = self.store.add(copy) catch return id;
+        if (self.maybe_never_types.contains(id)) self.markMaybeNever(tagged);
+        return tagged;
     }
 
     /// Stamp a structurally-resolved utility type (`Record<string, number>`,
@@ -20140,8 +20338,12 @@ pub const Checker = struct {
         return sigs[0].predicate_param_index != 0xFFFF and sigs[0].predicate_target != .none;
     }
 
-    /// The first signature that does not refuse any of the arguments.
-    fn firstAcceptingOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
+    fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
+        if (sigs.len <= 1) return 0;
+        // An array literal or a callback is typed without the parameter's type, so
+        // it can get a `likely_no` from the overload it fits. The first such
+        // overload is taken when no other accepts the arguments.
+        var likely_no: ?usize = null;
         outer: for (sigs, 0..) |sig, si| {
             const params = self.store.signatureParamsOf(sig);
             // A rest parameter (`(...items: T[])`) accepts any number of
@@ -20151,6 +20353,7 @@ pub const Checker = struct {
             else
                 null;
             if (arg_types.len > params.len and rest_at == null) continue;
+            var fit: Fit = .yes;
             for (arg_types, 0..) |arg_ty, ai| {
                 // NOTE: this check must come BEFORE the any/unknown early-continues
                 // below — an argument that is `any`/`unknown` would otherwise match
@@ -20171,23 +20374,13 @@ pub const Checker = struct {
                 // this overload so resolution falls to the `(x: any)` overload.
                 if (tymod.isAny(&self.store, arg_ty)) continue :outer;
                 if (tymod.isUnknown(&self.store, arg_ty)) continue;
-                if (self.structuralAssignable(arg_ty, param_ty, 0) == .no) continue :outer;
+                fit = fit.both(self.structuralFit(arg_ty, param_ty, 0));
+                if (fit == .no) continue :outer;
             }
-            return si;
+            if (fit != .likely_no) return si;
+            if (likely_no == null) likely_no = si;
         }
-        return null;
-    }
-
-    fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
-        if (sigs.len <= 1) return 0;
-        if (self.firstAcceptingOverload(sigs, arg_types)) |si| return si;
-        // An array literal or a callback is typed without the parameter's type, so
-        // it can be refused by the overload it fits. Leave those undecided.
-        if (!self.non_primitives_undecided) {
-            self.non_primitives_undecided = true;
-            defer self.non_primitives_undecided = false;
-            if (self.firstAcceptingOverload(sigs, arg_types)) |si| return si;
-        }
+        if (likely_no) |si| return si;
         // Fallback: no overload matched.  Use a signature as the best-effort
         // result, but NEVER a type-guard overload (`<S extends T>(p: (v) => v is S)
         // => S[]`): tsc selects those only for an argument that is itself a type
@@ -20214,11 +20407,22 @@ pub const Checker = struct {
         return fb;
     }
 
+    /// The return type of `sig` where it is taken out of the signature.
+    fn maybeNeverReturn(self: *Checker, sig: tymod.Signature) TypeId {
+        return if (sig.void_may_be_never and sig.return_type.eq(tymod.ID_VOID)) self.maybeNeverVoid() else sig.return_type;
+    }
+
+    /// A `void` that may be `never` in TypeScript. Only its tag tells it from
+    /// `ID_VOID`.
+    fn maybeNeverVoid(self: *Checker) TypeId {
+        return self.store.add(.{ .kind = .void_t, .display_name = "void" }) catch tymod.ID_UNKNOWN;
+    }
+
     fn resolveReturnType(self: *Checker, id: TypeId) TypeId {
         const t = self.store.get(id);
         if (t.kind == .function_t) {
             const sigs = self.store.signaturesOf(t.signatures);
-            if (sigs.len > 0) return sigs[0].return_type;
+            if (sigs.len > 0) return self.maybeNeverReturn(sigs[0]);
         }
         if (t.kind == .union_t) {
             var buf: [8]TypeId = undefined;
@@ -20291,13 +20495,17 @@ pub const Checker = struct {
     fn resolveExclude(self: *Checker, id: TypeId, exclude_id: TypeId) TypeId {
         const t = self.store.get(id);
         if (t.kind != .union_t) {
-            if (self.simpleAssignable(id, exclude_id) == .yes) return tymod.ID_NEVER;
+            const excluded = self.simpleAssignable(id, exclude_id);
+            if (excluded == .yes) return tymod.ID_NEVER;
+            if (excluded == .unknown or t.kind == .type_param) self.markMaybeNever(id);
             return id;
         }
         var buf: [16]TypeId = undefined;
         var n: usize = 0;
         for (self.store.idsOf(t.list_data)) |m| {
-            if (self.simpleAssignable(m, exclude_id) != .yes) {
+            const excluded = self.simpleAssignable(m, exclude_id);
+            if (excluded == .unknown or self.store.get(m).kind == .type_param) self.markMaybeNever(m);
+            if (excluded != .yes) {
                 if (n < buf.len) {
                     buf[n] = m;
                     n += 1;
@@ -25181,7 +25389,7 @@ pub const Checker = struct {
             const sigs = self.store.signaturesOf(at.signatures);
             if (sigs.len == 0) return;
             const param_type_ids = self.store.signatureParamsOf(sigs[0]);
-            const ret_id = sigs[0].return_type;
+            const ret_id = self.maybeNeverReturn(sigs[0]);
             const fn_data = self.ast_ref.nodeData(n);
             if (fn_data.lhs == .none) return;
             const fd = self.ast_ref.extraData(ast.FnData, @backingInt(fn_data.lhs));
@@ -27963,7 +28171,7 @@ pub const Checker = struct {
         else
             expanded_inner;
         const result = self.maybeAddOptionalUndefined(found, nullcheck_ty, in_chain);
-        return self.narrowMemberAtUse(node, result);
+        return self.markIfTested(node, self.narrowMemberAtUse(node, result));
     }
 
     /// Whether the type read for `node` can be trusted enough to report a
@@ -31895,7 +32103,10 @@ pub const Checker = struct {
                     if (t.tp_owner != owner) return id;
                 }
                 for (subst.keys, subst.vals) |k, v| {
-                    if (std.mem.eql(u8, k, t.name)) return v;
+                    if (std.mem.eql(u8, k, t.name)) {
+                        if (self.maybe_never_types.contains(id)) self.markMaybeNever(v);
+                        return v;
+                    }
                 }
                 return id;
             },
@@ -38597,6 +38808,8 @@ test "assignability: void and non-primitives do not fit a primitive" {
         .{ "readonly number[]", "1" },
         .{ "() => void", "string" },
         .{ "(...a: string[]) => void", "(a: number) => void" },
+        .{ "{ a: 1 } | string[]", "string" },
+        .{ "{ a: { b: 1 } | string[] }", "{ a: string }" },
     });
     try expectAssignability(.yes, &.{
         .{ "= () => { throw new Error(); }", "() => string" },
@@ -38607,6 +38820,11 @@ test "assignability: void and non-primitives do not fit a primitive" {
         .{ "() => string", "() => void" },
         .{ "() => { a: 1 }", "() => void" },
         .{ "= (x: number) => {}", "(x: number) => undefined" },
+        .{ "string | string[]", "string" },
+        .{ "string | void", "string" },
+        .{ "(string | { a: 1 })[]", "string[]" },
+        .{ "{ a: string | (() => void) }", "{ a: string }" },
+        .{ "Exclude<{ a: 1 }, object>", "string" },
         .{ "{ b: 1 }", "Brand" },
         .{ "Brand", "number" },
         .{ "{ a: 1 }", "E" },
@@ -38620,6 +38838,7 @@ test "assignability: an inferred void that may be never stays undecided" {
     try expectAssignability(.unknown, &.{
         .{ "= () => { fail(); }", "() => string" },
         .{ "= () => { fail(), 1; }", "() => string" },
+        .{ "= () => { fail?.(); }", "() => string" },
         .{ "= async () => { fail(); }", "() => Promise<string>" },
         .{ "= () => { while (true) {} }", "() => string" },
         .{ "= () => { for (;;) {} }", "() => string" },
@@ -38647,6 +38866,7 @@ test "assignability: a this parameter is not compared with a parameter" {
         .{ "(this: Win, a: number) => void", "(a: number) => void" },
         .{ "(this: void, a: number) => void", "(this: Win, a: number) => void" },
         .{ "(...a: number[]) => void", "(this: Win, a: number) => void" },
+        .{ "(...this: number[]) => void", "(a: number) => void" },
     });
     try expectAssignability(.unknown, &.{
         .{ "(this: { a: 1; b: 1 }) => void", "(this: { a: 1 }) => void" },

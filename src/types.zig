@@ -1285,7 +1285,8 @@ pub const TypeStore = struct {
         // import("…")`) is display-only: it stays in intern identity so the
         // tagged type keeps its own slot, but composites that differ only in
         // it are the same type for union dedup.
-        if (ta.kind != .any and !std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
+        // So is the tag of a `void` that may be `never`.
+        if (ta.kind != .any and ta.kind != .void_t and !std.mem.eql(u8, ta.display_name, tb.display_name)) return false;
         if (!std.mem.eql(u8, ta.symbol_scope, tb.symbol_scope)) return false;
         if (!std.mem.eql(u8, ta.enum_name, tb.enum_name)) return false;
         if (ta.is_overload_set != tb.is_overload_set) return false;
