@@ -62,11 +62,10 @@ let k28 = pa([ws]); //=> 1
 type Both<T> = T extends object ? { v: T } : { w: T };
 declare const bs: Both<string>;
 let k29 = p(bs); //=> 0
-type Prim<T> = Exclude<T, object>;
-declare const np: Prim<{ n: 1 }>;
-let k30 = p(np); //=> 1
-declare const ob: { o: 1 };
-let k31 = typeof ob === "object" ? 1 : p(ob); //=> 1
+declare const pr: Exclude<string | { a: 1 }, object>;
+let k30 = p(pr); //=> 1
+declare const sp: { s: string | string[] }[];
+let k31 = typeof sp[0].s === "string" ? p(sp[0].s) : 1; //=> 1
 let k32 = p({ a: 1 }); //=> 0
 declare const box: { fail(): never };
 let k33 = vs(() => { fail?.(); }); //=> 1
@@ -81,3 +80,16 @@ let k38 = vs(rt); //=> 1
 declare function un(f: (this: Win, a: undefined) => void): 1;
 declare function un(f: any): 0;
 let k39 = un((a?: string) => {}); //=> 1
+declare function on(name: string): (o: unknown) => "n";
+declare function on(o: object): (o: unknown) => "o";
+const opts = { a: 1 };
+const handle = on(opts);
+let k40 = handle(opts); //=> "o"
+declare function create(name: string): { run(o: unknown): "n" };
+declare function create(o: object): { run(o: unknown): "o" };
+const client = create(opts);
+let k41 = client.run(opts); //=> "o"
+declare const ob: { o: 1 };
+let k42 = p(ob); //=> 0
+if (typeof ob !== "object") { ob; }
+let k43 = p(ob); //=> 0
