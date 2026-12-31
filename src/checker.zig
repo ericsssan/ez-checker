@@ -14623,6 +14623,8 @@ pub const Checker = struct {
                                 keyn = self.ast_ref.nodeData(keyn).lhs;
                             out.appendSlice(gpa, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(keyn))) catch return false;
                         },
+                        // `{ x = d }` in a function expression or arrow parameter.
+                        .assignment_pattern => if (!self.renderBindingPattern(child, out, depth + 1)) return false,
                         .property => {
                             const pd = self.ast_ref.nodeData(child);
                             out.appendSlice(gpa, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pd.lhs))) catch return false;
@@ -14785,8 +14787,22 @@ pub const Checker = struct {
         return 0;
     }
 
-    /// The type a signature shows for a defaulted parameter that a later
-    /// required parameter keeps from being optional.
+    fn stripUndefined(self: *Checker, ty: TypeId) TypeId {
+        const t = self.store.get(ty);
+        if (t.kind != .union_t) return ty;
+        var buf: [16]TypeId = undefined;
+        var n: usize = 0;
+        for (self.store.idsOf(t.list_data)) |m| {
+            if (m.eq(tymod.ID_UNDEFINED)) continue;
+            if (n == buf.len) return ty;
+            buf[n] = m;
+            n += 1;
+        }
+        return self.store.unionOf(buf[0..n]) catch ty;
+    }
+
+    /// The type of a defaulted parameter that a later required parameter keeps
+    /// from being optional, and of a defaulted binding pattern element.
     fn addDefaultUndefined(self: *Checker, ty: TypeId) TypeId {
         if (self.checker_opts.strict_null_checks_explicit_off) return ty;
         if (tymod.isAny(&self.store, ty) or ty.eq(tymod.ID_UNKNOWN)) return ty;
@@ -15162,104 +15178,207 @@ pub const Checker = struct {
         return if (param_aware) self.resolveTypeNodeParamAware(ann_ty) else self.resolveTypeNode(ann_ty);
     }
 
-    /// Implied structural type of a binding pattern with no annotation and no
-    /// initializer — tsc's "implied type" (section 5.1.3) with every leaf
-    /// binding `any`.  `{ z: { x } }` → `{ z: { x: any; } }`; `[a, [[c]]]` →
-    /// `[any, [[any]]]`.  Plain identifiers / unexpected shapes resolve to
-    /// `any`.  Array rest elements aren't modelled here (bail to `any`).
+    /// The type a binding pattern implies on its own, as tsc's
+    /// `getTypeFromBindingPattern` builds it. An element with a default is
+    /// optional and typed by `impliedElementType`, a nested pattern gives its own
+    /// implied type, and any other binding is `any`.
+    /// `{ z: { x } }` → `{ z: { x: any; } }`; `[a, [b = 1]]` →
+    /// `[any, [(number | undefined)?]]`. Unexpected shapes resolve to `any`.
     fn impliedPatternType(self: *Checker, node: NodeIndex, depth: u8) TypeId {
         if (depth > 16) return tymod.ID_ANY;
-        var nd = node;
-        if (self.ast_ref.nodeTag(nd) == .assignment_pattern) nd = self.ast_ref.nodeData(nd).lhs;
-        switch (self.ast_ref.nodeTag(nd)) {
+        const d = self.ast_ref.nodeData(node);
+        switch (self.ast_ref.nodeTag(node)) {
             .object_pattern => {
-                const d = self.ast_ref.nodeData(nd);
                 const items = self.directRange(d.lhs, d.rhs) orelse return tymod.ID_ANY;
                 var props: [32]tymod.ObjectProp = undefined;
-                var np: usize = 0;
-                for (items) |raw| {
-                    if (np >= props.len) return tymod.ID_ANY;
+                if (items.len > props.len) return tymod.ID_ANY;
+                for (items, 0..) |raw, i| {
                     const child: NodeIndex = @fromBackingInt(@intCast(raw));
-                    switch (self.ast_ref.nodeTag(child)) {
-                        .shorthand_property => {
-                            var keyn = self.ast_ref.nodeData(child).lhs;
-                            var value: NodeIndex = .none;
-                            if (keyn != .none and self.ast_ref.nodeTag(keyn) == .assignment_pattern) {
-                                value = self.ast_ref.nodeData(keyn).rhs;
-                                keyn = self.ast_ref.nodeData(keyn).lhs;
-                            }
-                            props[np] = self.impliedProp(self.ast_ref.tokenText(self.ast_ref.nodeMainToken(keyn)), value, tymod.ID_ANY);
-                            np += 1;
+                    const pd = self.ast_ref.nodeData(child);
+                    const element = switch (self.ast_ref.nodeTag(child)) {
+                        .shorthand_property => pd.lhs,
+                        // `{ x = d }` in a function expression or arrow parameter.
+                        .assignment_pattern => child,
+                        .property => pd.rhs,
+                        .rest_element => {
+                            props[i] = .{ .name = "[]", .index_key_name = "x", .type_id = tymod.ID_ANY };
+                            continue;
                         },
-                        .property => {
-                            const pd = self.ast_ref.nodeData(child);
-                            const value: NodeIndex = if (self.ast_ref.nodeTag(pd.rhs) == .assignment_pattern)
-                                self.ast_ref.nodeData(pd.rhs).rhs
-                            else
-                                .none;
-                            props[np] = self.impliedProp(
-                                self.ast_ref.tokenText(self.ast_ref.nodeMainToken(pd.lhs)),
-                                value,
-                                self.impliedPatternType(pd.rhs, depth + 1),
-                            );
-                            np += 1;
-                        },
-                        // Object rest (`{ ...r }`) — implied type isn't modelled.
                         else => return tymod.ID_ANY,
-                    }
+                    };
+                    props[i] = .{
+                        .name = self.ast_ref.tokenText(self.ast_ref.nodeMainToken(child)),
+                        .type_id = self.impliedElementType(element, depth + 1),
+                        .optional = self.ast_ref.nodeTag(element) == .assignment_pattern,
+                    };
                 }
-                const list = self.store.appendObjectProps(props[0..np]) catch return tymod.ID_ANY;
-                return self.store.add(.{ .kind = .object_t, .object_props = list }) catch tymod.ID_ANY;
+                return self.store.objectOf(props[0..items.len]) catch tymod.ID_ANY;
             },
             .array_pattern => {
-                const d = self.ast_ref.nodeData(nd);
                 const items = self.directRange(d.lhs, d.rhs) orelse return tymod.ID_ANY;
                 var elems: [32]tymod.TypeId = undefined;
-                var ne: usize = 0;
-                const NONE: u32 = @backingInt(NodeIndex.none);
-                for (items) |raw| {
-                    if (ne >= elems.len) return tymod.ID_ANY;
-                    // Array rest (`...x`) — tuple-rest display not modelled; bail.
-                    if (raw != NONE and self.ast_ref.nodeTag(@fromBackingInt(@intCast(raw))) == .rest_element)
-                        return tymod.ID_ANY;
-                    elems[ne] = if (raw == NONE) tymod.ID_ANY else self.impliedPatternType(@fromBackingInt(@intCast(raw)), depth + 1);
-                    ne += 1;
+                if (items.len > elems.len) return tymod.ID_ANY;
+                var required: usize = 0;
+                for (items, 0..) |raw, i| {
+                    const child: NodeIndex = @fromBackingInt(@intCast(raw));
+                    elems[i] = tymod.ID_ANY;
+                    if (child == .none) continue;
+                    switch (self.ast_ref.nodeTag(child)) {
+                        // A pattern with a rest element is left as `any`.
+                        .rest_element => return tymod.ID_ANY,
+                        .assignment_pattern => {},
+                        else => required = i + 1,
+                    }
+                    elems[i] = self.impliedElementType(child, depth + 1);
                 }
-                return self.store.tupleOf(elems[0..ne]) catch tymod.ID_ANY;
+                return self.optionalTupleOf(elems[0..items.len], items.len - required);
             },
             else => return tymod.ID_ANY,
         }
     }
 
-    /// A property implied by a binding pattern element: optional and typed
-    /// from the default when it has one.
-    fn impliedProp(self: *Checker, name: []const u8, value: NodeIndex, ty: TypeId) tymod.ObjectProp {
-        if (value == .none) return .{ .name = name, .type_id = ty };
-        const raw = self.typeOf(value);
-        const default_ty = if (self.isConstAssertedLiteral(value, raw)) raw else self.widenForParamDefault(raw, 0);
-        return .{ .name = name, .type_id = self.padWithPattern(default_ty, ty), .optional = true };
+    /// The type a binding pattern element implies, as tsc's
+    /// `getTypeFromBindingElement` does: with a default, the default's widened
+    /// type plus `undefined`.
+    fn impliedElementType(self: *Checker, element: NodeIndex, depth: u8) TypeId {
+        if (self.ast_ref.nodeTag(element) != .assignment_pattern) return self.impliedPatternType(element, depth);
+        const d = self.ast_ref.nodeData(element);
+        const raw = self.typeOf(d.rhs);
+        const default_ty = if (self.isConstAssertedLiteral(d.rhs, raw)) raw else self.widenForParamDefault(raw, 0);
+        return self.addDefaultUndefined(self.padWithPattern(default_ty, d.lhs, depth));
     }
 
-    /// The type of a nested object pattern with a default: the default's
-    /// properties, plus the ones only the pattern names, as optional.
-    fn padWithPattern(self: *Checker, default_ty: TypeId, pattern_ty: TypeId) TypeId {
+    /// The type of a default for `pattern`, plus the defaulted elements that
+    /// only the pattern has, as tsc's `padObjectLiteralType` and `padTupleType`
+    /// add them.
+    fn padWithPattern(self: *Checker, default_ty: TypeId, pattern: NodeIndex, depth: u8) TypeId {
+        if (depth > 16) return default_ty;
         const d = self.store.get(default_ty);
-        const p = self.store.get(pattern_ty);
-        if (d.kind != .object_t or p.kind != .object_t or d.alias_name.len > 0) return default_ty;
+        if (d.alias_name.len > 0) return default_ty;
+        const tag = self.ast_ref.nodeTag(pattern);
+        if (tag == .array_pattern and d.kind == .tuple_t) {
+            const pd = self.ast_ref.nodeData(pattern);
+            const items = self.directRange(pd.lhs, pd.rhs) orelse return default_ty;
+            const have = self.store.idsOf(d.list_data);
+            var elems: [32]TypeId = undefined;
+            if (have.len >= items.len or items.len > elems.len) return default_ty;
+            if (have.len > 0 and self.store.get(have[have.len - 1]).kind == .rest_t) return default_ty;
+            @memcpy(elems[0..have.len], have);
+            var n = have.len;
+            for (items[have.len..]) |raw| {
+                const child: NodeIndex = @fromBackingInt(@intCast(raw));
+                const child_tag: ast.Node.Tag = if (child == .none) .root else self.ast_ref.nodeTag(child);
+                if (child_tag == .rest_element) break;
+                elems[n] = if (child_tag == .assignment_pattern) self.impliedElementType(child, depth + 1) else tymod.ID_ANY;
+                n += 1;
+            }
+            if (n == have.len) return default_ty;
+            return self.optionalTupleOf(elems[0..n], n - have.len + d.optional_elems);
+        }
+        if (tag != .object_pattern or d.kind != .object_t) return default_ty;
+        const p = self.store.get(self.impliedPatternType(pattern, depth + 1));
+        if (p.kind != .object_t) return default_ty;
         var buf: [32]tymod.ObjectProp = undefined;
         const have = self.store.propsOf(d.object_props);
         if (have.len > buf.len) return default_ty;
         @memcpy(buf[0..have.len], have);
         var n = have.len;
         next: for (self.store.propsOf(p.object_props)) |prop| {
+            if (!prop.optional) continue;
             for (have) |h| if (std.mem.eql(u8, h.name, prop.name)) continue :next;
             if (n == buf.len) return default_ty;
             buf[n] = prop;
-            buf[n].optional = true;
             n += 1;
         }
         if (n == have.len) return default_ty;
         return self.store.objectOf(buf[0..n]) catch default_ty;
+    }
+
+    const ExpectedPattern = union(enum) { none, known: TypeId, unsettled };
+
+    /// What the context says about a binding pattern parameter. A callback
+    /// passed to an overloaded or generic callee is `unsettled`: tsc types it
+    /// from each candidate, or from the inferred type arguments.
+    fn expectedPatternType(self: *Checker, param: NodeIndex) ExpectedPattern {
+        const parents = self.semantic.parent_indices;
+        var in_call = false;
+        var outer: NodeIndex = .none;
+        var function: NodeIndex = .none;
+        var child = param;
+        while (child.toInt() < parents.len and parents[child.toInt()] != @backingInt(NodeIndex.none)) {
+            const parent: NodeIndex = @fromBackingInt(@intCast(parents[child.toInt()]));
+            switch (self.ast_ref.nodeTag(parent)) {
+                .call_expr, .optional_call_expr, .new_expr => {
+                    const callee = self.ast_ref.nodeData(parent).lhs;
+                    if (callee == child) break;
+                    in_call = true;
+                    outer = callee;
+                    const callee_ty = self.typeOf(callee);
+                    const c = self.store.get(callee_ty);
+                    // An `any` or unresolved callee expects nothing.
+                    if (tymod.isAny(&self.store, callee_ty) or c.kind == .unknown) return .none;
+                    if (c.kind != .function_t or c.signatures.end - c.signatures.start != 1) return .unsettled;
+                },
+                .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .class_decl, .class_expr, .block_stmt, .declarator => break,
+                .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr, .generator_fn_expr, .async_generator_fn_expr, .method_def, .computed_method_def => {
+                    if (function == .none) function = parent;
+                },
+                else => {},
+            }
+            child = parent;
+        }
+        const expected = self.contextualParamType(param) orelse {
+            if (!in_call) return .none;
+            // `(x: T) => U`, `F` and `any` leave the pattern to speak for itself.
+            const context = self.expectedTypeOf(function) orelse return .unsettled;
+            const c = self.store.get(context);
+            if (c.kind == .function_t) for (self.store.signaturesOf(c.signatures)) |cs| {
+                if (cs.rest_param_index != 0xFFFF) return .unsettled;
+            };
+            const sig = if (self.findCalleeFnDecl(outer)) |decl| self.calleeSigRanges(decl) else null;
+            if (sig) |r| for (self.ast_ref.extra_data[r.tp_start..r.tp_end]) |raw| {
+                const tp: NodeIndex = @fromBackingInt(@intCast(raw));
+                if (self.ast_ref.nodeData(tp).lhs != .none and
+                    std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(tp)), c.name)) return .unsettled;
+            };
+            return .none;
+        };
+        if (self.containsTypeParam(expected)) return .unsettled;
+        return .{ .known = expected };
+    }
+
+    /// Whether a type parameter occurs anywhere in `id`, properties and
+    /// signatures included. Each type is visited once, however often it is
+    /// shared. True when out of memory.
+    fn containsTypeParam(self: *Checker, id: TypeId) bool {
+        var seen: std.AutoArrayHashMapUnmanaged(TypeId, void) = .empty;
+        defer seen.deinit(self.gpa);
+        seen.put(self.gpa, id, {}) catch return true;
+        var next: usize = 0;
+        while (next < seen.count()) : (next += 1) {
+            const t = self.store.get(seen.keys()[next]);
+            const parts = self.store.idsOf(t.list_data);
+            switch (t.kind) {
+                .type_param => return true,
+                .type_ref => if (parts.len == 0 and self.nameIsKnownTypeParam(t.name)) return true,
+                .object_t => for (self.store.propsOf(t.object_props)) |p| {
+                    seen.put(self.gpa, p.type_id, {}) catch return true;
+                },
+                .function_t => for (self.store.signaturesOf(t.signatures)) |sig| {
+                    seen.put(self.gpa, sig.return_type, {}) catch return true;
+                    for (self.store.signatureParamsOf(sig)) |p| seen.put(self.gpa, p, {}) catch return true;
+                },
+                else => {},
+            }
+            for (parts) |part| seen.put(self.gpa, part, {}) catch return true;
+        }
+        return false;
+    }
+
+    /// A tuple whose last `optional` elements are optional.
+    fn optionalTupleOf(self: *Checker, elems: []const TypeId, optional: usize) TypeId {
+        const list = self.store.appendTypeIds(elems) catch return tymod.ID_ANY;
+        return self.store.add(.{ .kind = .tuple_t, .list_data = list, .optional_elems = @intCast(optional) }) catch tymod.ID_ANY;
     }
 
     /// Widen the type of a parameter's default-value initializer the way tsc
@@ -15347,16 +15466,19 @@ pub const Checker = struct {
         const ntag = self.ast_ref.nodeTag(node);
         if (ntag == .object_pattern or ntag == .array_pattern) {
             if (self.patternParamAnnotationType(node, false)) |t| return t;
+            switch (self.expectedPatternType(param)) {
+                .none => {},
+                .known => |t| return t,
+                .unsettled => return tymod.ID_ANY,
+            }
             // Bare pattern (no annotation, no initializer): tsc infers the
             // implied structural type with `any` leaves.  Default-valued
             // patterns derive their type from the initializer instead — left
             // as `unknown` here (handled elsewhere / future work).
             if (default_val == .none) return self.impliedPatternType(node, 0);
             // Default-valued pattern (`{ z } = { z: 1 }`): tsc types the param
-            // from the widened initializer.  Object patterns match the widened
-            // object literal; array patterns currently widen to an array (not a
-            // tuple) — no worse than the previous `unknown`.
-            return self.widenForParamDefault(self.typeOf(default_val), 0);
+            // from the widened initializer plus the pattern's own defaults.
+            return self.padWithPattern(self.widenForParamDefault(self.typeOf(default_val), 0), node, 0);
         }
         if (ntag != .identifier) return tymod.ID_UNKNOWN;
         const bd = self.ast_ref.nodeData(node);
@@ -15447,7 +15569,7 @@ pub const Checker = struct {
                     // readonly [T1, T2, ...] — mark the tuple with the "readonly" name
                     // so typeToStringInner emits the "readonly " prefix.
                     if (it.kind == .tuple_t and it.name.len == 0) {
-                        break :blk self.store.add(.{ .kind = .tuple_t, .list_data = it.list_data, .name = "readonly" }) catch inner_ty;
+                        break :blk self.store.add(.{ .kind = .tuple_t, .list_data = it.list_data, .name = "readonly", .optional_elems = it.optional_elems }) catch inner_ty;
                     }
                     break :blk inner_ty;
                 }
@@ -16048,7 +16170,7 @@ pub const Checker = struct {
                         if (elems.len > 0) return self.store.readonlyArrayOf(elems[0]) catch inner_ty;
                     }
                     if (it.kind == .tuple_t and it.name.len == 0) {
-                        return self.store.add(.{ .kind = .tuple_t, .list_data = it.list_data, .name = "readonly" }) catch inner_ty;
+                        return self.store.add(.{ .kind = .tuple_t, .list_data = it.list_data, .name = "readonly", .optional_elems = it.optional_elems }) catch inner_ty;
                     }
                     return inner_ty;
                 }
@@ -16061,18 +16183,22 @@ pub const Checker = struct {
                 const slice = self.directRange(data.lhs, data.rhs) orelse return tymod.ID_UNKNOWN;
                 var buf: [16]TypeId = undefined;
                 const n = @min(slice.len, buf.len);
+                var optional = self.optionalTupleElements(slice[0..n]);
                 var i: usize = 0;
                 while (i < n) : (i += 1) {
                     const m: NodeIndex = @fromBackingInt(@intCast(slice[i]));
                     if (self.ast_ref.nodeTag(m) == .spread_element) {
                         const inner = self.resolveTypeNodeWithSubst(self.ast_ref.nodeData(m).lhs, keys, vals);
                         buf[i] = self.store.restOf(inner) catch tymod.ID_ANY;
+                    } else if (self.ast_ref.nodeTag(m) == .ts_named_tuple_member) {
+                        const md = self.ast_ref.nodeData(m);
+                        buf[i] = self.resolveTypeNodeWithSubst(md.lhs, keys, vals);
+                        if (md.rhs == .root) optional += 1;
                     } else {
                         buf[i] = self.resolveTypeNodeWithSubst(m, keys, vals);
                     }
                 }
-                const list = self.store.appendTypeIds(buf[0..n]) catch return tymod.ID_UNKNOWN;
-                return self.store.add(.{ .kind = .tuple_t, .list_data = list }) catch tymod.ID_UNKNOWN;
+                return self.optionalTupleOf(buf[0..n], optional);
             },
             .ts_mapped_type => {
                 // Gated to active computed-alias evaluation (where the eager
@@ -16330,7 +16456,8 @@ pub const Checker = struct {
                     for (s_props) |sp| {
                         if (std.mem.eql(u8, sp.name, tp.name)) {
                             found = true;
-                            if (self.condExtendsAssignable(sp.type_id, tp.type_id, depth + 1) != .yes) return .unknown;
+                            const value = if (tp.optional) self.stripUndefined(sp.type_id) else sp.type_id;
+                            if (self.condExtendsAssignable(value, tp.type_id, depth + 1) != .yes) return .unknown;
                             break;
                         }
                     }
@@ -16936,6 +17063,21 @@ pub const Checker = struct {
             std.mem.eql(u8, name, "hasOwnProperty");
     }
 
+    /// `structuralAssignable` for an optional property or tuple element, which
+    /// also accepts `undefined`.
+    fn optionalAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
+        const s = self.store.get(source);
+        if (s.kind == .undefined_t) return .yes;
+        if (s.kind != .union_t) return self.structuralAssignable(source, target, depth);
+        var result: AssignResult = .yes;
+        for (self.store.idsOf(s.list_data)) |m| switch (self.optionalAssignable(m, target, depth)) {
+            .yes => {},
+            .no => return .no,
+            .unknown => result = .unknown,
+        };
+        return result;
+    }
+
     fn structuralAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
         if (source.eq(target)) return .yes;
         if (tymod.isAny(&self.store, target) or tymod.isAny(&self.store, source)) return .yes;
@@ -17075,7 +17217,7 @@ pub const Checker = struct {
                     return .no; // missing required prop
                 };
                 if (sp.optional and !tp.optional) return .no;
-                switch (self.structuralAssignable(sp.type_id, tp.type_id, depth + 1)) {
+                switch (if (tp.optional) self.optionalAssignable(sp.type_id, tp.type_id, depth + 1) else self.structuralAssignable(sp.type_id, tp.type_id, depth + 1)) {
                     .yes => {},
                     .no => return .no,
                     .unknown => any_unknown = true,
@@ -17108,13 +17250,21 @@ pub const Checker = struct {
         if (s.kind == .tuple_t and t.kind == .tuple_t) {
             const se = self.store.idsOf(s.list_data);
             const te = self.store.idsOf(t.list_data);
-            if (se.len != te.len) return .no;
-            var any_unknown = false;
-            for (se, te) |a, bb| switch (self.structuralAssignable(a, bb, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            };
+            // Only optional target elements may be absent from the source.
+            if (se.len > te.len) return .no;
+            if (se.len < te.len and se.len - s.optional_elems < te.len - t.optional_elems) return .no;
+            // Not `.no`: the count is missing on tuples that were not written out.
+            var any_unknown = s.optional_elems > t.optional_elems;
+            const has_rest = te.len > 0 and self.store.get(te[te.len - 1]).kind == .rest_t;
+            const optional_end = te.len - @intFromBool(has_rest);
+            for (se, te[0..se.len], 0..) |a, bb, i| {
+                const optional = i < optional_end and i + t.optional_elems >= optional_end;
+                switch (if (optional) self.optionalAssignable(a, bb, depth + 1) else self.structuralAssignable(a, bb, depth + 1)) {
+                    .yes => {},
+                    .no => return .no,
+                    .unknown => any_unknown = true,
+                }
+            }
             return if (any_unknown) .unknown else .yes;
         }
         if (s.kind == .tuple_t and (t.kind == .array_t or t.kind == .readonly_array_t)) {
@@ -17155,9 +17305,13 @@ pub const Checker = struct {
             if (s_sigs.len == 0 or t_sigs.len == 0) return .unknown;
             const s_params = self.store.signatureParamsOf(s_sigs[0]);
             const t_params = self.store.signatureParamsOf(t_sigs[0]);
-            if (t_params.len > s_params.len) return .no;
+            // A callback may take fewer parameters than it is given. A rest
+            // parameter or a constructor is still turned down here.
+            if (t_params.len > s_params.len and
+                (s_sigs[0].rest_param_index != 0xFFFF or s_sigs[0].is_construct != t_sigs[0].is_construct)) return .no;
+            const shared = @min(s_params.len, t_params.len);
             var any_unknown = false;
-            for (t_params, 0..) |tp, i| switch (self.structuralAssignable(tp, s_params[i], depth + 1)) {
+            for (t_params[0..shared], s_params[0..shared]) |tp, sp| switch (self.structuralAssignable(tp, sp, depth + 1)) {
                 .yes => {},
                 .no => return .no,
                 .unknown => any_unknown = true,
@@ -22627,8 +22781,22 @@ pub const Checker = struct {
                 buf[i] = self.resolveTypeNode(m);
             }
         }
-        const list = self.store.appendTypeIds(buf[0..n]) catch return tymod.ID_UNKNOWN;
-        return self.store.add(.{ .kind = .tuple_t, .list_data = list }) catch tymod.ID_UNKNOWN;
+        return self.optionalTupleOf(buf[0..n], self.optionalTupleElements(slice[0..n]));
+    }
+
+    /// How many elements of a written tuple type are marked optional (`[A, B?]`).
+    /// The parser drops the `?`, so look at the token after each element.
+    fn optionalTupleElements(self: *Checker, elems: []const u32) usize {
+        const tags = self.ast_ref.tokens.items(.tag);
+        const ends = self.ast_ref.node_end_toks;
+        var count: usize = 0;
+        for (elems) |raw| {
+            const elem: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (raw >= ends.len or self.ast_ref.nodeTag(elem) == .spread_element) continue;
+            const next = @as(usize, ends[raw]) + 1;
+            if (next < tags.len and tags[next] == .question) count += 1;
+        }
+        return count;
     }
 
     /// Unwrap a `rest_t` tuple element to its usable element type.
@@ -24110,7 +24278,7 @@ pub const Checker = struct {
                     if (const_strip_ro[i]) {
                         const ct = self.store.get(cf);
                         if (ct.kind == .tuple_t and std.mem.eql(u8, ct.name, "readonly"))
-                            cf = self.store.add(.{ .kind = .tuple_t, .list_data = ct.list_data, .name = "" }) catch cf;
+                            cf = self.store.add(.{ .kind = .tuple_t, .list_data = ct.list_data, .name = "", .optional_elems = ct.optional_elems }) catch cf;
                     }
                     if (!cf.eq(tymod.ID_UNKNOWN)) {
                         bindings[i] = cf;
@@ -24790,6 +24958,17 @@ pub const Checker = struct {
                     if (pi >= param_type_ids.len) break;
                     const param: NodeIndex = @fromBackingInt(@intCast(raw));
                     const pty_node = self.paramAnnotationNode(param) orelse continue;
+                    // `(...args: A) => R` infers A as the tuple of the parameters.
+                    // Only for binding patterns; other names would need labels.
+                    const arg_names = self.store.signatureParamNamesOf(sigs[0]);
+                    const unlabeled = for (arg_names[@min(pi, arg_names.len)..]) |name| {
+                        if (name.len == 0 or (name[0] != '{' and name[0] != '[')) break false;
+                    } else pi < arg_names.len and sigs[0].rest_param_index == 0xFFFF;
+                    if (unlabeled and self.ast_ref.nodeTag(param) == .rest_element and self.ast_ref.nodeTag(pty_node) == .ts_type_reference) {
+                        const rest = self.store.tupleOf(param_type_ids[pi..]) catch return;
+                        self.matchTypeParam(pty_node, rest, names, bindings);
+                        break;
+                    }
                     self.matchTypeParam(pty_node, param_type_ids[pi], names, bindings);
                 }
             }
@@ -26403,11 +26582,29 @@ pub const Checker = struct {
             const gp = parents[pn.toInt()];
             if (gp == @backingInt(NodeIndex.none)) return false;
             return switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(gp)))) {
-                .array_pattern, .object_pattern, .property => true,
+                .array_pattern, .object_pattern, .property => !self.isInUntypedParamPattern(pn),
                 else => false,
             };
         }
         return false;
+    }
+
+    /// True when `element` is part of the binding pattern of a parameter that has
+    /// no declared type, so nothing outside the pattern types its defaults.
+    fn isInUntypedParamPattern(self: *Checker, element: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        var node = element;
+        while (!self.isFunctionParamNode(node)) {
+            if (node.toInt() >= parents.len or parents[node.toInt()] == @backingInt(NodeIndex.none)) return false;
+            node = @fromBackingInt(@intCast(parents[node.toInt()]));
+            switch (self.ast_ref.nodeTag(node)) {
+                .array_pattern, .object_pattern, .assignment_pattern, .property, .shorthand_property => {},
+                else => return false,
+            }
+        }
+        if (self.checker_opts.is_js_file and self.jsdocParamBindingType(self.ast_ref.nodeData(element).lhs) != null) return false;
+        if (!self.pattern_annotations_built) self.buildPatternAnnotations();
+        return !self.pattern_annotations.contains(self.paramBinding(node).toInt());
     }
 
     /// Returns true when `node` (an array literal) is the direct operand of a
@@ -31625,6 +31822,7 @@ pub const Checker = struct {
         if (t.kind == .tuple_t) {
             var elems_buf: [16]TypeId = undefined;
             if (elems_slice.len > elems_buf.len) return id;
+            const optional = t.optional_elems;
             // Snapshot before recursing — substituteTypeId can realloc type_id_pool.
             @memcpy(elems_buf[0..elems_slice.len], elems_slice);
             const elems = elems_buf[0..elems_slice.len];
@@ -31635,7 +31833,7 @@ pub const Checker = struct {
                 if (!new_buf[i].eq(m)) changed = true;
             }
             if (!changed) return id;
-            return self.store.tupleOf(new_buf[0..elems.len]) catch id;
+            return self.optionalTupleOf(new_buf[0..elems.len], optional);
         }
         // Copy the element id out before recursing (the borrowed slice dangles).
         const elem0 = elems_slice[0];
@@ -34461,7 +34659,12 @@ pub const Checker = struct {
             return null;
         }
         if (cidx >= cparams.len) return null;
-        const cty = cparams[cidx];
+        var cty = cparams[cidx];
+        if (cidx == sigs[0].rest_param_index and self.ast_ref.nodeTag(param) != .rest_element) {
+            const ct = self.store.get(cty);
+            const list = if (ct.kind == .type_param and ct.list_data.len() > 0) self.store.get(self.store.idsOf(ct.list_data)[0]) else ct;
+            if (list.kind == .array_t or list.kind == .readonly_array_t) cty = self.store.idsOf(list.list_data)[0];
+        }
         // An uninstantiated type-param contextual type (`<T>(x: T) => …` not yet
         // resolved) is shown as implicit `any` by tsc — don't surface the `T`.
         // If the type-param carries a constraint, use it as the contextual type
@@ -37932,7 +38135,7 @@ test "default parameters: optional unless a required parameter follows" {
     try expectNodeDisplay("(a = 1, b: string) => {};", .arrow_fn, 0, "(a: number | undefined, b: string) => void");
     try expectNodeDisplay("(a = 1, b?: string, ...c: any[]) => {};", .arrow_fn, 0, "(a?: number, b?: string, ...c: any[]) => void");
     try expectNodeDisplay("declare function f({ a }?: { a: number }): void; [f];", .array_literal, 0, "(({ a }?: { a: number; }) => void)[]");
-    try expectNodeDisplay("function f({ x = 0 }) {} [f];", .array_literal, 0, "(({ x }: { x?: number; }) => void)[]");
+    try expectNodeDisplay("function f({ x = 0 }) {} [f];", .array_literal, 0, "(({ x }: { x?: number | undefined; }) => void)[]");
 }
 
 test "default parameters: type-only signatures" {
@@ -37964,9 +38167,202 @@ test "default parameters: arguments keep their contextual type" {
     try expectNodeDisplay("function f(t: [number, string] = [1, \"\"], z: number) {} f([2, \"x\"], 1);", .array_literal, 1, "[number, string]");
 }
 
-test "default parameters: nested binding pattern with a default" {
-    try expectNodeDisplay("function g({ a: { b = 1 } = {} }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b?: number; }; }) => void)[]");
-    try expectNodeDisplay("function g({ a: { b } = { b: 1 } }) {} [g];", .array_literal, 0, "(({ a: { b } }: { a?: { b: number; }; }) => void)[]");
+/// Check how `function f(<params>) {}` displays, with and without strictNullChecks.
+fn expectParamsDisplay(params: []const u8, strict: []const u8, loose: []const u8) !void {
+    for ([_][]const u8{ strict, loose }, [_]bool{ false, true }) |expected, off| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var file: StackTestFile = undefined;
+        try file.init(a, try std.fmt.allocPrint(a, "function f({s}) {{}}", .{params}), null);
+        defer file.deinit();
+        file.checker.checker_opts.strict_null_checks = !off;
+        file.checker.checker_opts.strict_null_checks_explicit_off = off;
+        const shown = try file.checker.typeToString(file.checker.typeOf(file.nth(.identifier, 0)));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "({s}) => void", .{expected}), shown);
+    }
+}
+
+test "binding patterns: a default adds undefined to its element" {
+    const cases = [_][3][]const u8{
+        // The default on the inner pattern, the outer one, and both.
+        .{ "{ a: { b = 1 } }", "{ a: { b } }: { a: { b?: number | undefined; }; }", "{ a: { b } }: { a: { b?: number; }; }" },
+        .{ "{ a: { b } = { b: 1 } }", "{ a: { b } }: { a?: { b: number; } | undefined; }", "{ a: { b } }: { a?: { b: number; }; }" },
+        .{ "{ a: { b = 1 } = {} }", "{ a: { b } }: { a?: { b?: number | undefined; } | undefined; }", "{ a: { b } }: { a?: { b?: number; }; }" },
+        .{ "{ a: { b = 1 } = {} } = {}", "{ a: { b } }?: { a?: { b?: number | undefined; } | undefined; }", "{ a: { b } }?: { a?: { b?: number; }; }" },
+        .{ "{ a: { b: { c = 1 } } }", "{ a: { b: { c } } }: { a: { b: { c?: number | undefined; }; }; }", "{ a: { b: { c } } }: { a: { b: { c?: number; }; }; }" },
+        .{ "[[a = 1]]", "[[a]]: [[(number | undefined)?]]", "[[a]]: [[number?]]" },
+        .{ "[[a] = [1]]", "[[a]]: [([number] | undefined)?]", "[[a]]: [[number]?]" },
+        .{ "[[a = 1] = []]", "[[a]]: [([(number | undefined)?] | undefined)?]", "[[a]]: [[number?]?]" },
+        .{ "[[a = 1] = []] = []", "[[a]]?: [([(number | undefined)?] | undefined)?]", "[[a]]?: [[number?]?]" },
+        .{ "[[[a = 1]]]", "[[[a]]]: [[[(number | undefined)?]]]", "[[[a]]]: [[[number?]]]" },
+        .{ "{ a: [b = 1] = [] }", "{ a: [b] }: { a?: [(number | undefined)?] | undefined; }", "{ a: [b] }: { a?: [number?]; }" },
+        .{ "[{ a = 1 } = {}]", "[{ a }]: [({ a?: number | undefined; } | undefined)?]", "[{ a }]: [{ a?: number; }?]" },
+        .{ "[[a = () => 1]]", "[[a]]: [[((() => number) | undefined)?]]", "[[a]]: [[(() => number)?]]" },
+        // Beside a rest element.
+        .{ "{ a: { b = 1, ...r } }", "{ a: { b, ...r } }: { a: { [x: string]: any; b?: number | undefined; }; }", "{ a: { b, ...r } }: { a: { [x: string]: any; b?: number; }; }" },
+        .{ "[[a = 1, ...r]]", "[[a, ...r]]: [any]", "[[a, ...r]]: [any]" },
+        // An element before a required one is not optional.
+        .{ "[a, [b = \"s\", c]]", "[a, [b, c]]: [any, [string | undefined, any]]", "[a, [b, c]]: [any, [string, any]]" },
+        // An array default is an array, except for an array pattern.
+        .{ "[[a = [1]]]", "[[a]]: [[(number[] | undefined)?]]", "[[a]]: [[number[]?]]" },
+        // The default's own type wins; the pattern adds only defaulted elements.
+        .{ "{ a: { b, c = \"s\", d } = { b: 1 } }", "{ a: { b, c, d } }: { a?: { b: number; c?: string | undefined; } | undefined; }", "{ a: { b, c, d } }: { a?: { b: number; c?: string; }; }" },
+        .{ "{ a: { b = 1 } } = { a: {} }", "{ a: { b } }?: { a: {}; }", "{ a: { b } }?: { a: {}; }" },
+        // Flat patterns.
+        .{ "{ a = 1, b }", "{ a, b }: { a?: number | undefined; b: any; }", "{ a, b }: { a?: number; b: any; }" },
+        .{ "[a, b = 1]", "[a, b]: [any, (number | undefined)?]", "[a, b]: [any, number?]" },
+        // Required elements and annotated parameters.
+        .{ "{ a: { b } }", "{ a: { b } }: { a: { b: any; }; }", "{ a: { b } }: { a: { b: any; }; }" },
+        .{ "[[a], b]", "[[a], b]: [[any], any]", "[[a], b]: [[any], any]" },
+        .{ "{ a: { b = 1 } }: { a: { b?: number } }", "{ a: { b } }: { a: { b?: number; }; }", "{ a: { b } }: { a: { b?: number; }; }" },
+        .{ "[[a = 1]]: [[number]]", "[[a]]: [[number]]", "[[a]]: [[number]]" },
+        .{ "{ a: { b = 1 } = {} as any }", "{ a: { b } }: { a?: any; }", "{ a: { b } }: { a?: any; }" },
+    };
+    for (cases) |case| try expectParamsDisplay(case[0], case[1], case[2]);
+}
+
+test "binding patterns: defaults in function expressions and callbacks" {
+    try expectNodeDisplay("({ b = 1 }) => {};", .arrow_fn, 0, "({ b }: { b?: number | undefined; }) => void");
+    try expectNodeDisplay("(function ({ a: { b = 1 } = {} }) {});", .fn_expr, 0, "({ a: { b } }: { a?: { b?: number | undefined; } | undefined; }) => void");
+    // The callback's expected type comes first.
+    try expectNodeDisplay("declare function cb(f: (x: { a: { b?: number } }) => void): void; cb(({ a: { b = 1 } }) => {});", .arrow_fn, 0, "({ a: { b } }: { a: { b?: number; }; }) => void");
+}
+
+test "binding patterns: an any or unresolved callee leaves the pattern's own type" {
+    const a = "({ a }: { a: any; }) => number";
+    try expectNodeDisplay("declare const anyf: any; anyf(({ a }) => 0);", .arrow_fn, 0, a);
+    try expectNodeDisplay("declare const anyf: any; anyf.then(({ data }) => data);", .arrow_fn, 0, "({ data }: { data: any; }) => any");
+    try expectNodeDisplay("function f4(x: any) { x.on(({ b }, [c]) => 0); }", .arrow_fn, 0, "({ b }: { b: any; }, [c]: [any]) => number");
+    try expectNodeDisplay("import { thing } from \"./nope\"; thing.on(({ a }) => 0);", .arrow_fn, 0, a);
+}
+
+test "binding patterns: a deep expected type without type parameters is used" {
+    const deep = "{ a: { b: { c: { d: { e: { f: { g: { h: number; }; }; }; }; }; }; }; }";
+    try expectNodeDisplay("declare function cb(f: (x: " ++ deep ++ ") => void): void; cb(({ a }) => {});", .arrow_fn, 0, "({ a }: { a: { b: { c: { d: { e: { f: { g: { h: ...; }; }; }; }; }; }; }; }) => void");
+    const generic = "{ a: { b: { c: { d: { e: { f: { g: { h: T; }; }; }; }; }; }; }; }";
+    try expectNodeDisplay("declare function cb<T>(f: (x: " ++ generic ++ ") => void): T; cb(({ a }) => {});", .arrow_fn, 0, "({ a }: any) => void");
+}
+
+/// Checks the type of the last call in `decls` followed by `call`.
+fn expectCallDisplay(comptime decls: []const u8, comptime call: []const u8, expected: []const u8) !void {
+    @setEvalBranchQuota(100_000);
+    const src = decls ++ "\nlet result = " ++ call ++ ";";
+    try expectNodeDisplay(src, .call_expr, 0, expected);
+}
+
+test "binding patterns: callbacks passed to overloads take each candidate's types" {
+    const on =
+        \\declare function on(k: "a", f: (x: { p: number }) => void): 1;
+        \\declare function on(k: "b", f: (x: { q: string }) => void): 2;
+    ;
+    try expectCallDisplay(on, "on(\"b\", ({ q }) => q)", "2");
+    try expectCallDisplay(on, "on(\"b\", function ({ q }) {})", "2");
+    try expectCallDisplay(on, "on(\"b\", ({ q = 1 }) => {})", "2");
+    try expectCallDisplay(on, "on(\"b\", ({ q, ...r }) => {})", "2");
+    const arity =
+        \\declare function ar(f: (x: [string]) => void): 1;
+        \\declare function ar(f: (x: [number?]) => void, n: number): 2;
+    ;
+    try expectCallDisplay(arity, "ar(([b]) => {}, 1)", "2");
+    try expectCallDisplay(arity, "ar(([b, c = \"s\"]) => {})", "1");
+    const params =
+        \\declare function pr(f: (x: { p: number }, y: number) => void): 1;
+        \\declare function pr(f: (x: { q: string }) => void): 2;
+    ;
+    try expectCallDisplay(params, "pr(({ a: { b = 1 } }) => {})", "1");
+}
+
+test "binding patterns: callbacks passed to generic functions" {
+    const n = "declare function n<T>(f: (...args: T[]) => void): T;";
+    try expectCallDisplay(n, "n(({ a }, [b = 1]) => {})", "unknown");
+    const all = "declare function all<A extends any[]>(f: (...args: A) => void): A;";
+    try expectCallDisplay(all, "all(([b = 1]) => {})", "[any]");
+    const of = "declare function of<T>(f: (x: T) => string): T;";
+    try expectCallDisplay(of, "of(({ a }) => \"\")", "{ a: any; }");
+    const same = "declare function same<F>(f: F): F;";
+    try expectCallDisplay(same, "same(([b]) => {})", "([b]: [any]) => void");
+    const con = "declare function con<F extends (...a: any[]) => any>(f: F): F;";
+    try expectCallDisplay(con, "con(({ q, ...r }) => {})", "({ q, ...r }: any) => void");
+}
+
+test "binding patterns: an implied tuple fits the same optional tuple" {
+    const h =
+        \\function h([a, b = 1]) {}
+        \\declare const t: Parameters<typeof h>[0];
+        \\declare function f1(x: [any, number?]): "opt";
+        \\declare function f1(x: unknown): "unk";
+    ;
+    try expectCallDisplay(h, "f1(t)", "\"opt\"");
+    const take =
+        \\function s([a = 1]) {}
+        \\declare function take<U>(f: (x: U) => void): U;
+        \\declare function ov(x: [number?]): "opt";
+        \\declare function ov(x: any): "other";
+        \\declare function ro(x: readonly [number?]): "opt";
+        \\declare function ro(x: any): "other";
+        \\declare function lab(x: [a?: number]): "opt";
+        \\declare function lab(x: any): "other";
+        \\declare const fixed: readonly [number?];
+        \\declare const p: Parameters<typeof s>[0];
+    ;
+    try expectNodeDisplay(take ++ "\nov(take(s));", .call_expr, 1, "\"opt\"");
+    try expectNodeDisplay(take ++ "\nro(take(s));", .call_expr, 1, "\"opt\"");
+    try expectCallDisplay(take, "lab(p)", "\"opt\"");
+}
+
+test "overloads: answers of TypeScript 7.0.2" {
+    // `//=> T` is tsc's type for the declaration on that line. `//TODO` marks
+    // the ones that are still wrong; they are not checked.
+    const files = [_][]const u8{
+        @embedFile("testdata/overloads/01-array-literal-element.ts"),
+        @embedFile("testdata/overloads/02-type-parameter-target.ts"),
+        @embedFile("testdata/overloads/03-spread.ts"),
+        @embedFile("testdata/overloads/03b-rest-union.ts"),
+        @embedFile("testdata/overloads/04-undefined-void-null.ts"),
+        @embedFile("testdata/overloads/05-object-members.ts"),
+        @embedFile("testdata/overloads/06-pattern-callbacks.ts"),
+        @embedFile("testdata/overloads/07-goal.ts"),
+        @embedFile("testdata/overloads/08-patterns-in-calls.ts"),
+        @embedFile("testdata/overloads/09-tuples-arity-and-spread.ts"),
+        @embedFile("testdata/overloads/10-fewer-callback-parameters.ts"),
+    };
+    var failed: usize = 0;
+    for (files) |src| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.find(u8, line, " //=> ") orelse continue;
+            if (std.mem.find(u8, line, " //TODO") != null) continue;
+            const start = std.mem.findScalar(u8, line, ' ').? + 1;
+            const name = line[start..std.mem.findAnyPos(u8, line, start, " (").?];
+            var node = file.identNamed(name, 0);
+            if (std.mem.startsWith(u8, line, "let ")) {
+                const parent: NodeIndex = @fromBackingInt(@intCast(file.sem.parent_indices[node.toInt()]));
+                node = file.tree.nodeData(parent).rhs;
+            }
+            const shown = try file.checker.typeToString(file.checker.typeOf(node));
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, line[at + 6 ..], " "), shown)) continue;
+            std.debug.print("{s}\n  got {s}\n", .{ line, shown });
+            failed += 1;
+        }
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+test "binding patterns: malformed and deeply nested patterns" {
+    try expectNodeDisplay("function f([...r, a = 1]) {}", .identifier, 0, "([...r, a]: any) => void");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = try deepSource(arena.allocator(), "function f(", "[", 300, "a = 1", "] = []", ") {}");
+    var file: StackTestFile = undefined;
+    try file.init(arena.allocator(), src, null);
+    defer file.deinit();
+    _ = file.checker.typeOf(file.nth(.identifier, 0));
 }
 
 test "destructuring defaults: const assertions preserve literal types" {
@@ -37974,7 +38370,7 @@ test "destructuring defaults: const assertions preserve literal types" {
         "function f({ s = \"x\" as const, number: n = (<const>42), t = \"y\", m = 43 }) {} [f];",
         .array_literal,
         0,
-        "(({ s, number: n, t, m }: { s?: \"x\"; number?: 42; t?: string; m?: number; }) => void)[]",
+        "(({ s, number: n, t, m }: { s?: \"x\" | undefined; number?: 42 | undefined; t?: string | undefined; m?: number | undefined; }) => void)[]",
     );
     const array = "function f([s = \"x\" as const, n = 42 as const, t = \"y\", m = 43]) {}";
     for ([_][]const u8{ "\"x\"", "42", "string", "number" }, 1..) |expected, index|

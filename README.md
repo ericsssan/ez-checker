@@ -168,8 +168,8 @@ The reference is **TypeScript 7 (the Go compiler, "tsgo")** at `v7.0.2` (`1e4744
 
 | Metric (normalised: unions and intersections sorted) | Reference | Correct | Total | Rate |
 | --- | --- | --- | --- | --- |
-| All expression types | **tsgo v7.0.2** | 508,686 | 593,681 | **85.7%** |
-| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,490 | 334,917 | **91.5%** |
+| All expression types | **tsgo v7.0.2** | 508,897 | 593,681 | **85.7%** |
+| Primitive types (sub-metric) | **tsgo v7.0.2** | 306,520 | 334,917 | **91.5%** |
 | All expression types | tsc 6 (`7539c04d`) | 562,926 | 657,474 | 85.6% |
 | Primitive types (sub-metric) | tsc 6 (`7539c04d`) | 340,051 | 372,262 | 91.3% |
 

@@ -273,7 +273,10 @@ fn typeToStringInner(c: *Checker, id: TypeId, buf: *std.ArrayList(u8), depth: u8
             }
             if (t.name.len > 0) try buf.appendSlice(gpa, "readonly ");
             try buf.appendSlice(gpa, "[");
-            for (c.store.idsOf(t.list_data), 0..) |m, i| {
+            const elems = c.store.idsOf(t.list_data);
+            const has_rest = elems.len > 0 and c.store.get(elems[elems.len - 1]).kind == .rest_t;
+            const optional_end = elems.len - @intFromBool(has_rest);
+            for (elems, 0..) |m, i| {
                 if (i > 0) try buf.appendSlice(gpa, ", ");
                 const mt = c.store.get(m);
                 if (mt.kind == .rest_t) {
@@ -282,6 +285,13 @@ fn typeToStringInner(c: *Checker, id: TypeId, buf: *std.ArrayList(u8), depth: u8
                     if (inner_ids.len > 0) {
                         try typeToStringInner(c, inner_ids[0], buf, depth + 1);
                     }
+                } else if (i < optional_end and i + t.optional_elems >= optional_end) {
+                    const needs_parens = mt.alias_name.len == 0 and
+                        (mt.kind == .union_t or mt.kind == .intersection_t or mt.kind == .function_t);
+                    if (needs_parens) try buf.append(gpa, '(');
+                    try typeToStringInner(c, m, buf, depth + 1);
+                    if (needs_parens) try buf.append(gpa, ')');
+                    try buf.append(gpa, '?');
                 } else {
                     try typeToStringInner(c, m, buf, depth + 1);
                 }
