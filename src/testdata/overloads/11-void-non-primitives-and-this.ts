@@ -93,3 +93,9 @@ declare const ob: { o: 1 };
 let k42 = p(ob); //=> 0
 if (typeof ob !== "object") { ob; }
 let k43 = p(ob); //=> 0
+declare function assertString(x: unknown): asserts x is string;
+function fits(v: { length: number }, e: {}) {
+assertString(v); assertString(e);
+let k44 = p(v); //=> 1
+let k45 = p(e); //=> 1
+}

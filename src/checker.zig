@@ -17236,13 +17236,18 @@ pub const Checker = struct {
     }
 
     /// Whether `source` is `void` or an object, array, tuple or function type and
-    /// `target` a primitive or a literal, but not an enum member.
+    /// `target` a primitive or a literal, but not an enum member. An object type
+    /// only counts if it requires a member the primitive lacks: a `string` fits
+    /// `{ length: number }`, which TypeScript may have narrowed to it.
     fn isNonPrimitiveToPrimitive(self: *Checker, source: TypeId, target: TypeId) bool {
         const t = self.store.get(target);
         if (!isScalarPrimKind(t.kind) or t.enum_name.len > 0) return false;
         return switch (self.store.get(source).kind) {
             .void_t => self.store.get(source).display_name.len == 0, // not `maybeNeverVoid`
-            .object_t, .array_t, .readonly_array_t, .tuple_t, .function_t => true,
+            .object_t => for (self.store.propsOf(self.store.get(source).object_props)) |prop| {
+                if (!prop.optional and self.provenAbsent(target, .{ .member = prop.name }, 0)) break true;
+            } else false,
+            .array_t, .readonly_array_t, .tuple_t, .function_t => true,
             else => false,
         };
     }
@@ -38620,6 +38625,7 @@ test "assignability: void and non-primitives do not fit a primitive" {
         .{ "() => void", "string" },
         .{ "(...a: string[]) => void", "(a: number) => void" },
         .{ "{ a: 1 } | string[]", "string" },
+        .{ "{ length: number; a: 1 }", "string" },
         .{ "{ a: { b: 1 } | string[] }", "{ a: string }" },
     });
     try expectAssignability(.yes, &.{
@@ -38633,6 +38639,9 @@ test "assignability: void and non-primitives do not fit a primitive" {
         .{ "= (x: number) => {}", "(x: number) => undefined" },
         .{ "string | string[]", "string" },
         .{ "string | void", "string" },
+        .{ "{ length: number }", "string" },
+        .{ "{ trim(): string }", "\"a\"" },
+        .{ "{ a?: 1 }", "number" },
         .{ "(string | { a: 1 })[]", "string[]" },
         .{ "{ a: string | (() => void) }", "{ a: string }" },
         .{ "Exclude<string | { a: 1 }, object>", "string" },
