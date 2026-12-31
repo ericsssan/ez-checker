@@ -1492,6 +1492,12 @@ pub const Checker = struct {
     alias_expansion_depth: u8 = 0,
     /// Recursive instantiations made since `alias_expansions` was last empty.
     alias_expansion_count: u16 = 0,
+    /// Set by `parameterAssignable` and `pickOverload`: a non-primitive source
+    /// against a primitive target is undecided.
+    non_primitives_undecided: bool = false,
+    /// Set by `parameterAssignable`: `undefined` and `null` against a primitive
+    /// are undecided. Without `strictNullChecks` they fit any type.
+    nullish_undecided: bool = false,
 
     /// When > 0, resolveTypeRef returns type_param TypeIds for in-scope type parameters
     /// instead of resolving to their constraints.  Set during resolveFunctionType so
@@ -14080,6 +14086,7 @@ pub const Checker = struct {
         // TypeScript infers `any` as the return type. Use `any` as the initial
         // fallback; body inference or annotation will override it below.
         var ret_ty: TypeId = if (body_for_inference == .none) tymod.ID_ANY else tymod.ID_UNKNOWN;
+        var void_may_be_never = false;
         var predicate_param_idx: u16 = 0xFFFF;
         var predicate_target: TypeId = TypeId.none;
         var is_assertion: bool = false;
@@ -14159,6 +14166,7 @@ pub const Checker = struct {
                 };
             } else {
                 ret_ty = self.inferBlockReturn(body_for_inference);
+                void_may_be_never = ret_ty.eq(tymod.ID_VOID) and self.mayInferNever(body_for_inference);
             }
             // In non-strict mode with noImplicitAny off, null/undefined body-inferred
             // return types widen to any — TypeScript treats them as implicit any.
@@ -14214,6 +14222,7 @@ pub const Checker = struct {
             .predicate_target = predicate_target,
             .is_assertion = is_assertion,
             .rest_param_index = rest_idx,
+            .void_may_be_never = void_may_be_never,
         };
     }
 
@@ -15101,6 +15110,104 @@ pub const Checker = struct {
         const last_raw = self.ast_ref.extra_data[e - 1];
         const last: NodeIndex = @fromBackingInt(@intCast(last_raw));
         return !stmtGuaranteesReturn(self, last);
+    }
+
+    /// Whether TypeScript may give the function with this body, inferred as
+    /// `void` here, the return type `never`. It does so for a function expression,
+    /// an arrow function or an object literal's method whose end is unreachable.
+    fn mayInferNever(self: *Checker, body: NodeIndex) bool {
+        const parents = self.semantic.parent_indices;
+        const func = parents[body.toInt()];
+        if (func == @backingInt(NodeIndex.none)) return true;
+        switch (self.ast_ref.nodeTag(@fromBackingInt(@intCast(func)))) {
+            .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .getter_def => return false,
+            else => return self.endMayBeUnreachable(body, 0),
+        }
+    }
+
+    /// Whether control may not get past `stmt`. True when unsure. A `return` does
+    /// not count: a bare one makes the return type `void`.
+    fn endMayBeUnreachable(self: *Checker, stmt: NodeIndex, depth: u8) bool {
+        if (stmt == .none) return false;
+        if (depth > 32) return true;
+        const d = self.ast_ref.nodeData(stmt);
+        switch (self.ast_ref.nodeTag(stmt)) {
+            .block_stmt => {
+                const stmts = self.directRange(d.lhs, d.rhs) orelse return false;
+                for (stmts) |raw|
+                    if (self.endMayBeUnreachable(@fromBackingInt(@intCast(raw)), depth + 1)) return true;
+                return false;
+            },
+            .expression_stmt => return self.callMayNotReturn(d.lhs),
+            .if_stmt => return self.endMayBeUnreachable(d.rhs, depth + 1),
+            .if_else_stmt => {
+                const branches = self.ast_ref.extraData(ast.IfData, @backingInt(d.rhs));
+                return self.endMayBeUnreachable(branches.consequent, depth + 1) or
+                    self.endMayBeUnreachable(branches.alternate, depth + 1);
+            },
+            .while_stmt => return self.mayAlwaysHold(d.lhs),
+            .do_while_stmt => return self.mayAlwaysHold(d.rhs) or self.endMayBeUnreachable(d.lhs, depth + 1),
+            .for_stmt => {
+                const condition = self.ast_ref.extraData(ast.ForData, @backingInt(d.lhs)).condition;
+                return condition == .none or self.mayAlwaysHold(condition);
+            },
+            .return_stmt,
+            .for_in_stmt,
+            .for_of_stmt,
+            .empty_stmt,
+            .var_decl,
+            .let_decl,
+            .const_decl,
+            .fn_decl,
+            .async_fn_decl,
+            .generator_fn_decl,
+            .async_generator_fn_decl,
+            .class_decl,
+            => return false,
+            else => return true,
+        }
+    }
+
+    /// Whether a loop condition may be one TypeScript knows to be true. It only
+    /// looks at the literals `true` and `false`.
+    fn mayAlwaysHold(self: *Checker, condition: NodeIndex) bool {
+        return switch (self.ast_ref.nodeTag(condition)) {
+            .identifier, .member_expr, .computed_member_expr, .call_expr, .number_literal => false,
+            .less_than, .greater_than, .less_equal, .greater_equal, .equal, .not_equal, .strict_equal, .strict_not_equal => false,
+            else => true,
+        };
+    }
+
+    /// Whether `expr`, used as a statement, may be a call TypeScript knows never
+    /// returns. It needs a dotted name whose root is declared with its type.
+    fn callMayNotReturn(self: *Checker, expr: NodeIndex) bool {
+        var node = expr;
+        while (self.ast_ref.nodeTag(node) == .grouping_expr) node = self.ast_ref.nodeData(node).lhs;
+        if (self.ast_ref.nodeTag(node) == .sequence_expr) return true;
+        if (self.ast_ref.nodeTag(node) != .call_expr) return false;
+        const callee = self.ast_ref.nodeData(node).lhs;
+        var root = callee;
+        while (self.ast_ref.nodeTag(root) == .member_expr) root = self.ast_ref.nodeData(root).lhs;
+        if (self.ast_ref.nodeTag(root) != .identifier) return true;
+        const sym = self.symbolForIdentRef(root) orelse
+            return !std.mem.eql(u8, self.ast_ref.tokenText(self.ast_ref.nodeMainToken(root)), "console");
+        const decl = self.semantic.symbols.getDeclNode(sym);
+        const parents = self.semantic.parent_indices;
+        if (decl == .none or decl.toInt() >= parents.len) return true;
+        const parent = parents[decl.toInt()];
+        if (self.ast_ref.nodeTag(decl) != .identifier or parent == @backingInt(NodeIndex.none)) return true;
+        const owner: NodeIndex = @fromBackingInt(@intCast(parent));
+        const annotation = self.ast_ref.nodeData(decl).rhs;
+        return switch (self.ast_ref.nodeTag(owner)) {
+            .declarator => annotation != .none or self.ast_ref.nodeData(owner).rhs == .none,
+            .arrow_fn, .async_arrow_fn, .fn_expr, .async_fn_expr => annotation != .none,
+            .fn_decl, .async_fn_decl => {
+                const data = self.ast_ref.extraData(ast.FnData, @backingInt(self.ast_ref.nodeData(owner).lhs));
+                if (data.name != decl) return annotation != .none;
+                return callee != root or data.body == .none or data.return_type != .none;
+            },
+            else => true,
+        };
     }
 
     fn stmtGuaranteesReturn(self: *Checker, stmt: NodeIndex) bool {
@@ -17078,6 +17185,119 @@ pub const Checker = struct {
         return result;
     }
 
+    /// Whether `source` is `void` or an object, array, tuple or function type and
+    /// `target` a primitive or a literal, but not an enum member.
+    fn isNonPrimitiveToPrimitive(self: *Checker, source: TypeId, target: TypeId) bool {
+        if (self.non_primitives_undecided) return false;
+        const t = self.store.get(target);
+        if (!isScalarPrimKind(t.kind) or t.enum_name.len > 0) return false;
+        return switch (self.store.get(source).kind) {
+            .void_t, .object_t, .array_t, .readonly_array_t, .tuple_t, .function_t => true,
+            else => false,
+        };
+    }
+
+    /// Parameters are compared contravariantly, the return type covariantly.
+    fn signatureAssignable(self: *Checker, s_sig: tymod.Signature, t_sig: tymod.Signature, depth: u8) AssignResult {
+        // `this` is not a parameter the caller passes.
+        const s_this = self.hasThisParam(s_sig);
+        const t_this = self.hasThisParam(t_sig);
+        const s_all = self.store.signatureParamsOf(s_sig);
+        const t_all = self.store.signatureParamsOf(t_sig);
+        const s_params = s_all[@intFromBool(s_this)..];
+        const t_params = t_all[@intFromBool(t_this)..];
+        const s_rest = restIndex(s_sig, s_this);
+        const t_rest = restIndex(t_sig, t_this);
+        // A callback may take fewer parameters than it is given. A rest
+        // parameter or a constructor is still turned down here.
+        const past_rest = s_rest != null and t_params.len > s_params.len;
+        if (t_all.len > s_all.len and
+            (past_rest or s_sig.is_construct != t_sig.is_construct)) return .no;
+        var any_unknown = past_rest;
+        if (s_this and t_this) switch (self.thisAssignable(s_all[0], t_all[0], depth + 1)) {
+            .yes => {},
+            .no => return .no,
+            .unknown => any_unknown = true,
+        };
+        const shared = @min(s_params.len, t_params.len);
+        for (t_params[0..shared], s_params[0..shared], 0..) |tp, sp, i| {
+            const t_is_rest = t_rest == i;
+            const s_is_rest = s_rest == i;
+            // A rest parameter against an ordinary one: compare one element.
+            const from = if (t_is_rest and !s_is_rest) self.restElement(tp) else tp;
+            const to = if (s_is_rest and !t_is_rest) self.restElement(sp) else sp;
+            if (from == null or to == null) {
+                any_unknown = true;
+                continue;
+            }
+            const aligned = s_this == t_this and s_is_rest == t_is_rest;
+            switch (self.parameterAssignable(from.?, to.?, aligned, depth + 1)) {
+                .yes => {},
+                .no => return .no,
+                .unknown => any_unknown = true,
+            }
+        }
+        switch (self.structuralAssignable(s_sig.return_type, t_sig.return_type, depth + 1)) {
+            .yes => {},
+            .no => if (s_sig.void_may_be_never and !t_sig.return_type.eq(tymod.ID_NEVER)) {
+                any_unknown = true;
+            } else return .no,
+            .unknown => any_unknown = true,
+        }
+        return if (any_unknown) .unknown else .yes;
+    }
+
+    /// Whether an argument of type `from` fits a parameter of type `to`. A method
+    /// also accepts the reverse, and a signature does not record that it is one.
+    /// So where only the reverse fits, neither a non-primitive given to a
+    /// primitive nor a pair that is not `aligned` (one side has a `this` or a
+    /// rest parameter) is a `.no`.
+    fn parameterAssignable(self: *Checker, from: TypeId, to: TypeId, aligned: bool, depth: u8) AssignResult {
+        const outer_nullish = self.nullish_undecided;
+        defer self.nullish_undecided = outer_nullish;
+        if (!aligned and !self.checker_opts.strict_null_checks) self.nullish_undecided = true;
+        const result = self.structuralAssignable(from, to, depth);
+        if (result != .no) return result;
+        if (self.structuralAssignable(to, from, depth) == .no) return .no;
+        if (!aligned) return .unknown;
+        const outer = self.non_primitives_undecided;
+        defer self.non_primitives_undecided = outer;
+        self.non_primitives_undecided = true;
+        return self.structuralAssignable(from, to, depth);
+    }
+
+    /// The `this` types of two signatures. Methods compare them in either
+    /// direction, function types only from target to source, and a signature does
+    /// not record which it is. So only a mismatch in both directions is a `.no`.
+    fn thisAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
+        if (self.store.get(source).kind == .void_t) return .yes;
+        if (self.containsTypeParam(source) or self.containsTypeParam(target)) return .unknown;
+        const down = self.structuralAssignable(target, source, depth);
+        if (down != .no) return down;
+        return if (self.structuralAssignable(source, target, depth) == .no) .no else .unknown;
+    }
+
+    fn hasThisParam(self: *Checker, sig: tymod.Signature) bool {
+        const names = self.store.signatureParamNamesOf(sig);
+        return names.len > 0 and std.mem.eql(u8, names[0], "this");
+    }
+
+    /// The position of the rest parameter, not counting a `this` parameter.
+    fn restIndex(sig: tymod.Signature, has_this: bool) ?usize {
+        if (sig.rest_param_index == 0xFFFF) return null;
+        return sig.rest_param_index - @intFromBool(has_this);
+    }
+
+    /// The type of each argument a rest parameter of type `rest` takes. Null for
+    /// a tuple or union, whose elements differ by position.
+    fn restElement(self: *Checker, rest: TypeId) ?TypeId {
+        return switch (self.store.get(rest).kind) {
+            .any => rest,
+            .array_t, .readonly_array_t => self.elementTypeOf(rest),
+            else => null,
+        };
+    }
+
     fn structuralAssignable(self: *Checker, source: TypeId, target: TypeId, depth: u8) AssignResult {
         if (source.eq(target)) return .yes;
         if (tymod.isAny(&self.store, target) or tymod.isAny(&self.store, source)) return .yes;
@@ -17125,13 +17345,15 @@ pub const Checker = struct {
         if (s.kind == .type_param) {
             const cs = self.store.idsOf(s.list_data);
             if (cs.len == 0) return .no; // unconstrained
+            if (self.isNonPrimitiveToPrimitive(cs[0], target)) return .unknown;
             return self.structuralAssignable(cs[0], target, depth + 1);
         }
         // Strict-null: `undefined`/`null` are not assignable to a scalar
         // primitive (and vice versa) — `string | undefined as string` narrows
         // unsafely. (`undefined → void` and the eq case are handled above/below.)
-        if ((s.kind == .undefined_t or s.kind == .null_t) and isScalarPrimKind(t.kind)) return .no;
-        if ((t.kind == .undefined_t or t.kind == .null_t) and isScalarPrimKind(s.kind)) return .no;
+        if (((s.kind == .undefined_t or s.kind == .null_t) and isScalarPrimKind(t.kind)) or
+            ((t.kind == .undefined_t or t.kind == .null_t) and isScalarPrimKind(s.kind)))
+            return if (self.nullish_undecided) .unknown else .no;
         // Union source: EVERY member assignable to target (check before
         // union-target so a union→union compares each source member, not the
         // whole union against each target member).
@@ -17147,17 +17369,27 @@ pub const Checker = struct {
         // Union target: assignable to ANY member.
         if (t.kind == .union_t) {
             var any_unknown = false;
+            var primitive_no = false;
+            var other_no = false;
             for (self.store.idsOf(t.list_data)) |m| switch (self.structuralAssignable(source, m, depth + 1)) {
                 .yes => return .yes,
                 .unknown => any_unknown = true,
-                .no => {},
+                .no => if (self.isNonPrimitiveToPrimitive(source, m)) {
+                    primitive_no = true;
+                } else {
+                    other_no = true;
+                },
             };
+            // `["a"]` is a `string[]` here, but TypeScript types it from the
+            // target, so it fits `string | "a"[]`.
+            if (primitive_no and other_no and s.kind != .void_t) return .unknown;
             return if (any_unknown) .unknown else .no;
         }
-        // Intersection target: assignable to EVERY member.
+        // Intersection target: assignable to EVERY member. A primitive member may
+        // be a brand's base (`string & { b: 1 }`), which decides nothing here.
         if (t.kind == .intersection_t) {
             var any_unknown = false;
-            for (self.store.idsOf(t.list_data)) |m| switch (self.structuralAssignable(source, m, depth + 1)) {
+            for (self.store.idsOf(t.list_data)) |m| switch (if (self.isNonPrimitiveToPrimitive(source, m)) .unknown else self.structuralAssignable(source, m, depth + 1)) {
                 .yes => {},
                 .no => return .no,
                 .unknown => any_unknown = true,
@@ -17167,7 +17399,7 @@ pub const Checker = struct {
         // Intersection source: ANY member assignable is enough.
         if (s.kind == .intersection_t) {
             var any_unknown = false;
-            for (self.store.idsOf(s.list_data)) |m| switch (self.structuralAssignable(m, target, depth + 1)) {
+            for (self.store.idsOf(s.list_data)) |m| switch (if (self.isNonPrimitiveToPrimitive(m, target)) .unknown else self.structuralAssignable(m, target, depth + 1)) {
                 .yes => return .yes,
                 .unknown => any_unknown = true,
                 .no => {},
@@ -17298,34 +17530,23 @@ pub const Checker = struct {
         // is unsafe). The reverse — a function value as `Function` — is fine and
         // left to the type_ref path / unknown.
         if (s.kind == .type_ref and std.mem.eql(u8, s.name, "Function") and t.kind == .function_t) return .no;
-        // Function variance: arity + param contravariance + return covariance.
         if (s.kind == .function_t and t.kind == .function_t) {
             const s_sigs = self.store.signaturesOf(s.signatures);
             const t_sigs = self.store.signaturesOf(t.signatures);
             if (s_sigs.len == 0 or t_sigs.len == 0) return .unknown;
-            const s_params = self.store.signatureParamsOf(s_sigs[0]);
-            const t_params = self.store.signatureParamsOf(t_sigs[0]);
-            // A callback may take fewer parameters than it is given. A rest
-            // parameter or a constructor is still turned down here.
-            if (t_params.len > s_params.len and
-                (s_sigs[0].rest_param_index != 0xFFFF or s_sigs[0].is_construct != t_sigs[0].is_construct)) return .no;
-            const shared = @min(s_params.len, t_params.len);
-            var any_unknown = false;
-            for (t_params[0..shared], s_params[0..shared]) |tp, sp| switch (self.structuralAssignable(tp, sp, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
+            // Any overload of the source may be the one that fits.
+            var result: AssignResult = .no;
+            for (s_sigs) |s_sig| switch (self.signatureAssignable(s_sig, t_sigs[0], depth)) {
+                .yes => return .yes,
+                .unknown => result = .unknown,
+                .no => {},
             };
-            switch (self.structuralAssignable(s_sigs[0].return_type, t_sigs[0].return_type, depth + 1)) {
-                .yes => {},
-                .no => return .no,
-                .unknown => any_unknown = true,
-            }
-            return if (any_unknown) .unknown else .yes;
+            return result;
         }
+        if (self.isNonPrimitiveToPrimitive(source, target)) return .no;
         // Two distinct SCALAR primitives (number vs string, boolean vs literal,
-        // …) are confidently NOT assignable.  Everything else (object↔primitive,
-        // type_ref↔object, null/undefined/void edges) stays unknown → FP-safe.
+        // …) are confidently NOT assignable.  Everything else (type_ref↔object,
+        // null/undefined edges) stays unknown → FP-safe.
         if (isScalarPrimKind(s.kind) and isScalarPrimKind(t.kind)) return .no;
         return .unknown;
     }
@@ -19919,8 +20140,8 @@ pub const Checker = struct {
         return sigs[0].predicate_param_index != 0xFFFF and sigs[0].predicate_target != .none;
     }
 
-    fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
-        if (sigs.len <= 1) return 0;
+    /// The first signature that does not refuse any of the arguments.
+    fn firstAcceptingOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
         outer: for (sigs, 0..) |sig, si| {
             const params = self.store.signatureParamsOf(sig);
             // A rest parameter (`(...items: T[])`) accepts any number of
@@ -19953,6 +20174,19 @@ pub const Checker = struct {
                 if (self.structuralAssignable(arg_ty, param_ty, 0) == .no) continue :outer;
             }
             return si;
+        }
+        return null;
+    }
+
+    fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
+        if (sigs.len <= 1) return 0;
+        if (self.firstAcceptingOverload(sigs, arg_types)) |si| return si;
+        // An array literal or a callback is typed without the parameter's type, so
+        // it can be refused by the overload it fits. Leave those undecided.
+        if (!self.non_primitives_undecided) {
+            self.non_primitives_undecided = true;
+            defer self.non_primitives_undecided = false;
+            if (self.firstAcceptingOverload(sigs, arg_types)) |si| return si;
         }
         // Fallback: no overload matched.  Use a signature as the best-effort
         // result, but NEVER a type-guard overload (`<S extends T>(p: (v) => v is S)
@@ -38311,6 +38545,117 @@ test "binding patterns: an implied tuple fits the same optional tuple" {
     try expectCallDisplay(take, "lab(p)", "\"opt\"");
 }
 
+const AssignCase = struct { []const u8, []const u8 };
+
+/// Checks the answer for each source and target. A source `= expr` is the type of
+/// that expression.
+fn expectAssignability(expected: Checker.AssignResult, cases: []const AssignCase) !void {
+    const shared =
+        \\interface Win { w: number }
+        \\enum E { A, B }
+        \\type Brand = string & { b: 1 };
+        \\declare function fail(): never;
+        \\
+    ;
+    var failed: usize = 0;
+    for (cases) |case| {
+        const source, const target = case;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const src = try std.fmt.allocPrint(arena.allocator(), "{s}{s} s{s}{s};\ndeclare const t: {s};", .{
+            shared,
+            if (source[0] == '=') "const" else "declare const",
+            if (source[0] == '=') " " else ": ",
+            source,
+            target,
+        });
+        var file: StackTestFile = undefined;
+        try file.init(arena.allocator(), src, null);
+        defer file.deinit();
+        const c = &file.checker;
+        const got = c.structuralAssignablePub(c.typeOf(file.identNamed("s", 0)), c.typeOf(file.identNamed("t", 0)));
+        if (got == expected) continue;
+        std.debug.print("{s} to {s}: {t}, expected {t}\n", .{ source, target, got, expected });
+        failed += 1;
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+test "assignability: void and non-primitives do not fit a primitive" {
+    try expectAssignability(.no, &.{
+        .{ "() => void", "(a: number) => string" },
+        .{ "() => void", "() => number" },
+        .{ "() => void", "() => boolean" },
+        .{ "() => void", "() => bigint" },
+        .{ "() => void", "() => symbol" },
+        .{ "() => void", "() => \"a\"" },
+        .{ "= (x: number) => {}", "(x: number) => string" },
+        .{ "= async () => {}", "() => Promise<string>" },
+        .{ "[{ a: 1 }]", "[string, number?]" },
+        .{ "{ a: 1 }", "string | number" },
+        .{ "number[]", "string" },
+        .{ "readonly number[]", "1" },
+        .{ "() => void", "string" },
+        .{ "(...a: string[]) => void", "(a: number) => void" },
+    });
+    try expectAssignability(.yes, &.{
+        .{ "= () => { throw new Error(); }", "() => string" },
+        .{ "(a: string) => void", "(...a: string[]) => void" },
+        .{ "(a: string[]) => void", "(...a: string[][]) => void" },
+    });
+    try expectAssignability(.unknown, &.{
+        .{ "() => string", "() => void" },
+        .{ "() => { a: 1 }", "() => void" },
+        .{ "= (x: number) => {}", "(x: number) => undefined" },
+        .{ "{ b: 1 }", "Brand" },
+        .{ "Brand", "number" },
+        .{ "{ a: 1 }", "E" },
+        .{ "Win", "string" },
+        .{ "= [\"a\"]", "string | \"a\"[]" },
+        .{ "{ m(x: string): void }", "{ m(x: string | { a: 1 }): void }" },
+    });
+}
+
+test "assignability: an inferred void that may be never stays undecided" {
+    try expectAssignability(.unknown, &.{
+        .{ "= () => { fail(); }", "() => string" },
+        .{ "= () => { fail(), 1; }", "() => string" },
+        .{ "= async () => { fail(); }", "() => Promise<string>" },
+        .{ "= () => { while (true) {} }", "() => string" },
+        .{ "= () => { for (;;) {} }", "() => string" },
+        .{ "= () => { do {} while (true); }", "() => string" },
+        .{ "= () => { try { throw 1; } finally {} }", "() => string" },
+        .{ "= (cb: () => never) => { cb(); }", "(cb: () => never) => string" },
+        .{ "= { m() { fail(); } }", "{ m(): string }" },
+    });
+    try expectAssignability(.no, &.{
+        .{ "= () => { console.log(1); }", "() => string" },
+        .{ "= (cb) => { cb(); }", "(cb: () => void) => string" },
+        .{ "= (n: number) => { while (n > 1) n--; }", "(n: number) => string" },
+        .{ "= (n: number) => { if (n) return; n++; }", "(n: number) => string" },
+    });
+}
+
+test "assignability: a this parameter is not compared with a parameter" {
+    try expectAssignability(.no, &.{
+        .{ "(a: string) => void", "(this: Win, a: number) => void" },
+        .{ "(this: Win, a: string) => void", "(a: number) => void" },
+        .{ "(this: number) => void", "(this: string) => void" },
+    });
+    try expectAssignability(.yes, &.{
+        .{ "(a: number) => void", "(this: Win, a: number) => void" },
+        .{ "(this: Win, a: number) => void", "(a: number) => void" },
+        .{ "(this: void, a: number) => void", "(this: Win, a: number) => void" },
+        .{ "(...a: number[]) => void", "(this: Win, a: number) => void" },
+    });
+    try expectAssignability(.unknown, &.{
+        .{ "(this: { a: 1; b: 1 }) => void", "(this: { a: 1 }) => void" },
+        .{ "<T>(this: T) => void", "(this: Win) => void" },
+        .{ "{ m(this: Win, a: 1): void }", "{ m(a: number): void }" },
+        .{ "(this: Win, ...a: number[]) => void", "(a: number, b: number) => void" },
+    });
+}
+
 test "overloads: answers of TypeScript 7.0.2" {
     // `//=> T` is tsc's type for the declaration on that line. `//TODO` marks
     // the ones that are still wrong; they are not checked.
@@ -38326,6 +38671,7 @@ test "overloads: answers of TypeScript 7.0.2" {
         @embedFile("testdata/overloads/08-patterns-in-calls.ts"),
         @embedFile("testdata/overloads/09-tuples-arity-and-spread.ts"),
         @embedFile("testdata/overloads/10-fewer-callback-parameters.ts"),
+        @embedFile("testdata/overloads/11-void-non-primitives-and-this.ts"),
     };
     var failed: usize = 0;
     for (files) |src| {
