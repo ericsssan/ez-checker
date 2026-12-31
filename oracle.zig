@@ -942,6 +942,12 @@ fn snapJoinKey(aa: std.mem.Allocator, seen: *std.StringHashMap(u32), f: []const 
     return std.fmt.allocPrint(aa, "{s}\t#{d}", .{ base, gop.value_ptr.* });
 }
 
+/// ez had no answer (any, unknown or error) and now has a wrong one. "Net
+/// correct" does not move for these, so the diff counts them on their own.
+fn gapToWrong(before: []const u8, after: []const u8) bool {
+    return std.mem.eql(u8, before, "gap") and std.mem.eql(u8, after, "wrong");
+}
+
 fn runDiff(io: std.Io, gpa: std.mem.Allocator, before_path: []const u8, after_path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -984,6 +990,7 @@ fn runDiff(io: std.Io, gpa: std.mem.Allocator, before_path: []const u8, after_pa
     const TransVal = struct { count: u64 = 0, ex: ?Example = null };
     var trans_map = std.HashMap(TransKey, TransVal, TransKeyCtx, 80).init(aa);
 
+    var wrong_changed: u64 = 0;
     var new_count: u64 = 0;
     var matched_count: u64 = 0;
     var after_count: u64 = 0;
@@ -1008,6 +1015,8 @@ fn runDiff(io: std.Io, gpa: std.mem.Allocator, before_path: []const u8, after_pa
                     gop.value_ptr.* = .{};
                 }
                 gop.value_ptr.count += 1;
+                if (std.mem.eql(u8, br.outcome, "wrong") and std.mem.eql(u8, f[6], "wrong") and
+                    !std.mem.eql(u8, br.got, f[5])) wrong_changed += 1;
                 if (gop.value_ptr.ex == null) {
                     gop.value_ptr.ex = .{ .file = f[0], .expr = f[3], .want = f[4], .before_got = br.got, .after_got = f[5] };
                 }
@@ -1045,24 +1054,28 @@ fn runDiff(io: std.Io, gpa: std.mem.Allocator, before_path: []const u8, after_pa
 
     var correct_gain: i64 = 0;
     var correct_loss: i64 = 0;
+    var new_wrong: u64 = 0;
     for (list.items) |t| {
         const same = std.mem.eql(u8, t.before, t.after);
         const to_ok = !same and std.mem.eql(u8, t.after, "correct");
         const from_ok = !same and std.mem.eql(u8, t.before, "correct");
-        const marker: []const u8 = if (to_ok) "  ++ gain" else if (from_ok) "  -- REGRESSION" else "";
+        const marker: []const u8 = if (to_ok) "  ++ gain" else if (from_ok) "  -- REGRESSION" else if (gapToWrong(t.before, t.after)) "  -- NEW WRONG" else "";
         std.debug.print("    {s:>10} → {s:<12}  {d:>8}{s}\n", .{ t.before, t.after, t.count, marker });
         if (to_ok) correct_gain += @intCast(t.count);
         if (from_ok) correct_loss += @intCast(t.count);
+        if (gapToWrong(t.before, t.after)) new_wrong += t.count;
     }
 
     const net: i64 = correct_gain - correct_loss;
     std.debug.print("\n  Net correct: {s}{d}  (gain={d} loss={d})\n", .{
         if (net >= 0) @as([]const u8, "+") else "", net, correct_gain, correct_loss,
     });
+    std.debug.print("  Gap to wrong: {d}   wrong to another wrong: {d}\n", .{ new_wrong, wrong_changed });
 
     for (list.items) |t| {
         if (std.mem.eql(u8, t.before, t.after)) continue;
-        const interesting = std.mem.eql(u8, t.after, "correct") or std.mem.eql(u8, t.before, "correct");
+        const interesting = std.mem.eql(u8, t.after, "correct") or std.mem.eql(u8, t.before, "correct") or
+            gapToWrong(t.before, t.after);
         if (!interesting) continue;
         const ex = t.ex orelse continue;
         std.debug.print("\n  e.g. {s}→{s}  file={s}  `{s}`\n    want:   {s}\n    before: {s}\n    after:  {s}\n", .{
