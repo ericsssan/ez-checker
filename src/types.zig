@@ -1362,6 +1362,8 @@ pub fn isAssignableTo(store: *const TypeStore, source: TypeId, target: TypeId) b
     if (isAny(store, source) or isAny(store, target)) return true;
     const s = store.get(source);
     if (s.kind == .never) return true;
+    // A `void` that may be `never` has its own id.
+    if (s.kind == .void_t and store.get(target).kind == .void_t) return true;
     // Union source: every member must be assignable to target.
     if (s.kind == .union_t) {
         for (store.idsOf(s.list_data)) |m| {

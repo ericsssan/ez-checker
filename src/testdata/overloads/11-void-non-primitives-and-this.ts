@@ -109,3 +109,9 @@ declare const direct: () => Error extends Error ? never : void;
 let k48 = vs(direct); //=> 1
 declare const o: { pair: { 0: string } };
 let k49 = typeof o.pair === "string" ? p(o.pair) : 1; //=> 1
+type D<T> = T extends Error ? never : void;
+declare const dn: D<number> | number;
+let k50 = dn ? dn + 1 : 0; //=> number
+declare const da: D<number> | { a: number };
+let k51 = da ? fail() : [da]; //=> void[]
+let k52 = [dn, vf()]; //=> (void | number)[]

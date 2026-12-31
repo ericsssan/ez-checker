@@ -8374,7 +8374,7 @@ pub const Checker = struct {
             }
             const mt = self.store.get(m);
             const is_falsy_literal = m.eq(tymod.ID_NULL) or
-                m.eq(tymod.ID_UNDEFINED) or m.eq(tymod.ID_VOID) or
+                m.eq(tymod.ID_UNDEFINED) or mt.kind == .void_t or
                 (mt.kind == .number_literal and mt.literal_value.number == 0) or
                 (mt.kind == .string_literal and mt.literal_value.string.len == 0) or
                 (mt.kind == .boolean_literal and !mt.literal_value.boolean);
@@ -8772,7 +8772,7 @@ pub const Checker = struct {
         return switch (kind) {
             .null_t => id.eq(tymod.ID_NULL),
             .undefined_t => id.eq(tymod.ID_UNDEFINED) or k == .void_t,
-            .void_t => id.eq(tymod.ID_VOID),
+            .void_t => k == .void_t,
             .string => id.eq(tymod.ID_STRING),
             .number => id.eq(tymod.ID_NUMBER),
             .boolean => id.eq(tymod.ID_BOOLEAN),
@@ -14165,7 +14165,7 @@ pub const Checker = struct {
                 };
             } else {
                 ret_ty = self.inferBlockReturn(body_for_inference);
-                void_may_be_never = ret_ty.eq(tymod.ID_VOID) and self.mayInferNever(body_for_inference);
+                void_may_be_never = self.isVoid(ret_ty) and self.mayInferNever(body_for_inference);
             }
             // In non-strict mode with noImplicitAny off, null/undefined body-inferred
             // return types widen to any — TypeScript treats them as implicit any.
@@ -16209,8 +16209,8 @@ pub const Checker = struct {
     fn eitherBranch(self: *Checker, a: TypeId, b: TypeId) TypeId {
         if (a.eq(b)) return a;
         // The union drops the `never`.
-        if ((a.eq(tymod.ID_NEVER) and b.eq(tymod.ID_VOID)) or
-            (a.eq(tymod.ID_VOID) and b.eq(tymod.ID_NEVER))) return self.maybeNeverVoid();
+        if ((a.eq(tymod.ID_NEVER) and self.isVoid(b)) or
+            (self.isVoid(a) and b.eq(tymod.ID_NEVER))) return self.maybeNeverVoid();
         return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
     }
 
@@ -20242,11 +20242,16 @@ pub const Checker = struct {
 
     /// The return type of `sig` where it is taken out of the signature.
     fn maybeNeverReturn(self: *Checker, sig: tymod.Signature) TypeId {
-        return if (sig.void_may_be_never and sig.return_type.eq(tymod.ID_VOID)) self.maybeNeverVoid() else sig.return_type;
+        return if (sig.void_may_be_never and self.isVoid(sig.return_type)) self.maybeNeverVoid() else sig.return_type;
     }
 
-    /// A `void` that may be `never` in TypeScript. Only its tag tells it from
-    /// `ID_VOID`.
+    /// Whether `id` is `void`, also the one from `maybeNeverVoid`.
+    fn isVoid(self: *Checker, id: TypeId) bool {
+        return self.store.get(id).kind == .void_t;
+    }
+
+    /// A `void` that may be `never` in TypeScript. It has its own id, so ask
+    /// `isVoid` instead of comparing with `ID_VOID`.
     fn maybeNeverVoid(self: *Checker) TypeId {
         return self.store.add(.{ .kind = .void_t, .display_name = "void" }) catch tymod.ID_UNKNOWN;
     }
@@ -23384,7 +23389,7 @@ pub const Checker = struct {
         if (t.kind != .union_t) return ty;
         const members = self.store.idsOf(t.list_data);
         var has_void = false;
-        for (members) |m| if (m.eq(tymod.ID_VOID)) {
+        for (members) |m| if (self.isVoid(m)) {
             has_void = true;
             break;
         };
@@ -30251,7 +30256,7 @@ pub const Checker = struct {
         var buf: [16]TypeId = undefined;
         var n: usize = 0;
         for (self.store.idsOf(t.list_data)) |m| {
-            if (m.eq(tymod.ID_NULL) or m.eq(tymod.ID_UNDEFINED) or m.eq(tymod.ID_VOID)) continue;
+            if (m.eq(tymod.ID_NULL) or m.eq(tymod.ID_UNDEFINED) or self.isVoid(m)) continue;
             if (n >= buf.len) return ty;
             buf[n] = m;
             n += 1;
