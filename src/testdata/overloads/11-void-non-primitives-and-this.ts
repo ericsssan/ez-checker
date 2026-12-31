@@ -99,3 +99,13 @@ assertString(v); assertString(e);
 let k44 = p(v); //=> 1
 let k45 = p(e); //=> 1
 }
+declare function hv<T>(x: T): T extends Error ? never : void;
+function rej() { return hv(new Error()); }
+let k46 = vs(rej); //=> 1
+type Fail<T> = T extends Error ? never : void;
+declare const rejs: () => Fail<Error>;
+let k47 = vs(rejs); //=> 1
+declare const direct: () => Error extends Error ? never : void;
+let k48 = vs(direct); //=> 1
+declare const o: { pair: { 0: string } };
+let k49 = typeof o.pair === "string" ? p(o.pair) : 1; //=> 1

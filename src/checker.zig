@@ -16200,9 +16200,18 @@ pub const Checker = struct {
             .unknown => {
                 const a = self.resolveTypeNode(true_node);
                 const b = self.resolveTypeNode(false_node);
-                return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+                return self.eitherBranch(a, b);
             },
         }
+    }
+
+    /// The type of a conditional type that may pick either branch.
+    fn eitherBranch(self: *Checker, a: TypeId, b: TypeId) TypeId {
+        if (a.eq(b)) return a;
+        // The union drops the `never`.
+        if ((a.eq(tymod.ID_NEVER) and b.eq(tymod.ID_VOID)) or
+            (a.eq(tymod.ID_VOID) and b.eq(tymod.ID_NEVER))) return self.maybeNeverVoid();
+        return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
     }
 
     /// Resolve a type node with an active type-param substitution map.
@@ -16522,8 +16531,7 @@ pub const Checker = struct {
                     break :blk self.resolveTypeNodeWithSubst(true_node, mk[0..nm], mv[0..nm]);
                 };
                 const b = self.resolveTypeNodeWithSubst(false_node, keys, vals);
-                if (a.eq(b)) return a;
-                return self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+                return self.eitherBranch(a, b);
             },
         }
     }
@@ -16818,8 +16826,7 @@ pub const Checker = struct {
                     };
                     if (false_once == null) false_once = self.resolveTypeNodeWithSubst(false_node, keys, vals);
                     const b = false_once.?;
-                    if (a.eq(b)) break :blk a;
-                    break :blk self.store.unionOf(&.{ a, b }) catch tymod.ID_UNKNOWN;
+                    break :blk self.eitherBranch(a, b);
                 },
             };
             result_buf[n_results] = branch_ty;
@@ -17238,13 +17245,16 @@ pub const Checker = struct {
     /// Whether `source` is `void` or an object, array, tuple or function type and
     /// `target` a primitive or a literal, but not an enum member. An object type
     /// only counts if it requires a member the primitive lacks: a `string` fits
-    /// `{ length: number }`, which TypeScript may have narrowed to it.
+    /// `{ length: number }` and `{ 0: string }`, which TypeScript may have
+    /// narrowed to it.
     fn isNonPrimitiveToPrimitive(self: *Checker, source: TypeId, target: TypeId) bool {
         const t = self.store.get(target);
         if (!isScalarPrimKind(t.kind) or t.enum_name.len > 0) return false;
         return switch (self.store.get(source).kind) {
             .void_t => self.store.get(source).display_name.len == 0, // not `maybeNeverVoid`
             .object_t => for (self.store.propsOf(self.store.get(source).object_props)) |prop| {
+                const is_index = prop.name.len > 0 and std.mem.findNone(u8, prop.name, "0123456789") == null;
+                if (is_index and (t.kind == .string or t.kind == .string_literal)) continue;
                 if (!prop.optional and self.provenAbsent(target, .{ .member = prop.name }, 0)) break true;
             } else false,
             .array_t, .readonly_array_t, .tuple_t, .function_t => true,
@@ -38626,6 +38636,8 @@ test "assignability: void and non-primitives do not fit a primitive" {
         .{ "(...a: string[]) => void", "(a: number) => void" },
         .{ "{ a: 1 } | string[]", "string" },
         .{ "{ length: number; a: 1 }", "string" },
+        .{ "{ 0: string; a: 1 }", "string" },
+        .{ "{ 0: string }", "number" },
         .{ "{ a: { b: 1 } | string[] }", "{ a: string }" },
     });
     try expectAssignability(.yes, &.{
@@ -38641,6 +38653,7 @@ test "assignability: void and non-primitives do not fit a primitive" {
         .{ "string | void", "string" },
         .{ "{ length: number }", "string" },
         .{ "{ trim(): string }", "\"a\"" },
+        .{ "{ 0: string }", "string" },
         .{ "{ a?: 1 }", "number" },
         .{ "(string | { a: 1 })[]", "string[]" },
         .{ "{ a: string | (() => void) }", "{ a: string }" },
