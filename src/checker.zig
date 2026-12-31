@@ -20171,8 +20171,29 @@ pub const Checker = struct {
         return sigs[0].predicate_param_index != 0xFFFF and sigs[0].predicate_target != .none;
     }
 
+    /// Whether `source`, a function without overloads, has fewer parameters than
+    /// `target` requires. `this` does not count.
+    fn takesFewerParams(self: *Checker, source: TypeId, target: TypeId) bool {
+        const s = self.store.get(source);
+        const t = self.store.get(target);
+        if (s.kind != .function_t or t.kind != .function_t or s.signatures.len() != 1) return false;
+        const s_sig = self.store.signaturesOf(s.signatures)[0];
+        const t_sig = self.store.signaturesOf(t.signatures)[0];
+        const first = @intFromBool(self.hasThisParam(t_sig));
+        var required: usize = 0;
+        for (self.store.signatureParamOptionalsOf(t_sig), 0..) |optional, i| {
+            if (i >= first and !optional and i != t_sig.rest_param_index) required += 1;
+        }
+        return self.store.signatureParamsOf(s_sig).len - @intFromBool(self.hasThisParam(s_sig)) < required;
+    }
+
     fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
         if (sigs.len <= 1) return 0;
+        // Whether an overload has a type parameter in its return type. It is not
+        // inferred here, so a callback with fewer parameters would pick that
+        // overload (`S[]` from `filter`), or an earlier one in place of it
+        // (`reduce` with a seed). Only looked up for such a callback.
+        var returns_type_param: ?bool = null;
         // An array literal or a callback is typed without the parameter's type, so
         // it can get a `likely_no` from the overload it fits. The first such
         // overload is taken when no other accepts the arguments.
@@ -20207,6 +20228,12 @@ pub const Checker = struct {
                 // this overload so resolution falls to the `(x: any)` overload.
                 if (tymod.isAny(&self.store, arg_ty)) continue :outer;
                 if (tymod.isUnknown(&self.store, arg_ty)) continue;
+                if (self.takesFewerParams(arg_ty, param_ty)) {
+                    if (returns_type_param == null) returns_type_param = for (sigs) |sg| {
+                        if (self.containsTypeParam(sg.return_type)) break true;
+                    } else false;
+                    if (returns_type_param.?) continue :outer;
+                }
                 fit = fit.both(self.structuralFit(arg_ty, param_ty, 0));
                 if (fit == .no) continue :outer;
             }
@@ -38716,7 +38743,8 @@ test "assignability: a this parameter is not compared with a parameter" {
 
 test "overloads: answers of TypeScript 7.0.2" {
     // `//=> T` is tsc's type for the declaration on that line. `//TODO` marks
-    // the ones that are still wrong; they are not checked.
+    // the ones that are still wrong; they are not checked. After `//TODO not `
+    // comes a type the answer must not be.
     const files = [_][]const u8{
         @embedFile("testdata/overloads/01-array-literal-element.ts"),
         @embedFile("testdata/overloads/02-type-parameter-target.ts"),
@@ -38730,6 +38758,7 @@ test "overloads: answers of TypeScript 7.0.2" {
         @embedFile("testdata/overloads/09-tuples-arity-and-spread.ts"),
         @embedFile("testdata/overloads/10-fewer-callback-parameters.ts"),
         @embedFile("testdata/overloads/11-void-non-primitives-and-this.ts"),
+        @embedFile("testdata/overloads/12-short-callbacks-and-type-parameters.ts"),
     };
     var failed: usize = 0;
     for (files) |src| {
@@ -38741,7 +38770,9 @@ test "overloads: answers of TypeScript 7.0.2" {
         var lines = std.mem.splitScalar(u8, src, '\n');
         while (lines.next()) |line| {
             const at = std.mem.find(u8, line, " //=> ") orelse continue;
-            if (std.mem.find(u8, line, " //TODO") != null) continue;
+            const todo = std.mem.find(u8, line, " //TODO");
+            const not = std.mem.find(u8, line, " //TODO not ");
+            if (todo != null and not == null) continue;
             const start = std.mem.findScalar(u8, line, ' ').? + 1;
             const name = line[start..std.mem.findAnyPos(u8, line, start, " (").?];
             var node = file.identNamed(name, 0);
@@ -38750,7 +38781,11 @@ test "overloads: answers of TypeScript 7.0.2" {
                 node = file.tree.nodeData(parent).rhs;
             }
             const shown = try file.checker.typeToString(file.checker.typeOf(node));
-            if (std.mem.eql(u8, std.mem.trimEnd(u8, line[at + 6 ..], " "), shown)) continue;
+            const right = if (not) |n|
+                !std.mem.eql(u8, line[n + 12 ..], shown)
+            else
+                std.mem.eql(u8, std.mem.trimEnd(u8, line[at + 6 ..], " "), shown);
+            if (right) continue;
             std.debug.print("{s}\n  got {s}\n", .{ line, shown });
             failed += 1;
         }
