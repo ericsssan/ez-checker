@@ -20171,25 +20171,29 @@ pub const Checker = struct {
         return sigs[0].predicate_param_index != 0xFFFF and sigs[0].predicate_target != .none;
     }
 
-    /// Whether every signature of `source` has fewer parameters than `target`.
+    /// Whether `source`, a function without overloads, has fewer parameters than
+    /// `target` requires. `this` does not count.
     fn takesFewerParams(self: *Checker, source: TypeId, target: TypeId) bool {
         const s = self.store.get(source);
         const t = self.store.get(target);
-        if (s.kind != .function_t or t.kind != .function_t) return false;
-        const wanted = self.store.signatureParamsOf(self.store.signaturesOf(t.signatures)[0]).len;
-        return for (self.store.signaturesOf(s.signatures)) |sig| {
-            if (self.store.signatureParamsOf(sig).len >= wanted) break false;
-        } else true;
+        if (s.kind != .function_t or t.kind != .function_t or s.signatures.len() != 1) return false;
+        const s_sig = self.store.signaturesOf(s.signatures)[0];
+        const t_sig = self.store.signaturesOf(t.signatures)[0];
+        const first = @intFromBool(self.hasThisParam(t_sig));
+        var required: usize = 0;
+        for (self.store.signatureParamOptionalsOf(t_sig), 0..) |optional, i| {
+            if (i >= first and !optional and i != t_sig.rest_param_index) required += 1;
+        }
+        return self.store.signatureParamsOf(s_sig).len - @intFromBool(self.hasThisParam(s_sig)) < required;
     }
 
     fn pickOverload(self: *Checker, sigs: []const tymod.Signature, arg_types: []const TypeId) ?usize {
         if (sigs.len <= 1) return 0;
-        // The type parameters of an overload are not inferred here. A callback
-        // with fewer parameters would pick one that returns its own (`S[]` from
-        // `filter`), or an earlier one in place of it (`reduce` with a seed).
-        const returns_type_param = for (sigs) |sig| {
-            if (self.containsTypeParam(sig.return_type)) break true;
-        } else false;
+        // Whether an overload has a type parameter in its return type. It is not
+        // inferred here, so a callback with fewer parameters would pick that
+        // overload (`S[]` from `filter`), or an earlier one in place of it
+        // (`reduce` with a seed). Only looked up for such a callback.
+        var returns_type_param: ?bool = null;
         // An array literal or a callback is typed without the parameter's type, so
         // it can get a `likely_no` from the overload it fits. The first such
         // overload is taken when no other accepts the arguments.
@@ -20224,7 +20228,12 @@ pub const Checker = struct {
                 // this overload so resolution falls to the `(x: any)` overload.
                 if (tymod.isAny(&self.store, arg_ty)) continue :outer;
                 if (tymod.isUnknown(&self.store, arg_ty)) continue;
-                if (returns_type_param and self.takesFewerParams(arg_ty, param_ty)) continue :outer;
+                if (self.takesFewerParams(arg_ty, param_ty)) {
+                    if (returns_type_param == null) returns_type_param = for (sigs) |sg| {
+                        if (self.containsTypeParam(sg.return_type)) break true;
+                    } else false;
+                    if (returns_type_param.?) continue :outer;
+                }
                 fit = fit.both(self.structuralFit(arg_ty, param_ty, 0));
                 if (fit == .no) continue :outer;
             }

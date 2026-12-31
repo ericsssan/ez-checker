@@ -1,5 +1,5 @@
 // A callback with fewer parameters than the overload gives it, where an overload
-// returns a type parameter of its own.
+// has a type parameter in its return type.
 interface Cat { kind: "cat"; id: number }
 interface Dog { kind: "dog"; id: number }
 declare const pets: (Cat | Dog)[];
@@ -39,6 +39,7 @@ let l9 = nums.reduceRight((s: string[], n) => s.concat(String(n)), []); //=> str
 let l10 = strs.reduceRight((m, s) => m.add(s), new Set<string>()); //=> Set<string> //TODO not string
 let l11 = nums.reduce((a, b) => a + b); //=> number
 let l12 = nums.reduceRight((a, b) => a + b); //=> number
+// `number` between 0.2.0 and this rule.
 let l13 = nums.reduce((a, b) => a + b, 0); //=> number //TODO
 let l14 = box.pick(isCat); //=> Cat[] //TODO not unknown[]
 let l15 = box.pick(x => x.id > 1); //=> (Cat | Dog)[]
@@ -67,3 +68,24 @@ let l24 = ga((x) => {}); //=> 1 //TODO
 let l25 = gb((x) => {}); //=> 1 //TODO
 let l26 = gd((x) => true); //=> 1 //TODO
 let l27 = gc(() => {}); //=> 2 //TODO
+// An overloaded function as the callback is not turned down.
+declare function sov(): void;
+declare function sov(x: number): void;
+declare function gs(f: (x: number, y: number) => void): 1;
+declare function gs(f: (x: any) => unknown): 2;
+declare function gs<V>(f: () => V): V;
+let l28 = gs(sov); //=> 1
+// `this`, optional and rest parameters are not required ones.
+interface Win { w: number }
+declare function gt(f: (this: Win, x: number) => void): 1;
+declare function gt(x: any): 2;
+declare function gt<V>(v: V, w: string): V;
+let l29 = gt((x: number) => {}); //=> 1
+declare function go(f: (x: number, y?: number) => void): 1;
+declare function go(x: any): 2;
+declare function go<V>(v: V, w: string): V;
+let l30 = go((x) => {}); //=> 1
+declare function gr(f: (...y: number[]) => void): 1;
+declare function gr(x: any): 2;
+declare function gr<V>(v: V, w: string): V;
+let l31 = gr(() => {}); //=> 1
