@@ -15313,7 +15313,10 @@ pub const Checker = struct {
                     if (callee == child) break;
                     in_call = true;
                     outer = callee;
-                    const c = self.store.get(self.typeOf(callee));
+                    const callee_ty = self.typeOf(callee);
+                    const c = self.store.get(callee_ty);
+                    // An `any` or unresolved callee expects nothing.
+                    if (tymod.isAny(&self.store, callee_ty) or c.kind == .unknown) return .none;
                     if (c.kind != .function_t or c.signatures.end - c.signatures.start != 1) return .unsettled;
                 },
                 .fn_decl, .async_fn_decl, .generator_fn_decl, .async_generator_fn_decl, .class_decl, .class_expr, .block_stmt, .declarator => break,
@@ -15340,23 +15343,34 @@ pub const Checker = struct {
             };
             return .none;
         };
-        if (self.containsTypeParam(expected, 0)) return .unsettled;
+        if (self.containsTypeParam(expected)) return .unsettled;
         return .{ .known = expected };
     }
 
-    /// `typeMentionsTypeParam`, looking into properties and signatures too.
-    fn containsTypeParam(self: *Checker, id: TypeId, depth: u8) bool {
-        if (depth > 6 or self.typeMentionsTypeParam(id)) return true;
-        const t = self.store.get(id);
-        if (t.kind == .object_t) {
-            for (self.store.propsOf(t.object_props)) |p| if (self.containsTypeParam(p.type_id, depth + 1)) return true;
-        } else if (t.kind == .function_t) {
-            for (self.store.signaturesOf(t.signatures)) |sig| {
-                if (self.containsTypeParam(sig.return_type, depth + 1)) return true;
-                for (self.store.signatureParamsOf(sig)) |p| if (self.containsTypeParam(p, depth + 1)) return true;
+    /// Whether a type parameter occurs anywhere in `id`, properties and
+    /// signatures included. Each type is visited once, however often it is
+    /// shared. True when out of memory.
+    fn containsTypeParam(self: *Checker, id: TypeId) bool {
+        var seen: std.AutoArrayHashMapUnmanaged(TypeId, void) = .empty;
+        defer seen.deinit(self.gpa);
+        seen.put(self.gpa, id, {}) catch return true;
+        var next: usize = 0;
+        while (next < seen.count()) : (next += 1) {
+            const t = self.store.get(seen.keys()[next]);
+            const parts = self.store.idsOf(t.list_data);
+            switch (t.kind) {
+                .type_param => return true,
+                .type_ref => if (parts.len == 0 and self.nameIsKnownTypeParam(t.name)) return true,
+                .object_t => for (self.store.propsOf(t.object_props)) |p| {
+                    seen.put(self.gpa, p.type_id, {}) catch return true;
+                },
+                .function_t => for (self.store.signaturesOf(t.signatures)) |sig| {
+                    seen.put(self.gpa, sig.return_type, {}) catch return true;
+                    for (self.store.signatureParamsOf(sig)) |p| seen.put(self.gpa, p, {}) catch return true;
+                },
+                else => {},
             }
-        } else if (t.kind != .type_ref) {
-            for (self.store.idsOf(t.list_data)) |m| if (self.containsTypeParam(m, depth + 1)) return true;
+            for (parts) |part| seen.put(self.gpa, part, {}) catch return true;
         }
         return false;
     }
@@ -38213,6 +38227,21 @@ test "binding patterns: defaults in function expressions and callbacks" {
     try expectNodeDisplay("(function ({ a: { b = 1 } = {} }) {});", .fn_expr, 0, "({ a: { b } }: { a?: { b?: number | undefined; } | undefined; }) => void");
     // The callback's expected type comes first.
     try expectNodeDisplay("declare function cb(f: (x: { a: { b?: number } }) => void): void; cb(({ a: { b = 1 } }) => {});", .arrow_fn, 0, "({ a: { b } }: { a: { b?: number; }; }) => void");
+}
+
+test "binding patterns: an any or unresolved callee leaves the pattern's own type" {
+    const a = "({ a }: { a: any; }) => number";
+    try expectNodeDisplay("declare const anyf: any; anyf(({ a }) => 0);", .arrow_fn, 0, a);
+    try expectNodeDisplay("declare const anyf: any; anyf.then(({ data }) => data);", .arrow_fn, 0, "({ data }: { data: any; }) => any");
+    try expectNodeDisplay("function f4(x: any) { x.on(({ b }, [c]) => 0); }", .arrow_fn, 0, "({ b }: { b: any; }, [c]: [any]) => number");
+    try expectNodeDisplay("import { thing } from \"./nope\"; thing.on(({ a }) => 0);", .arrow_fn, 0, a);
+}
+
+test "binding patterns: a deep expected type without type parameters is used" {
+    const deep = "{ a: { b: { c: { d: { e: { f: { g: { h: number; }; }; }; }; }; }; }; }";
+    try expectNodeDisplay("declare function cb(f: (x: " ++ deep ++ ") => void): void; cb(({ a }) => {});", .arrow_fn, 0, "({ a }: { a: { b: { c: { d: { e: { f: { g: { h: ...; }; }; }; }; }; }; }; }) => void");
+    const generic = "{ a: { b: { c: { d: { e: { f: { g: { h: T; }; }; }; }; }; }; }; }";
+    try expectNodeDisplay("declare function cb<T>(f: (x: " ++ generic ++ ") => void): T; cb(({ a }) => {});", .arrow_fn, 0, "({ a }: any) => void");
 }
 
 /// Checks the type of the last call in `decls` followed by `call`.
