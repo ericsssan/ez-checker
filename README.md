@@ -208,8 +208,8 @@ zig fetch --save https://github.com/ericsssan/ez-checker/archive/refs/tags/v0.3.
 ```
 
 For a local checkout, use `.ez_checker = .{ .path = "../ez-checker" }`.
-ez-checker already pins es-parser 0.2.15 at commit
-`5e8d6245551b840f51bd96b5529dd151fbafa67d`. Import the parser module from
+ez-checker pins es-parser at commit
+`0fcecf300f17d625bf371cb4550e9c3e4c997392`, which is 0.2.15 plus later fixes. Import the parser module from
 ez-checker so the AST and semantic result types match the ones `Checker.init`
 expects.
 
