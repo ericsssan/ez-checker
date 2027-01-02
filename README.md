@@ -150,7 +150,7 @@ Primitives, arrays, tuples, union, intersection, object types, function types, `
 `Partial`, `Required`, `Readonly`, `Pick`, `Omit`, `Exclude`, `Extract`, `NonNullable`, `Record`, `ReturnType`, `Parameters`, `Awaited`, `ConstructorParameters`, `InstanceType`.
 
 **Control-flow narrowing**
-Null/undefined checks, `typeof` guards, `instanceof`, type predicates (`x is T`), assertion functions (`asserts x`), discriminated unions, truthiness, assignment narrowing, early-return narrowing.
+Narrowing is partial. Null/undefined checks, `typeof`, `instanceof`, type predicates, discriminated unions, truthiness, assignments and early returns are understood in some forms, mostly on plain variables. In other forms a type is not narrowed, or is narrowed differently, and can differ from what tsc reports.
 
 **Declarations**
 Variables, functions (with overloads), classes (instance + static, inheritance), interfaces (extends, call/construct signatures, index signatures, declaration merging), type aliases, enums (numeric, string, mixed), namespaces (declaration merging), imports.
@@ -181,15 +181,13 @@ A ratchet (`oracle/baseline.lock`) records the tsgo floors; `zig build test-orac
 
 ## Known gaps
 
-Every gap originally tracked here has since been implemented; the list below is
-what the checker still does not do, re-audited against the numbers in the table
-above.
+Some of what the checker still does not do:
 
 - `declare module` / `declare global` augmentation is only partial. A primitive gets a member the checked file adds to `String`, `Number`, `Boolean`, `BigInt`, `Symbol` or `Object` under a name the lib lacks, only when it is declared once with keyword and literal types (no generics, type references, object types, overloads or accessors) in an interface with no `extends` and no quoted or computed member. Augmentations in other files and other receivers such as arrays, functions and `window` are not covered, and general module augmentation does not merge
 - Cross-file resolution (opt-in via `ModuleResolver`) does not cover import-equals aliases, `node_modules` packages, or CommonJS `exports` shapes
 - JS-file semantics: a prototype-based constructor (`C.prototype.m = ...`, no `this.x` in the body) is not recognised as class-like, and plain JS functions have no polymorphic `this` type
 - `new Map`, `Set`, `WeakMap`, `WeakSet` and `Promise` infer their type arguments from the argument, then the contextual type, without modelling the lib constructor overloads. A `Set` or `WeakSet` of an array or tuple takes its element type. A declared literal type is kept where an annotation, a type assertion or the written return type of a non-generic function declaration gives it, and a literal written in the call widens. Some declared literals still widen, for example one returned by a method or by a function-typed variable. `new Map()` is always `Map<any, any>`, and a Promise executor infers nothing: the name stays bare when its `resolve` parameter is annotated, or when an uncontextualised Promise is returned from a callback. The name also stays bare when the argument's element type is not known (for example `Object.entries` of a `Record`, or a `.map` returning pairs), when it can't be told whether a literal in a Map entry widens (an imported constant, a generic call's result), or when Map entries have no common type that can be worked out. A `new Set()` inside the entries of another constructor gets no contextual type
-- Overload resolution takes the first overload that does not refuse any argument, not the best match. An argument whose fit is undecided does not refuse it, so a later overload that fits can be missed
+- Overload resolution is simpler than TypeScript's. For a call to a function by its declared name, or to a class or interface method, ez-checker takes the first overload that has a parameter, or a rest parameter, for each argument and whose parameter types, as declared and without inferring type parameters, do not refuse the arguments. It does not check that every required parameter gets an argument, and an argument whose fit is undecided is not refused. An overload that an argument only probably does not fit is taken when no other accepts the call. An overload is also passed over when a callback takes fewer parameters than its type requires and some overload has a type parameter in its return type. If none is accepted, the call gets the return type of the first overload without a type-guard parameter, or `any` when that one has too few parameters. The choice does not account for spread arguments, `this` parameters or arguments past the sixteenth. Overloaded methods of a type literal and tagged templates always take the first overload, and calls through an overloaded call-signature type give no type
 - Global built-in types are hand-curated (globals, DOM, `Intl`, `Temporal`, typed arrays). Anything unmodelled resolves to an opaque named type rather than a structural one — there is no full `lib.dom` / `lib.es*` ingest
 - Corpus-wide, ~8% of expressions still yield no type at all and ~5% yield one that differs from the reference; `zig build run-oracle` prints the breakdown by category
 
