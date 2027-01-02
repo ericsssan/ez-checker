@@ -150,7 +150,7 @@ Primitives, arrays, tuples, union, intersection, object types, function types, `
 `Partial`, `Required`, `Readonly`, `Pick`, `Omit`, `Exclude`, `Extract`, `NonNullable`, `Record`, `ReturnType`, `Parameters`, `Awaited`, `ConstructorParameters`, `InstanceType`.
 
 **Control-flow narrowing**
-Null/undefined checks, `typeof` guards, `instanceof`, type predicates (`x is T`), assertion functions (`asserts x`), discriminated unions, truthiness, assignment narrowing, early-return narrowing.
+Null/undefined checks, `typeof` guards, `instanceof` and type predicates (`x is T`) where the test holds, discriminated unions, truthiness, assignment narrowing, early-return narrowing.
 
 **Declarations**
 Variables, functions (with overloads), classes (instance + static, inheritance), interfaces (extends, call/construct signatures, index signatures, declaration merging), type aliases, enums (numeric, string, mixed), namespaces (declaration merging), imports.
@@ -181,9 +181,7 @@ A ratchet (`oracle/baseline.lock`) records the tsgo floors; `zig build test-orac
 
 ## Known gaps
 
-Every gap originally tracked here has since been implemented; the list below is
-what the checker still does not do, re-audited against the numbers in the table
-above.
+Some of what the checker still does not do:
 
 - `declare module` / `declare global` augmentation is only partial. A primitive gets a member the checked file adds to `String`, `Number`, `Boolean`, `BigInt`, `Symbol` or `Object` under a name the lib lacks, only when it is declared once with keyword and literal types (no generics, type references, object types, overloads or accessors) in an interface with no `extends` and no quoted or computed member. Augmentations in other files and other receivers such as arrays, functions and `window` are not covered, and general module augmentation does not merge
 - Cross-file resolution (opt-in via `ModuleResolver`) does not cover import-equals aliases, `node_modules` packages, or CommonJS `exports` shapes
