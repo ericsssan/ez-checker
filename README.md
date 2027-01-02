@@ -201,15 +201,10 @@ merging.
 ## Usage
 
 Use Zig `0.17.0-dev.1970+67f39b551`. Add ez-checker to your
-`build.zig.zon` dependencies:
+`build.zig.zon` with `zig fetch`, which records the URL and hash:
 
-```zig
-.dependencies = .{
-    .ez_checker = .{
-        .url = "https://github.com/ericsssan/ez-checker/archive/6f05de301576e18f5aab722516489ae22e30c5a4.tar.gz",
-        .hash = "ez_checker-0.2.0-AwFnOogkIAA1TUG661jLbBFtjQBq3WfGTvtHZXrgotnW",
-    },
-},
+```sh
+zig fetch --save https://github.com/ericsssan/ez-checker/archive/refs/tags/v0.3.0.tar.gz
 ```
 
 For a local checkout, use `.ez_checker = .{ .path = "../ez-checker" }`.

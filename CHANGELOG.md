@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-04
+
 ### Added
 
 - `Checker.isConditionalAliasRef(id)` tells a lint rule that a type is an unexpanded reference `Name<args>` to a conditional alias of the file, whose result is not known. ([ericsssan/ez#127](https://github.com/ericsssan/ez/issues/127))
@@ -21,6 +23,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Direct function and constructor type alias declarations display their names through namespace exports and in `declare namespace`, `declare module`, and `declare global` blocks. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - Const-asserted defaults retain their literal types in inferred object parameter properties and flat bindings with an empty initializer or a resolved primitive source member. Where applicable, the literal joins the source member's type. Ordinary defaults still widen. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - `import.meta` makes a file a module for global augmentation checks, so its local wrapper interfaces stay scoped to that file. ([#115](https://github.com/ericsssan/ez-checker/issues/115))
+- `ez-checker type <file>:<line>:<col>` answers on every column of a private class field's name; only the `#` answered before. ([#63](https://github.com/ericsssan/ez-checker/issues/63))
 - The Oracle reports the path and read error for each unreadable selected `.types` baseline, then fails the sweep with a count of failed reads. ([#43](https://github.com/ericsssan/ez-checker/issues/43))
 - Explicit type arguments now carry through local interface inheritance chains. Local class chains also carry through primitive keywords, literals, and the derived class's own unconstrained type parameters, including array and parenthesized forms. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
 - Interfaces with more than eight direct bases retain their bases and inherited named members. Class chains retain inherited members beyond the old 32-class limit in either query order. The checker still reports cuts when inheritance resolution reaches the stack budget. Interface diamonds list a shared named member once. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
@@ -85,4 +88,5 @@ All notable changes to this project are documented here. Versions follow [Semant
 - CLI imports of a FIFO or device are reported instead of read, and the stat-then-open race is gone (see Fixed). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
 - CLI output escapes more invisible and bidirectional format characters (U+200B–U+200F, U+2028/U+2029, U+FEFF and others). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
 
+[0.3.0]: https://github.com/ericsssan/ez-checker/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ericsssan/ez-checker/compare/v0.1.1...v0.2.0
