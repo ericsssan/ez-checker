@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-04
+
 ### Added
 
 - `Checker.isConditionalAliasRef(id)` tells a lint rule that a type is an unexpanded reference `Name<args>` to a conditional alias of the file, whose result is not known. ([ericsssan/ez#127](https://github.com/ericsssan/ez/issues/127))
@@ -21,6 +23,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 - Direct function and constructor type alias declarations display their names through namespace exports and in `declare namespace`, `declare module`, and `declare global` blocks. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - Const-asserted defaults retain their literal types in inferred object parameter properties and flat bindings with an empty initializer or a resolved primitive source member. Where applicable, the literal joins the source member's type. Ordinary defaults still widen. ([#106](https://github.com/ericsssan/ez-checker/issues/106))
 - `import.meta` makes a file a module for global augmentation checks, so its local wrapper interfaces stay scoped to that file. ([#115](https://github.com/ericsssan/ez-checker/issues/115))
+- `ez-checker type <file>:<line>:<col>` answers on every column of a private class field's name; only the `#` answered before. ([#63](https://github.com/ericsssan/ez-checker/issues/63))
 - The Oracle reports the path and read error for each unreadable selected `.types` baseline, then fails the sweep with a count of failed reads. ([#43](https://github.com/ericsssan/ez-checker/issues/43))
 - Explicit type arguments now carry through local interface inheritance chains. Local class chains also carry through primitive keywords, literals, and the derived class's own unconstrained type parameters, including array and parenthesized forms. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
 - Interfaces with more than eight direct bases retain their bases and inherited named members. Class chains retain inherited members beyond the old 32-class limit in either query order. The checker still reports cuts when inheritance resolution reaches the stack budget. Interface diamonds list a shared named member once. ([#65](https://github.com/ericsssan/ez-checker/issues/65))
@@ -49,11 +52,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 - `oracle-diff` marks rows that went from no answer to a wrong one, with an example, and counts the rows whose wrong answer changed.
 - `Checker.depth_limit_trips` is now `u64` (was `u32`). ([#47](https://github.com/ericsssan/ez-checker/issues/47))
-- The `Checker` fields `type_of_depth`, `decl_build_depth` and `query_node` are replaced by `in_query` and `query_origin`. ([#91](https://github.com/ericsssan/ez-checker/issues/91))
-- The `Checker` fields `cut_marks` and `query_trips_start` are removed: the count of cuts is now kept per running query, shared by its checkers. ([#94](https://github.com/ericsssan/ez-checker/issues/94))
-- es_parser bumped to v0.2.15, which no longer leaks diagnostics from speculative TS parses (es-parser #124). The fuzz smoke test now runs every seed on `std.testing.allocator` instead of an arena, so parser and checker leaks both fail it. Both dependencies are clean fetches of tagged releases with no local patches, and the stale es_parser 0.2.14 and zbc 0.1.3 vendored copies are removed. ([#26](https://github.com/ericsssan/ez-checker/issues/26), [#27](https://github.com/ericsssan/ez-checker/issues/27))
-- zbc bumped to 0.1.4, the version es_parser v0.2.15 pins, fetched from the release tarball (`archive/refs/tags/v0.1.4.tar.gz`). Note: the zbc git tag `v0.1.4` resolves to a commit whose `build.zig.zon` says version 0.2.0 and hashes differently, so it does not match the tarball es_parser pins; ez-checker uses the tarball URL so both resolve to one package.
-- es-parser now rejects nesting deeper than 400 levels with a `maximum nesting depth` diagnostic. The deep-chain tests use 350-deep `?:` and `=` chains, assert the parser error at 2,000, and reach the checker's stack-limit cut through a 5,000-link declaration chain instead of 5,000 nested calls. Conformance improved slightly (match +19, wrong −18); ratchet floors raised.
+- `Checker.type_of_depth` is replaced by `in_query`, `query_trips_start` and `building_n` are removed, and `building_classes` is now a hash map. ([#91](https://github.com/ericsssan/ez-checker/issues/91), [#94](https://github.com/ericsssan/ez-checker/issues/94), [#65](https://github.com/ericsssan/ez-checker/issues/65))
+- es_parser is pinned to commit `0fcecf3`, which is 0.2.15 plus later fixes (es-parser #107 to #123). It no longer leaks diagnostics from speculative TS parses (es-parser #124). The fuzz smoke test now runs every seed on `std.testing.allocator` instead of an arena, so parser and checker leaks both fail it. The stale es_parser 0.2.14 and zbc 0.1.3 vendored copies are removed. ([#26](https://github.com/ericsssan/ez-checker/issues/26), [#27](https://github.com/ericsssan/ez-checker/issues/27))
+- zbc bumped to 0.1.4, the version es_parser v0.2.15 pins, fetched from the release tarball (`archive/refs/tags/v0.1.4.tar.gz`).
+- es-parser's 400-level nesting limit now also applies to constructs that skipped it, such as chains of assignments, conditionals, `**`, arrows and `keyof`. Past the limit they get the `maximum nesting depth` diagnostic. The deep-chain tests use 350-deep `?:` and `=` chains, assert the parser error at 2,000, and reach the checker's stack-limit cut through a 5,000-link declaration chain instead of 5,000 nested calls. Conformance improved slightly (match +19, wrong −18); ratchet floors raised.
 
 ## [0.2.0] - 2026-12-13
 
@@ -85,4 +87,5 @@ All notable changes to this project are documented here. Versions follow [Semant
 - CLI imports of a FIFO or device are reported instead of read, and the stat-then-open race is gone (see Fixed). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
 - CLI output escapes more invisible and bidirectional format characters (U+200B–U+200F, U+2028/U+2029, U+FEFF and others). ([#69](https://github.com/ericsssan/ez-checker/pull/69))
 
+[0.3.0]: https://github.com/ericsssan/ez-checker/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ericsssan/ez-checker/compare/v0.1.1...v0.2.0

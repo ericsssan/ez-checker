@@ -1,9 +1,9 @@
 .{
     .name = .ez_checker,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .dependencies = .{
         .es_parser = .{
-            .url = "https://github.com/ericsssan/es-parser/archive/5e8d6245551b840f51bd96b5529dd151fbafa67d.tar.gz",
+            .url = "https://github.com/ericsssan/es-parser/archive/0fcecf300f17d625bf371cb4550e9c3e4c997392.tar.gz",
             .hash = "es_parser-0.2.15-C15LK7FKGQAmThv_B1ASAZiP7o4wnPt7iUu_Hzi3esA9",
         },
         .zbc = .{
